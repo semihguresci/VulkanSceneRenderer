@@ -1,12 +1,11 @@
 #include "Container/media/RtspCameraDecoder.h"
 
 #if defined(CONTAINER_HAS_FFMPEG) && CONTAINER_HAS_FFMPEG
-#include "H264AnnexB.h"
+#include "H264ParameterSets.h"
 #include "VideoAspectRatioFfmpeg.h"
 #include "VideoHardwareDecodeFfmpeg.h"
 
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <cerrno>
 #include <cstdarg>
@@ -273,6 +272,20 @@ struct ParserCloser {
   void operator()(AVCodecParserContext* parser) const noexcept { av_parser_close(parser); }
 };
 
+void setH264Extradata(AVCodecContext& codec, std::span<const uint8_t> configuration) {
+  if (configuration.empty()) {
+    av_freep(&codec.extradata);
+    codec.extradata_size = 0;
+    return;
+  }
+  auto* data = static_cast<uint8_t*>(av_mallocz(configuration.size() + AV_INPUT_BUFFER_PADDING_SIZE));
+  if (!data) throw RtspCameraError(Error::Connection);
+  std::memcpy(data, configuration.data(), configuration.size());
+  av_free(codec.extradata);
+  codec.extradata = data;
+  codec.extradata_size = static_cast<int>(configuration.size());
+}
+
 // The optional tap parses H.264 headers to identify the format belonging to
 // this access unit. The live decoder may still expose the previous resolution
 // until it presents a frame, especially when the source uses B-frames.
@@ -286,7 +299,7 @@ class PacketTap {
       parser_->flags |= PARSER_FLAG_COMPLETE_FRAMES;
     else
       parser_.reset();
-    if (parameters.extradata_size > 0) updateParameterSets({parameters.extradata,
+    if (parameters.extradata_size > 0) parameterSets_.ingest({parameters.extradata,
         static_cast<std::size_t>(parameters.extradata_size)});
   }
 
@@ -295,11 +308,31 @@ class PacketTap {
     const std::span<const uint8_t> bytes(packet.data, static_cast<std::size_t>(packet.size));
     idr_ = false;
     idrProfile_.reset();
+    decoderSeedBeforePacket_.reset();
     if (bytes.empty()) return;
+
+    // Keep the state from before the AU, including before its extradata side
+    // data. The restarted decoder receives the original packet exactly once.
+    decoderSeedBeforePacket_ = parameterSets_.decoderSeed();
+    auto parserSeed = decoderSeedBeforePacket_;
     std::size_t sideSize{};
-    if (const auto* side = av_packet_get_side_data(&packet, AV_PKT_DATA_NEW_EXTRADATA, &sideSize))
-      updateParameterSets({side, sideSize});
-    idr_ = updateParameterSets(bytes);
+    if (const auto* side = av_packet_get_side_data(&packet, AV_PKT_DATA_NEW_EXTRADATA, &sideSize)) {
+      parameterSets_.ingest({side, sideSize});
+      parserSeed = parameterSets_.decoderSeed();
+    }
+    auto accessUnit = parameterSets_.ingestAccessUnit(bytes);
+    idr_ = accessUnit.idr;
+    const bool activeChanged = accessUnit.picture && accessUnit.active != activeParameters_;
+    if (activeChanged) activeParameters_ = std::move(accessUnit.active);
+    if (parser_ && ((idr_ && activeChanged) || parserSeed != decoderSeedBeforePacket_)) {
+      // FFmpeg's parser reads extradata only at initialization. Seed it at
+      // changes so that the probe sees the same parameter history as decode.
+      parser_.reset(av_parser_init(AV_CODEC_ID_H264));
+      if (parser_) {
+        parser_->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+        setH264Extradata(*parserCodec_, *parserSeed);
+      }
+    }
     int width = codec && codec->width > 0 ? codec->width : stream.codecpar->width;
     int height = codec && codec->height > 0 ? codec->height : stream.codecpar->height;
     if (parser_) {
@@ -326,7 +359,7 @@ class PacketTap {
     }
     if (!format_ || format_->width != static_cast<uint32_t>(width) || format_->height != static_cast<uint32_t>(height) ||
         format_->timeBase.numerator != stream.time_base.num || format_->timeBase.denominator != stream.time_base.den ||
-        parametersChanged_) {
+        activeChanged) {
       auto format = std::make_shared<CameraH264Parameters>();
       if (width > 0 && height > 0 && width <= kMaxDimension && height <= kMaxDimension &&
           int64_t{width} * height <= kMaxPixels) {
@@ -334,16 +367,8 @@ class PacketTap {
         format->height = static_cast<uint32_t>(height);
       }
       format->timeBase = {stream.time_base.num, stream.time_base.den};
-      if (!sps_.empty() && !pps_.empty()) {
-        constexpr std::array<uint8_t, 4> startCode{0, 0, 0, 1};
-        format->extradata.reserve(sps_.size() + pps_.size() + 2 * startCode.size());
-        for (const auto* nal : {&sps_, &pps_}) {
-          format->extradata.insert(format->extradata.end(), startCode.begin(), startCode.end());
-          format->extradata.insert(format->extradata.end(), nal->begin(), nal->end());
-        }
-      }
+      if (activeParameters_) format->extradata = detail::annexBParameterPair(*activeParameters_);
       format_ = std::move(format);
-      parametersChanged_ = false;
     }
     if (callback_) callback_(CameraH264Packet{
         .parameters = format_, .bytes = {bytes.begin(), bytes.end()},
@@ -357,44 +382,20 @@ class PacketTap {
   bool idr() const noexcept { return idr_; }
   const std::optional<HardwareVideoProfile>& idrProfile() const noexcept { return idrProfile_; }
   const std::shared_ptr<const CameraH264Parameters>& parameters() const noexcept { return format_; }
-
-  void restoreParameterSets(AVCodecContext& codec, const CameraH264Parameters* snapshot) const {
-    const auto* parameters = snapshot ? snapshot : format_.get();
-    if (!parameters || parameters->extradata.empty()) return;
-    const auto& configuration = parameters->extradata;
-    auto* data = static_cast<uint8_t*>(av_mallocz(configuration.size() + AV_INPUT_BUFFER_PADDING_SIZE));
-    if (!data) throw RtspCameraError(Error::Connection);
-    std::memcpy(data, configuration.data(), configuration.size());
-    av_free(codec.extradata);
-    codec.extradata = data;
-    codec.extradata_size = static_cast<int>(configuration.size());
+  const std::shared_ptr<const std::vector<uint8_t>>& decoderSeedBeforePacket() const noexcept {
+    return decoderSeedBeforePacket_;
   }
 
  private:
-  bool updateParameterSets(std::span<const uint8_t> bytes) {
-    detail::AnnexBNals nals(bytes);
-    bool idr = false;
-    for (auto nal = nals.next(); !nal.empty(); nal = nals.next()) {
-      const auto type = nal.front() & 31;
-      if (type == 5) idr = true;
-      if (type != 7 && type != 8) continue;
-      auto& destination = type == 7 ? sps_ : pps_;
-      if (nal.size() > 4096) nal = {};
-      if (!std::ranges::equal(destination, nal)) {
-        destination.assign(nal.begin(), nal.end());
-        parametersChanged_ = true;
-      }
-    }
-    return idr;
-  }
-
   std::function<void(CameraH264Packet)> callback_;
   std::unique_ptr<AVCodecParserContext, ParserCloser> parser_;
   std::unique_ptr<AVCodecContext, CodecCloser> parserCodec_;
-  std::vector<uint8_t> sps_, pps_;
+  detail::H264ParameterSets parameterSets_;
+  std::optional<detail::H264PictureParameters> activeParameters_;
+  std::shared_ptr<const std::vector<uint8_t>> decoderSeedBeforePacket_;
   std::shared_ptr<const CameraH264Parameters> format_;
   std::optional<HardwareVideoProfile> idrProfile_;
-  bool parametersChanged_{}, idr_{};
+  bool idr_{};
 };
 
 } // namespace
@@ -460,15 +461,18 @@ struct RtspCameraDecoder::Impl {
       tap.emplace(decoder, parameters, options.packetTap);
   }
 
-  void openCodec(const VideoHardwareOptions* options, const CameraH264Parameters* restartParameters = nullptr,
+  void openCodec(const VideoHardwareOptions* options, const std::vector<uint8_t>* decoderSeed = nullptr,
                  bool resumeVulkan = false) {
     codec.reset(avcodec_alloc_context3(decoder));
     if (!codec) throw RtspCameraError(Error::Connection);
-    // A resumed codec gets the current IDR's SPS/PPS. The original SDP can
-    // still describe the first format, including its coded extent and profile.
+    // A resumed codec discovers its format from the saved parameter tables
+    // and IDR. The original SDP can still describe the first format.
     if (!resumeVulkan)
       watch.require(avcodec_parameters_to_context(codec.get(), stream->codecpar), Error::Unsupported);
-    if (awaitIdr && tap) tap->restoreParameterSets(*codec, restartParameters);
+    if (awaitIdr && tap) {
+      const auto* seed = decoderSeed ? decoderSeed : tap->decoderSeedBeforePacket().get();
+      if (seed) setH264Extradata(*codec, *seed);
+    }
     codec->thread_count = 1;
     codec->thread_type = 0;
     codec->max_pixels = kMaxPixels;
@@ -498,12 +502,12 @@ struct RtspCameraDecoder::Impl {
 
   void discardRetryPackets() {
     retryPackets.clear();
-    retryParameters.reset();
+    retryDecoderSeed.reset();
     retryBytes = 0;
   }
 
   void rememberRetryPacket(bool recoveryIdr = false) {
-    if (!hardware.enabled() || !tap) return;
+    if (!hardware.enabled() || !tap || !tap->decoderSeedBeforePacket()) return;
     const auto& parameters = tap->parameters();
     bool parameterSetsChanged = false;
     if (tap->idr() && parameters && !parameters->extradata.empty()) {
@@ -521,7 +525,7 @@ struct RtspCameraDecoder::Impl {
       discardRetryPackets();
       return;
     }
-    if (retryPackets.empty()) retryParameters = parameters;
+    if (retryPackets.empty()) retryDecoderSeed = tap->decoderSeedBeforePacket();
     retryPackets.push_back(std::move(copy));
     retryBytes += packet->size;
   }
@@ -539,8 +543,8 @@ struct RtspCameraDecoder::Impl {
   bool replayBufferedPackets(const char* reason) {
     if (retryPackets.empty()) return false;
     waitForSoftwareIdr(reason);
-    openCodec(nullptr, retryParameters.get());
-    retryParameters.reset();
+    openCodec(nullptr, retryDecoderSeed.get());
+    retryDecoderSeed.reset();
     retryBytes = 0;
     awaitIdr = false;
     draining = false;
@@ -804,7 +808,8 @@ struct RtspCameraDecoder::Impl {
   std::optional<HardwareVideoProfile> checkedVulkanProfile;
   std::optional<ProfileTransition> profileTransition;
   std::deque<std::unique_ptr<AVPacket, PacketCloser>> retryPackets;
-  std::shared_ptr<const CameraH264Parameters> retryParameters, lastIdrParameters;
+  std::shared_ptr<const std::vector<uint8_t>> retryDecoderSeed;
+  std::shared_ptr<const CameraH264Parameters> lastIdrParameters;
   AVStream* stream{};
   const AVCodec* decoder{};
   int retryBytes{};
