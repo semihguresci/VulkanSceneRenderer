@@ -91,6 +91,13 @@ bool finite(glm::dvec3 point) {
   return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z);
 }
 
+std::optional<glm::dvec3> robotRendererPosition(glm::dvec3 meters, double metersPerRendererUnit,
+                                                glm::dvec3 rootTranslation) {
+  // Inverse of the building-local REP-103 transform in coordinate-conventions.md.
+  const auto position = glm::dvec3(-meters.y, meters.z, -meters.x) / metersPerRendererUnit + rootTranslation;
+  return finite(position) ? std::optional{position} : std::nullopt;
+}
+
 ImVec2 screenPoint(const ImGuiViewport& viewport, glm::dvec3 ndc) {
   // Vulkan flips Y in the viewport. ImGui coordinates start at the top left.
   return {viewport.Pos.x + static_cast<float>(0.5 * std::clamp(ndc.x, -32.0, 32.0) + 0.5) * viewport.Size.x,
@@ -482,10 +489,7 @@ std::optional<glm::dvec3> RendererFrontend::bimTwinRendererPosition(glm::dvec3 m
   const auto& model = *subs_.bimManager;
   const auto* labels = bimTwinModelLabels(bimTwin_->replay->recording().sourceNamespace);
   if (!labels || !labels->metersPerRendererUnit) return std::nullopt;
-  const auto scale = *labels->metersPerRendererUnit;
-  // Inverse of the building-local REP-103 transform in coordinate-conventions.md.
-  const auto position = glm::dvec3(-meters.y, meters.z, -meters.x) / scale + glm::dvec3(model.rootTranslation());
-  return finite(position) ? std::optional{position} : std::nullopt;
+  return robotRendererPosition(meters, *labels->metersPerRendererUnit, glm::dvec3(model.rootTranslation()));
 }
 
 std::optional<glm::dvec3> RendererFrontend::bimTwinAssetPosition(std::string_view entity) const {
@@ -508,13 +512,15 @@ std::optional<glm::dvec3> RendererFrontend::bimTwinAssetPosition(std::string_vie
 }
 
 void RendererFrontend::drawLiveRobotPose(glm::dvec3 position, double yaw,
-                                        const robotics::TwinSensorFrustum* camera) {
+                                        const robotics::TwinSensorFrustum* camera, double metersPerRendererUnit) {
   refreshCameraData();
   const auto& viewport = *ImGui::GetMainViewport();
   const glm::dmat4 viewProjection(buffers_.cameraData.unjitteredViewProj);
+  const glm::dvec3 rootTranslation(subs_.bimManager->rootTranslation());
   auto* overlay = ImGui::GetBackgroundDrawList();
   const auto segment = [&](glm::dvec3 a, glm::dvec3 b, ImU32 color, float width) {
-    const auto start = bimTwinRendererPosition(a), end = bimTwinRendererPosition(b);
+    const auto start = robotRendererPosition(a, metersPerRendererUnit, rootTranslation);
+    const auto end = robotRendererPosition(b, metersPerRendererUnit, rootTranslation);
     if (start && end) {
       const auto line = projectSegment(viewport, viewProjection * glm::dvec4(*start, 1.0),
                                         viewProjection * glm::dvec4(*end, 1.0));
@@ -533,7 +539,7 @@ void RendererFrontend::drawLiveRobotPose(glm::dvec3 position, double yaw,
   const auto direction = glm::dvec3(std::cos(yaw), std::sin(yaw), 0.0);
   segment(position, position + direction * 0.45, markerBorder, 5.0f);
   segment(position, position + direction * 0.45, robotColor, 2.5f);
-  if (const auto world = bimTwinRendererPosition(position)) {
+  if (const auto world = robotRendererPosition(position, metersPerRendererUnit, rootTranslation)) {
     if (const auto screen = projectPoint(viewProjection, viewport, *world)) {
       overlay->AddCircleFilled(*screen, 7.0f, markerBorder);
       overlay->AddCircleFilled(*screen, 5.0f, robotColor);

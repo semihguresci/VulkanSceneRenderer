@@ -61,12 +61,15 @@ def exercise(editor, work, watched, model_source, expected_revision):
         verify_revision(sample, expected_revision)
         return state
 
-    initial = wait_sensor('the initial Robot Sensors previews', lambda state: state.get('imagesReady'), timeout=90)
+    wait_sensor('Robot Sensors to start polling', lambda state: 'imagesReady' in state, timeout=90)
+    pending = watched.with_suffix('.pending')
+    pending.write_bytes(packet(model_source, INITIAL, 100, 1., (208, 64, 32), 0))
+    pending.replace(watched)
+    initial = wait_sensor('the initial Robot Sensors previews', lambda state: state.get('imagesReady'))
     validate_presented(initial, sequence=INITIAL, tick=100, x=1., missing_pixels=0)
-    assert not initial['readError'], initial
+    assert not initial['readError'] and not initial['stale'], initial
     write_json(work / 'initial.json', initial)
 
-    pending = watched.with_suffix('.pending')
     pending.write_bytes(b'broken\n')
     pending.replace(watched)
     malformed_stamp = watched.stat().st_mtime_ns
@@ -113,7 +116,6 @@ def main():
     print(f'Evidence {work}', flush=True)
     model_source = fingerprint(MODEL)
     watched = work / 'latest.sensors'
-    watched.write_bytes(packet(model_source, INITIAL, 100, 1., (208, 64, 32), 0))
     (work / 'vk_layer_settings.txt').write_text('khronos_validation.validate_sync = true\n', encoding='ascii')
     env = {**os.environ, 'VK_LAYER_SETTINGS_PATH': str(work), 'VK_LOADER_DEBUG': 'layer',
            'VK_LOADER_LAYERS_DISABLE': '~implicit~'}

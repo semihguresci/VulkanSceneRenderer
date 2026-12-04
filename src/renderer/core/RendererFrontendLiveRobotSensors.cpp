@@ -89,15 +89,17 @@ std::optional<SnapshotRead> readSnapshot(const std::filesystem::path& path,
   return result;
 }
 
-bool matchesModel(const BimManager* model, const Frame& frame) {
+std::optional<double> matchedModelScale(const BimManager* model, const Frame& frame) {
   const auto* labels = model && model->hasScene() ? model->sensorLabels() : nullptr;
   if (!labels || !labels->sceneSource || !labels->metersPerRendererUnit)
-    return false;
+    return std::nullopt;
   const auto& source = *labels->sceneSource;
   const double actualScale = source.metersPerUnscaledRendererUnit;
   const double expectedScale = frame.sceneSource.metersPerUnscaledRendererUnit;
-  return source.layers == frame.sceneSource.layers &&
-         std::abs(actualScale - expectedScale) <= 1e-6 * std::max(actualScale, expectedScale);
+  if (source.layers == frame.sceneSource.layers &&
+      std::abs(actualScale - expectedScale) <= 1e-6 * std::max(actualScale, expectedScale))
+    return labels->metersPerRendererUnit;
+  return std::nullopt;
 }
 
 float depthLimit(const Frame& frame, float manualLimit) {
@@ -441,7 +443,7 @@ void RendererFrontend::drawLiveRobotSensors(const ui::GuiPanelBounds& panel) {
       if (actionEnd + style.ItemSpacing.x + overlayWidth <= contentEnd)
         ImGui::SameLine();
       ImGui::Checkbox("Scene overlay", &state.overlay);
-      if (!matchesModel(subs_.bimManager.get(), *frame)) {
+      if (!matchedModelScale(subs_.bimManager.get(), *frame)) {
         ImGui::PushTextWrapPos(0.f);
         ImGui::TextColored(sensorColor(0xF2BC7B, linearOutput), "Sensor source differs from this BIM model");
         ImGui::PopTextWrapPos();
@@ -528,13 +530,16 @@ void RendererFrontend::drawLiveRobotOverlay() {
     return;
   const auto& state = *liveRobotSensors_;
   const auto& frame = *state.shown;
-  if ((!state.paused && state.stale(Clock::now())) || !matchesModel(subs_.bimManager.get(), frame))
+  if (!state.paused && state.stale(Clock::now()))
+    return;
+  const auto scale = matchedModelScale(subs_.bimManager.get(), frame);
+  if (!scale)
     return;
   const auto& base = frame.positionMeters;
   const double displayedFar = std::min(frame.farMeters, std::max(3.0, frame.nearMeters * 1.1));
   const robotics::TwinSensorFrustum camera{frame.width, frame.height, frame.fx, frame.fy, frame.cx, frame.cy,
                                             frame.nearMeters, displayedFar, frame.worldFromCamera};
-  drawLiveRobotPose({base[0], base[1], base[2]}, frame.yawRadians, &camera);
+  drawLiveRobotPose({base[0], base[1], base[2]}, frame.yawRadians, &camera, *scale);
 }
 
 void RendererFrontend::appendLiveRobotTelemetry(nlohmann::json& json) const {
@@ -546,7 +551,7 @@ void RendererFrontend::appendLiveRobotTelemetry(nlohmann::json& json) const {
                         {"uploadError", state.uploadError}};
   if (state.shown) {
     const auto& frame = *state.shown;
-    status.update({{"sourceMatched", matchesModel(subs_.bimManager.get(), frame)}, {"session", frame.session},
+    status.update({{"sourceMatched", matchedModelScale(subs_.bimManager.get(), frame).has_value()}, {"session", frame.session},
                    {"robotId", frame.robotId}, {"tick", frame.tick}, {"sequence", frame.sequence},
                    {"width", frame.width}, {"height", frame.height}, {"lidarBeams", frame.lidarRangesMeters.size()},
                    {"cameraMissingPixels", state.missingPixels},
