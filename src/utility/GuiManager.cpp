@@ -13567,8 +13567,9 @@ void GuiManager::drawSceneControls(
         const auto route = container::renderer::bimFloorPlanViewportRoute(
             activeRenderEngine_, gBufferViewMode_, bimFloorPlanOverlayState_.depthTest);
         using container::renderer::BimFloorPlanViewportRoute;
-        if (bimInspection.hasFloorPlanLineworkForView &&
-            !bimInspection.hasFloorPlanLineworkForView(bimFloorPlanOverlayState_.elevationMode)) {
+        const bool hasLinework = !bimInspection.hasFloorPlanLineworkForView ||
+            bimInspection.hasFloorPlanLineworkForView(bimFloorPlanOverlayState_.elevationMode);
+        if (!hasLinework) {
           ImGui::TextWrapped("No floor-plan linework for this elevation and storey selection.");
         } else if (route == BimFloorPlanViewportRoute::ExcludedByDisplayMode) {
           ImGui::TextWrapped("This display mode hides floor plans. Select Lit to see the overlay.");
@@ -13576,6 +13577,12 @@ void GuiManager::drawSceneControls(
           ImGui::TextWrapped("Overview shows the floor plan in the Lit tile.");
         } else if (route == BimFloorPlanViewportRoute::DiagnosticGrayscale) {
           ImGui::TextWrapped("This display mode can show floor plans in grayscale. Select Lit to see line colors.");
+        }
+        if (hasLinework && bimFloorPlanOverlayState_.depthTest &&
+            ((route == BimFloorPlanViewportRoute::SceneColor && gBufferViewMode_ == GBufferViewMode::Lit) ||
+             route == BimFloorPlanViewportRoute::Overview)) {
+          ImGui::TextWrapped("Model surfaces and terrain can hide the plan. "
+                             "Turn off depth testing to draw over them in Lit.");
         }
         ImGui::ColorEdit3("Floor plan color",
                           &bimFloorPlanOverlayState_.color.x);
