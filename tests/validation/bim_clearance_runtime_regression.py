@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+from itertools import product
 import json
 import math
 import os
@@ -70,6 +71,20 @@ def write_sequence(path, viewpoint, layers):
     ], 'sampleFrames': [3], 'telemetryFrames': list(CHECKS)})
 
 
+def write_layer_view(path, model, source_hash):
+    # Selecting a row in the editor also enables its clash layer. Exercise the
+    # same visible view through the capture sequence's viewpoint input.
+    path.write_text(f'''<VisualizationInfo>
+  <ContainerSnapshot MetresPerRendererUnit="0.5">
+    <Camera PositionX="3" PositionY="4" PositionZ="9" RotationX="-16.62" RotationY="95.71"/>
+    <Projection VerticalFieldOfView="40" AspectRatio="1.4705882352941178"/>
+    <BimModelSource Sha256="{source_hash}" ByteSize="{model.stat().st_size}"/>
+    <ViewpointPresentation><Layers ClashLayerVisible="true"/></ViewpointPresentation>
+  </ContainerSnapshot>
+</VisualizationInfo>
+''', encoding='utf-8')
+
+
 def viewport_frame(base, frame):
     return base if frame == max(CHECKS) else base.with_name(f'{base.stem}.frame-{frame:04d}{base.suffix}')
 
@@ -94,6 +109,18 @@ def check_witness_overlay(png, state, gap):
     cyan = sum(count for count, (red, green, blue) in region.getcolors(maxcolors=143)
                if blue > 225 and green > 195 and blue > red + 20)
     assert cyan >= 10, f'Missing clearance witness between projected endpoints {points}'
+    return cyan
+
+
+def read_gap_viewpoint(viewpoint):
+    root = ET.parse(viewpoint).getroot()
+    selected = sorted(part.attrib['IfcGuid'] for part in root.findall('./Components/Selection/Component'))
+    assert selected == [guid(1), guid(2)], selected
+    xs = [float(root.findtext(f'./Lines/Line/{side}Point/X')) for side in ('Start', 'End')]
+    assert all(math.isclose(actual, expected, abs_tol=1e-6) for actual, expected in zip(xs, (1., 1.075), strict=True)), xs
+    companion = ET.parse(f'{viewpoint}.container.xml').getroot()
+    assert companion.attrib['VisualizationSha256'] == hashlib.sha256(viewpoint.read_bytes()).hexdigest()
+    return root, xs
 
 
 def validate(output, base, viewpoint, source_hash):
@@ -126,16 +153,131 @@ def validate(output, base, viewpoint, source_hash):
             assert math.isclose(math.dist(*points), .6, abs_tol=2e-6), gap
         witnesses[frame] = gap
 
-    root = ET.parse(viewpoint).getroot()
-    selected = sorted(part.attrib['IfcGuid'] for part in root.findall('./Components/Selection/Component'))
-    assert selected == [guid(1), guid(2)], selected
-    a = root.findtext('./Lines/Line/StartPoint/X')
-    b = root.findtext('./Lines/Line/EndPoint/X')
-    assert math.isclose(float(a), 1., abs_tol=1e-6) and math.isclose(float(b), 1.075, abs_tol=1e-6), (a, b)
-    companion = ET.parse(f'{viewpoint}.container.xml').getroot()
-    assert companion.attrib['VisualizationSha256'] == hashlib.sha256(viewpoint.read_bytes()).hexdigest()
+    _, xs = read_gap_viewpoint(viewpoint)
     save_json(output / 'clearance-proof.json', {'fixtureSha256': source_hash, 'importScale': 2, 'witnesses': witnesses,
-                                             'exactLimitMeets': True, 'bcfWitnessMetreX': [float(a), float(b)]})
+                                             'exactLimitMeets': True, 'bcfWitnessMetreX': xs})
+
+
+def clearance_command(renderer, model, sequence, base, technique, camera=None):
+    models = ['--model', str(model), '--import-scale', '2']
+    if camera is not None:
+        models = ['--model', str(camera), '--import-scale', '1', '--bim-model', str(model), '--bim-import-scale', '2']
+    return [str(renderer), *models, '--hidden', '--validation', '--msaa', '1', '--no-taa', '--no-bloom',
+            '--no-ray-query', '--no-ddgi', '--render-technique', technique, '--display-mode', 'lit',
+            '--width', '1000', '--height', '680', '--camera-position', '3', '4', '9',
+            '--camera-target', '2', '1', '-1', '--camera-fov', '40', '--sky', 'plain', '--fixed-dt', '.016666667',
+            '--capture-sequence', str(sequence), '--screenshot', str(base)]
+
+
+def projected_points(camera, points):
+    columns = camera['unjitteredViewProjColumns']
+    projected = []
+    for point in points:
+        clip = [sum(column[row] * value for column, value in zip(columns, [*point, 1.], strict=True)) for row in range(4)]
+        assert clip[3] > 0., clip
+        projected.append([clip[0] / clip[3], clip[1] / clip[3]])
+    return projected
+
+
+def verify_focused_gap_viewpoint(path, state, gap):
+    root, _ = read_gap_viewpoint(path)
+
+    def vector(tag):
+        return [float(root.findtext(f'{tag}/{axis}')) for axis in 'XYZ']
+
+    def bcf_axes(position):
+        x, y, z = position
+        return [x * .5, -z * .5, y * .5]
+
+    origin = vector('PerspectiveCamera/CameraViewPoint')
+    direction = vector('PerspectiveCamera/CameraDirection')
+    assert math.dist(origin, bcf_axes(state['camera']['position'])) < 1e-5, origin
+    assert math.isclose(math.hypot(*direction), 1., abs_tol=1e-6), direction
+    toward_pair = [a - b for a, b in zip(bcf_axes([2.075, 1., -1.]), origin, strict=True)]
+    alignment = sum(a * b for a, b in zip(direction, toward_pair, strict=True)) / math.hypot(*toward_pair)
+    assert alignment > .999, f'BCF does not point toward the center of the selected pair: {path}'
+    for side, field in (('Start', 'firstPoint'), ('End', 'secondPoint')):
+        assert math.dist(vector(f'Lines/Line/{side}Point'), bcf_axes(gap[field])) < 1e-6, path
+    return {'path': str(path), 'position': origin, 'direction': direction, 'pairCenterAlignment': alignment}
+
+
+def run_authored_camera(renderer, output, technique, *, generate_only):
+    from bim_bcf_section_viewpoint_runtime_regression import write_authored_camera
+
+    output.mkdir()
+    model, camera, layers = (output / name for name in ('clearance.ifc', 'authored.gltf', 'show-clash-layer.bcfv'))
+    write_model(model)
+    write_authored_camera(camera)
+    source_hash = hashlib.sha256(model.read_bytes()).hexdigest()
+    camera_hash = hashlib.sha256(camera.read_bytes()).hexdigest()
+    write_layer_view(layers, model, source_hash)
+    focused, control = output / 'focused.bcfv', output / 'viewport-control.bcfv'
+    sequence, image = output / 'sequence.json', output / 'clearance.png'
+    samples = {4: 'authored-before', 8: 'focused', 13: 'viewport-control'}
+    select = {'bimClash': {'action': 'select', 'result': 0}}
+    save_json(sequence, {'schemaVersion': 1, 'frames': max(samples), 'sampleFrames': list(samples), 'events': [
+        {'frame': 1, 'bimViewpoint': {'action': 'import', 'path': str(layers)}, 'bimClash': {
+            'action': 'start', 'guidsA': [guid(1)], 'guidsB': [guid(2)], 'minimumClearanceMeters': .1, 'wait': True}},
+        {'frame': 2, 'cameraSelection': {'sourceNode': 1}},
+        {'frame': 5, **select},
+        {'frame': 6, 'bimClash': {'action': 'export', 'path': str(focused)}},
+        {'frame': 9, 'cameraSelection': {'viewport': True}},
+        {'frame': 10, **select},
+        {'frame': 11, 'bimClash': {'action': 'export', 'path': str(control)}},
+    ]})
+    if generate_only:
+        return
+    command = clearance_command(renderer, model, sequence, image, technique, camera)
+    save_json(output / 'command.json', command)
+    (output / 'vk_layer_settings.txt').write_text('khronos_validation.validate_sync = true\n', encoding='ascii')
+    record_capture(command, renderer, output, output / 'clearance.log')
+    assert hashlib.sha256(model.read_bytes()).hexdigest() == source_hash, model
+    assert hashlib.sha256(camera.read_bytes()).hexdigest() == camera_hash, camera
+
+    report = {'technique': technique, 'fixtureSha256': source_hash, 'cameraSha256': camera_hash,
+              'rendererSha256': hashlib.sha256(renderer.read_bytes()).hexdigest(), 'phases': {}}
+    phases = {}
+    corners = tuple(product((0., 4.15), (0., 2.), (-2., 0.)))
+    for frame, label in samples.items():
+        png = image if frame == max(samples) else image.with_name(f'{image.stem}.frame-{frame:04d}{image.suffix}')
+        state = json.loads(png.with_suffix('.telemetry.json').read_bytes())
+        metadata = json.loads(Path(f'{png}.capture.json').read_bytes())
+        assert state['validationEnabled'] and state['technique'] == technique and metadata['includesUi'], png
+        assert Path(state['scene']['auxiliary']).resolve() == model and Path(state['scene']['primary']).resolve() == camera, png
+        clash = state['bimClash']
+        pair, = clash['pairs']
+        assert clash['status'] == 'complete' and clash['candidatePairs'] == 1, clash
+        assert sorted(pair['objects']) == [guid(1), guid(2)], pair
+        gap = pair['clearance']
+        assert gap['relation'] == 'Gap' and math.isclose(gap['distanceMeters'], .075, abs_tol=1e-6), gap
+        assert math.isclose(math.dist(gap['firstPoint'], gap['secondPoint']), .15, abs_tol=2e-6), gap
+        authored = state['gltfCameraAuthoring']
+        assert not authored['truncated'] and len(authored['authored']) == 1, authored
+        inventory = {key: authored[key] for key in ('asset', 'revision', 'publications', 'authored', 'evaluated', 'rests', 'cameras')}
+        phases[label] = (png, state, gap)
+        report['phases'][label] = {'image': str(png), 'build': metadata['build'], 'camera': state['camera'],
+                                   'sourceCamera': state['gltfAnimation']['selectedCameraNode'], 'cameraInventory': inventory,
+                                   'selection': state['gui']['selectedBimObjectIndex'], 'clash': clash,
+                                   'projectedBounds': projected_points(state['camera'], corners),
+                                   'projectedGap': projected_points(state['camera'], [gap['firstPoint'], gap['secondPoint']])}
+    result = output / 'clearance-authored-proof.json'
+    save_json(result, report)
+    before = report['phases']['authored-before']
+    assert before['sourceCamera'] == 1 and before['camera']['position'] == [100., 0., 8.], before
+    assert before['clash']['selected'] is None and before['selection'] == -1, before
+    assert all(abs(x) > 1 for x, _ in before['projectedBounds']), before
+    for label, viewpoint in (('focused', focused), ('viewport-control', control)):
+        png, state, gap = phases[label]
+        witness = report['phases'][label]
+        assert witness['sourceCamera'] == -1, f'Selecting the clearance result left the authored camera active: {png}'
+        assert witness['cameraInventory'] == before['cameraInventory'], 'Clearance focus changed the source camera'
+        assert witness['clash']['selected'] == 0 and witness['selection'] == witness['clash']['pairs'][0]['objectIndices'][0], witness
+        assert all(abs(x) < 1 and abs(y) < 1 for x, y in (*witness['projectedBounds'], *witness['projectedGap'])), witness
+        witness['cyanGapPixels'] = check_witness_overlay(png, state, gap)
+        witness['bcf'] = verify_focused_gap_viewpoint(viewpoint, state, gap)
+    assert report['phases']['focused']['camera'] == report['phases']['viewport-control']['camera'], 'Focused camera differs from viewport control'
+    save_json(result, report)
+    print(f'PASS {technique} clearance focus from an authored camera ({result})', flush=True)
 
 
 def main():
@@ -144,6 +286,7 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--generate-only', action='store_true')
     parser.add_argument('--managed-output', action='store_true')
+    parser.add_argument('--authored-camera', action='store_true', help='Verify clearance focus from a selected glTF camera in both raster engines')
     args = parser.parse_args()
     if not args.generate_only and os.environ.get('CONTAINER_RUN_GPU_BIM_CLEARANCE') != '1':
         print('SKIP: set CONTAINER_RUN_GPU_BIM_CLEARANCE=1 to run the clearance fixture.')
@@ -152,31 +295,22 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     if args.managed_output:
         output = Path(tempfile.mkdtemp(prefix='clearance-', dir=output))
+    if args.authored_camera:
+        renderer = args.renderer.resolve(strict=not args.generate_only)
+        for technique in ('forward-raster', 'deferred-raster'):
+            run_authored_camera(renderer, output / technique, technique, generate_only=args.generate_only)
+        return 0
     model, sequence = output / 'clearance.ifc', output / 'clearance.sequence.json'
     base, viewpoint = output / 'clearance.png', output / 'clearance.bcfv'
     write_model(model)
     source_hash = hashlib.sha256(model.read_bytes()).hexdigest()
     layers = output / 'show-clash-layer.bcfv'
-    # Selecting a row in the editor also enables its clash layer. Exercise the
-    # same visible view through the capture sequence's viewpoint input.
-    layers.write_text(f'''<VisualizationInfo>
-  <ContainerSnapshot MetresPerRendererUnit="0.5">
-    <Camera PositionX="3" PositionY="4" PositionZ="9" RotationX="-16.62" RotationY="95.71"/>
-    <Projection VerticalFieldOfView="40" AspectRatio="1.4705882352941178"/>
-    <BimModelSource Sha256="{source_hash}" ByteSize="{model.stat().st_size}"/>
-    <ViewpointPresentation><Layers ClashLayerVisible="true"/></ViewpointPresentation>
-  </ContainerSnapshot>
-</VisualizationInfo>
-''', encoding='utf-8')
+    write_layer_view(layers, model, source_hash)
     write_sequence(sequence, viewpoint, layers)
     if args.generate_only:
         return 0
     renderer = args.renderer.resolve(strict=True)
-    command = [str(renderer), '--model', str(model), '--import-scale', '2', '--hidden', '--validation',
-               '--msaa', '1', '--no-taa', '--no-bloom', '--no-ray-query', '--no-ddgi',
-               '--render-technique', 'deferred-raster', '--display-mode', 'lit', '--width', '1000', '--height', '680',
-               '--camera-position', '3', '4', '9', '--camera-target', '2', '1', '-1', '--camera-fov', '40',
-               '--sky', 'plain', '--fixed-dt', '.016666667', '--capture-sequence', str(sequence), '--screenshot', str(base)]
+    command = clearance_command(renderer, model, sequence, base, 'deferred-raster')
     (output / 'vk_layer_settings.txt').write_text('khronos_validation.validate_sync = true\n', encoding='ascii')
     record_capture(command, renderer, output, output / 'clearance.log')
     assert hashlib.sha256(model.read_bytes()).hexdigest() == source_hash, model

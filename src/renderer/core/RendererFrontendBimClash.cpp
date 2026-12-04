@@ -326,6 +326,11 @@ void RendererFrontend::processBimClashUi() {
 void RendererFrontend::selectBimClash(size_t row) {
   if (!bimClashMatchesScene() || row >= bimClash_.result.hits.size() || !subs_.cameraController)
     throw std::runtime_error("The selected clash is no longer available");
+  if (gltfAnimationCameraNode_) {
+    if (renderSetupPreview_)
+      throw std::invalid_argument("Deactivate the render setup before framing a clash or clearance result");
+    (void)setGltfCameraNode(std::nullopt);
+  }
   const auto& hit = bimClash_.result.hits[row];
   const auto center = glm::vec3((hit.boundsMin + hit.boundsMax) * 0.5);
   const auto radius = static_cast<float>(glm::length(hit.boundsMax - hit.boundsMin) * 0.5);
