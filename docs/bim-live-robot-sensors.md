@@ -246,6 +246,10 @@ the worker drains the software decoder and opens a new hardware codec on that
 device. The RTSP connection stays open and the recorder receives each access
 unit once. A hardware error releases the retained device and returns the
 stream to software.
+If the opening profile requires software, the worker can also keep an
+opened Vulkan device that supports H.264 decode and try it at a later
+compatible IDR. Automatic mode still tries CUDA during startup. A successful
+CUDA decode releases the unused Vulkan device.
 
 If hardware decode fails before the first live frame or the first frame after
 an H.264 parameter-set change, the decoder can retry from a buffered IDR in
@@ -347,6 +351,10 @@ Run with `--profile-recovery` to test the full switch from 4:2:0 to 4:4:4 and
 back to 4:2:0 on one connection. The test checks delayed frames at both
 boundaries, the independent Vulkan camera, and the exact decoder spans in the
 recorded session when `--renderer` is set.
+
+Run with `--startup-profile-recovery` to start the RTSP publication in 4:4:4
+and switch to 4:2:0. The test compares the timed frames in forced Vulkan,
+Automatic and software modes and checks the independent CUDA selection.
 
 To test a pixel aspect change at fixed coded dimensions, replace
 `--include-in-order` with `--aspect-ratio vulkan`.

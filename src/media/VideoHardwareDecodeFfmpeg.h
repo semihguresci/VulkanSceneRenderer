@@ -30,8 +30,10 @@ class HardwareDecode {
  public:
   static constexpr uint32_t kSurfaceLimit = 32;
 
-  void configure(AVCodecContext& context, const AVCodec& codec, const VideoHardwareOptions& options) {
+  void configure(AVCodecContext& context, const AVCodec& codec, const VideoHardwareOptions& options,
+                 bool recoverOnProfileChange = false) {
     options_ = options;
+    retainStartupDevice_ = recoverOnProfileChange;
     for (const auto backend : hardwareCandidates(options_)) {
       if (backend == VideoHardwareBackend::Software) continue;
       if (backend == VideoHardwareBackend::Vulkan && codec.id != AV_CODEC_ID_H264) {
@@ -48,6 +50,7 @@ class HardwareDecode {
     }
     if (!selectNext(context, true)) {
       info_.reason = options.configurationError.empty() ? std::move(attemptFailures_) : options.configurationError;
+      suspendStartupVulkan();
       return;
     }
     attachCodec(context);
@@ -56,6 +59,7 @@ class HardwareDecode {
   void useSoftware(std::string reason, std::string vulkanDeviceUuid = {}) {
     selectSoftware(std::move(reason), std::move(vulkanDeviceUuid));
     device_ = {};
+    suspendStartupVulkan();
   }
 
   // The caller has drained and released the old codec and its frames.
@@ -125,6 +129,9 @@ class HardwareDecode {
     av_frame_move_ref(&frame, host.get());
     discardUnusedFramePools();
     if (info_.backend != backend_) {
+      // Automatic mode has now produced a picture on its selected backend.
+      startupVulkan_ = {};
+      retainStartupDevice_ = false;
       info_.backend = backend_;
       info_.device = device_.name;
       info_.reason = attemptFailures_;
@@ -147,6 +154,24 @@ class HardwareDecode {
     AvBufferRefPtr reference;
     AVPixelFormat sourceFormat;
   };
+
+  struct StartupVulkan {
+    HardwareDevice device;
+    AVPixelFormat format{AV_PIX_FMT_NONE};
+  };
+
+  void retainStartupVulkan(HardwareDevice& device, AVPixelFormat format, const HardwareVideoProfileCheck& rejection) {
+    if (retainStartupDevice_ && rejection.profileSpecific)
+      startupVulkan_ = {std::move(device), format};
+  }
+
+  void suspendStartupVulkan() {
+    if (startupVulkan_.device.reference) {
+      device_ = std::move(startupVulkan_.device);
+      format_ = startupVulkan_.format;
+    }
+    retainStartupDevice_ = false;
+  }
 
   void selectSoftware(std::string reason, std::string vulkanDeviceUuid) {
     backend_ = VideoHardwareBackend::Software;
@@ -231,6 +256,7 @@ class HardwareDecode {
         const auto rejected = checkHardwareVideoProfile(device, VideoHardwareDirection::Decode, profile(context, context.pix_fmt));
         if (!rejected.reason.empty()) {
           recordFailure(describeHardwareVideoFailure(candidate.backend, device.name, rejected.reason));
+          retainStartupVulkan(device, candidate.format, rejected);
           continue;
         }
       }
@@ -243,17 +269,18 @@ class HardwareDecode {
   }
 
   bool setupFrames(AVCodecContext& context, const AVPixelFormat* choices) {
-    while (*choices != AV_PIX_FMT_NONE && *choices != format_) ++choices;
-    if (*choices == AV_PIX_FMT_NONE) {
-      recordFailure(failure("The decoder does not support this stream profile or pixel format."));
-      return false;
-    }
     if (backend_ == VideoHardwareBackend::Vulkan) {
       const auto rejected = checkHardwareVideoProfile(device_, VideoHardwareDirection::Decode, profile(context, context.sw_pix_fmt));
       if (!rejected.reason.empty()) {
         recordFailure(failure(rejected.reason));
+        retainStartupVulkan(device_, format_, rejected);
         return false;
       }
+    }
+    while (*choices != AV_PIX_FMT_NONE && *choices != format_) ++choices;
+    if (*choices == AV_PIX_FMT_NONE) {
+      recordFailure(failure("The decoder does not support this stream profile or pixel format."));
+      return false;
     }
     AVBufferRef* reference = nullptr;
     const auto parameters = avcodec_get_hw_frames_parameters(&context, device_.reference.get(), format_, &reference);
@@ -338,6 +365,7 @@ class HardwareDecode {
   }
 
   HardwareDevice device_;
+  StartupVulkan startupVulkan_;
   VideoHardwareOptions options_;
   VideoHardwareInfo info_;
   std::vector<Candidate> candidates_;
@@ -348,6 +376,7 @@ class HardwareDecode {
   std::shared_ptr<std::atomic_uint32_t> inUse_;
   const char* callbackFailure_{};
   std::string attemptFailures_;
+  bool retainStartupDevice_{};
   bool setupFailed_{};
 };
 
