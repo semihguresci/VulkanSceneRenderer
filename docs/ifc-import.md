@@ -186,7 +186,9 @@ A terrain pick in the viewport updates the map point. The point readout shows
 imagery coverage and elevation separately, with the source pixel and feature
 attributes when available. Terrain draping uses orthophotos and ordinary
 vector overlays. Layers marked **Regional geology context** appear in the
-Site Map and its feature picker.
+Site Map and its feature picker. If the regional overlays exceed the map
+drawing budget, the map and terrain keep the ordinary layers visible. Hide
+or crop regional overlays to bring their features back into the preview.
 Save the workspace to keep layer paths, presentation settings and the map
 selection. Keep the PNG and its world file together when moving the workspace.
 

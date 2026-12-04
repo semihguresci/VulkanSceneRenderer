@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <stop_token>
 #include <vector>
 
@@ -38,6 +39,11 @@ struct SiteMapDrapeInput {
   const util::SiteMapLayerSettings& settings;
   const util::SiteMapImage* image{};
   const util::SiteMapVector* vector{};
+};
+
+class SiteMapRasterBudgetExceeded final : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
 };
 
 // Layers run back to front. Preserve the source-aligned grid when it fits,
