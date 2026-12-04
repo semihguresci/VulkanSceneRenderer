@@ -32,6 +32,9 @@ folder. Close the renderer and finish capture jobs before upgrading.
 Run the newer installer against the registered application directory. During
 an upgrade, Setup removes previously packaged DLLs and compiled shaders that
 the new version omits when the installed bytes still match the old package.
+When upgrading from the robotics preview to the ordinary package, Setup
+also removes omitted preview tools, the preview guide, and the example IFC
+when their installed bytes match the previous package inventory.
 Use **Settings → Apps → Installed apps → VulkanSceneRenderer → Uninstall**
 to remove the application. For a portable upgrade, extract the newer ZIP
 into a separate folder and open your existing project from there.

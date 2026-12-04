@@ -278,6 +278,19 @@ class InstallerPayloadTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"Missing offline preview help links.*Project notices"):
             smoke.verify_manifest(self.expected)
 
+    def test_historical_preview_inventory_can_verify_bytes_without_requiring_new_help_links(self):
+        self.add_help_index()
+        self.add_robotics_help()
+        guide = "docs/bim-robotics-preview.md"
+        self.write_help_page(guide, "[Dataset format](https://example.test/old-dataset-guide)\n")
+        self.assertEqual(smoke.verify_manifest(self.expected, require_preview_local_links=False), self.manifest)
+        self.write_help_page(guide, "[Dataset format](missing-local-file.md)\n")
+        with self.assertRaisesRegex(RuntimeError, "Missing or invalid offline help link"):
+            smoke.verify_manifest(self.expected, require_preview_local_links=False)
+        (self.expected / guide).write_text("Modified preview help\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "Payload hash mismatch"):
+            smoke.verify_manifest(self.expected, require_preview_local_links=False)
+
     def test_offline_help_rejects_missing_and_escaping_targets(self):
         self.add_help_index()
         guide = "docs/sensor-camera-datasets.md"
@@ -326,6 +339,23 @@ class InstallerPayloadTests(unittest.TestCase):
         notice.unlink()
         with self.assertRaises((OSError, RuntimeError)):
             smoke.verify_installed_payload(self.install, self.expected, self.manifest)
+
+
+class PreviewRetirementTests(unittest.TestCase):
+    def setUp(self):
+        self.previous = {"robotics_preview": True, "runtime_sha256": {
+            **dict.fromkeys(smoke.ROBOTICS_PREVIEW_PAYLOAD, "a" * 64), "tools/another-script.py": "b" * 64,
+        }}
+        self.current = {"robotics_preview": False, "runtime_sha256": {"TOOLS/ROBOTICS_PREVIEW_DATASET.PY": "c" * 64}}
+
+    def test_expected_retirement_only_includes_managed_paths_absent_from_current_inventory(self):
+        result = smoke.preview_files_to_retire(self.previous, self.current)
+        self.assertEqual(result, dict.fromkeys(smoke.ROBOTICS_PREVIEW_PAYLOAD - {"tools/robotics_preview_dataset.py"}, "a" * 64))
+
+    def test_missing_old_preview_payload_cannot_satisfy_lifecycle(self):
+        del self.previous["runtime_sha256"]["BimRoboticsSim.exe"]
+        with self.assertRaisesRegex(RuntimeError, "prior preview inventory omits managed robotics files"):
+            smoke.preview_files_to_retire(self.previous, self.current)
 
 
 class OrdinaryInstallerPreflightTests(unittest.TestCase):
