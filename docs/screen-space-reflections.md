@@ -62,8 +62,10 @@ Transparency and participating media composite after opaque reflections.
 
 In either raster Lit view, floor plans and other BIM display overlays stay out
 of opaque reflection inputs. The direct view still shows them with their selected
-depth test. In Deferred, native scene points, curves, and strokes can contribute
-during lighting.
+depth test, including while viewing reflection diagnostics. Scene-linear
+diagnostic EXRs contain the reflection values without these display overlays.
+In Deferred, native scene points, curves, and strokes can contribute during
+lighting.
 
 In the 480×360 floor-plan capture, the direct green line remained visible on
 85 pixels over the red card. The unwanted line covered 68 pixels in the

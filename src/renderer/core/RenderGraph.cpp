@@ -1716,8 +1716,7 @@ uint64_t RenderGraph::computePreparedFrameSignature(
     mixDrawList(params.bim.floorPlanDrawCommands);
   }
   if (params.runtime.activeTechnique == RenderTechniqueId::DeferredRaster &&
-      params.debug.screenReflections != ScreenReflectionMode::Off &&
-      screenReflectionDebugView(params.debug.screenReflections) == 0u) {
+      params.debug.screenReflections != ScreenReflectionMode::Off) {
     mix(hasDeferredRasterBimDisplayOverlays(params));
   }
   mix(params.shadows.localShadowLayerCount);
