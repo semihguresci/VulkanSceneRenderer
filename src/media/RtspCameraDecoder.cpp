@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cstdarg>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <string_view>
 #include <thread>
@@ -67,6 +68,7 @@ constexpr int64_t kMaxPixels = 16'777'216;
 constexpr int kMaxPacketBytes = 8 * 1024 * 1024;
 constexpr int kMaxReadBytes = 64 * 1024 * 1024;
 constexpr unsigned kMaxPackets = 2048;
+constexpr std::size_t kMaxStartupPackets = 64;
 
 void checkOptions(const RtspCameraOptions& options) {
   if (options.openTimeout < 100ms || options.openTimeout > 30s ||
@@ -353,10 +355,12 @@ class PacketTap {
 
   bool idr() const noexcept { return idr_; }
   const std::optional<HardwareVideoProfile>& idrProfile() const noexcept { return idrProfile_; }
+  const std::shared_ptr<const CameraH264Parameters>& parameters() const noexcept { return format_; }
 
-  void restoreParameterSets(AVCodecContext& codec) const {
-    if (!format_ || format_->extradata.empty()) return;
-    const auto& configuration = format_->extradata;
+  void restoreParameterSets(AVCodecContext& codec, const CameraH264Parameters* snapshot) const {
+    const auto* parameters = snapshot ? snapshot : format_.get();
+    if (!parameters || parameters->extradata.empty()) return;
+    const auto& configuration = parameters->extradata;
     auto* data = static_cast<uint8_t*>(av_mallocz(configuration.size() + AV_INPUT_BUFFER_PADDING_SIZE));
     if (!data) throw RtspCameraError(Error::Connection);
     std::memcpy(data, configuration.data(), configuration.size());
@@ -449,11 +453,11 @@ struct RtspCameraDecoder::Impl {
     if (options.packetTap || hardware.enabled()) tap.emplace(decoder, parameters, options.packetTap);
   }
 
-  void openCodec(const VideoHardwareOptions* options) {
+  void openCodec(const VideoHardwareOptions* options, const CameraH264Parameters* restartParameters = nullptr) {
     codec.reset(avcodec_alloc_context3(decoder));
     if (!codec) throw RtspCameraError(Error::Connection);
     watch.require(avcodec_parameters_to_context(codec.get(), stream->codecpar), Error::Unsupported);
-    if (awaitIdr && tap) tap->restoreParameterSets(*codec);
+    if (awaitIdr && tap) tap->restoreParameterSets(*codec, restartParameters);
     codec->thread_count = 1;
     codec->thread_type = 0;
     codec->max_pixels = kMaxPixels;
@@ -476,6 +480,39 @@ struct RtspCameraDecoder::Impl {
     awaitIdr = true;
   }
 
+  void discardStartupPackets() {
+    startupPackets.clear();
+    startupParameters.reset();
+    startupBytes = 0;
+  }
+
+  void rememberStartupPacket() {
+    if (presented || !hardware.enabled() || !tap || (startupPackets.empty() && !tap->idr())) return;
+    if (startupPackets.size() == kMaxStartupPackets || packet->size > kMaxPacketBytes - startupBytes) {
+      discardStartupPackets();
+      return;
+    }
+    std::unique_ptr<AVPacket, PacketCloser> copy(av_packet_clone(packet.get()));
+    if (!copy) {
+      discardStartupPackets();
+      return;
+    }
+    if (startupPackets.empty()) startupParameters = tap->parameters();
+    startupPackets.push_back(std::move(copy));
+    startupBytes += packet->size;
+  }
+
+  bool replayStartup(const char* reason) {
+    if (startupPackets.empty()) return false;
+    waitForSoftwareIdr(reason);
+    openCodec(nullptr, startupParameters.get());
+    startupParameters.reset();
+    startupBytes = 0;
+    awaitIdr = false;
+    draining = false;
+    return true;
+  }
+
   std::string rejectionAtIdr() {
     if (!tap || hardware.info().backend != VideoHardwareBackend::Vulkan) return {};
     const auto& profile = tap->idrProfile();
@@ -495,15 +532,24 @@ struct RtspCameraDecoder::Impl {
   }
 
   bool sendPacket(int& bytes, unsigned& packets) {
+    if (!hardware.enabled() && !awaitIdr && !startupPackets.empty()) {
+      // These access units already went to the recorder. Replay only to the
+      // decoder, with the original packet timing and arrival metadata.
+      const auto sent = avcodec_send_packet(codec.get(), startupPackets.front().get());
+      watch.require(sent, Error::Connection);
+      startupPackets.pop_front();
+      return true;
+    }
     for (;;) {
       watch.check();
-      const auto read = av_read_frame(format.get(), packet.get());
+      const auto read = inputEnded ? AVERROR_EOF : av_read_frame(format.get(), packet.get());
       watch.check();
       if (read == AVERROR(EAGAIN)) {
         std::this_thread::sleep_for(1ms);
         continue;
       }
       if (read == AVERROR_EOF) {
+        inputEnded = true;
         if (awaitIdr) return false;
         const auto sent = avcodec_send_packet(codec.get(), nullptr);
         hardware.check(sent, "Could not drain the hardware decoder.");
@@ -556,11 +602,16 @@ struct RtspCameraDecoder::Impl {
         watch.require(sent, Error::Connection);
         return true;
       }
+      rememberStartupPacket();
       auto sent = avcodec_send_packet(codec.get(), packet.get());
       try {
         watch.check();
         hardware.check(sent, "Could not feed a camera packet to the hardware decoder.");
       } catch (const detail::HardwareDecodeFailure& error) {
+        if (replayStartup(error.what())) {
+          av_packet_unref(packet.get());
+          return true;
+        }
         waitForSoftwareIdr(error.what());
         if (!tap || !tap->idr()) {
           av_packet_unref(packet.get());
@@ -645,7 +696,10 @@ struct RtspCameraDecoder::Impl {
             if (received >= 0) {
               checkDimensions(frame->width, frame->height);
               hardware.receive(*frame);
-              return convert();
+              auto result = convert();
+              if (!presented && hardware.enabled()) discardStartupPackets();
+              presented = true;
+              return result;
             }
             if (!formatFallback.empty()) {
               if (received != AVERROR_EOF)
@@ -664,13 +718,16 @@ struct RtspCameraDecoder::Impl {
             finishFormatFallback();
             continue;
           }
+          if (replayStartup(error.what())) continue;
           waitForSoftwareIdr(error.what());
           if (draining) break;
         }
       }
+      discardStartupPackets();
       format.reset();
       return std::nullopt;
     } catch (...) {
+      discardStartupPackets();
       format.reset();
       throw;
     }
@@ -686,10 +743,13 @@ struct RtspCameraDecoder::Impl {
   std::unique_ptr<SwsContext, decltype(&sws_freeContext)> scale{nullptr, sws_freeContext};
   std::optional<PacketTap> tap;
   std::optional<HardwareVideoProfile> checkedVulkanProfile;
+  std::deque<std::unique_ptr<AVPacket, PacketCloser>> startupPackets;
+  std::shared_ptr<const CameraH264Parameters> startupParameters;
   std::string formatFallback;
   AVStream* stream{};
   const AVCodec* decoder{};
-  bool draining{}, awaitIdr{};
+  int startupBytes{};
+  bool draining{}, awaitIdr{}, presented{}, inputEnded{};
 };
 
 RtspCameraDecoder::RtspCameraDecoder(const RtspCameraOptions& options, std::stop_token stop)

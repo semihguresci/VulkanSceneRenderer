@@ -238,6 +238,12 @@ it returns the delayed Vulkan frames and then decodes the retained IDR in
 software. The RTSP connection stays open and the recorder receives each
 compressed access unit once.
 
+If hardware decode fails before the first live frame is presented, the decoder
+can retry from a buffered IDR in software. It holds up to 64 startup access
+units and 8 MiB of packet payload. Replay retains the original timestamps and
+arrival times and does not send the packets to the recorder again. If there is
+no complete startup buffer, software decode resumes at the next IDR.
+
 **Stream details** in Camera player and the local video player show the actual
 backend, device and fallback reason. If local playback opens a Vulkan device
 and falls back on the first frame, the hardware diagnostics retain that

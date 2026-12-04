@@ -50,12 +50,15 @@ int probeRtsp(const char* url) {
         payloadHash *= 1099511628211ull;
       }
       emit({{"kind", "packet"}, {"pts", timestamp(packet.pts)}, {"idr", packet.idr},
+            {"receivedNs", std::chrono::duration_cast<std::chrono::nanoseconds>(packet.received - start).count()},
             {"bytes", packet.bytes.size()}, {"payloadHash", payloadHash}});
     }});
     while (auto frame = decoder.next()) {
       const auto pixel = (std::size_t(frame->height / 2) * frame->width + frame->width / 2) * 4;
       emit({{"kind", "frame"}, {"pts", timestamp(frame->pts)}, {"timeBase", timeBase(frame->timeBase)},
             {"width", frame->width}, {"height", frame->height},
+            {"receivedNs", std::chrono::duration_cast<std::chrono::nanoseconds>(frame->received - start).count()},
+            {"receiveIsPacket", frame->receiveIsPacket},
             {"rgb", {frame->rgba.at(pixel), frame->rgba.at(pixel + 1), frame->rgba.at(pixel + 2)}},
             {"hardware", videoHardwareTelemetry(frame->hardware)}});
     }
