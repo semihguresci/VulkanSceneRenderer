@@ -596,8 +596,8 @@ void CameraController::toggleProjectionMode(uint32_t nodeIndex) {
       .verticalFieldOfViewDegrees = 0.0f,
       .orthographicViewHeight = 0.0f,
       .aspectRatio = current->aspectRatio,
-      .fixedAspect = current->fixedAspect,
-      .clipRange = current->clipRange};
+      .clipRange = current->clipRange,
+      .fixedAspect = current->fixedAspect};
   if (next.clipRange) {
     auto &clip = *next.clipRange;
     if (next.orthographic)
