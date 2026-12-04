@@ -1500,7 +1500,8 @@ private:
   void drawLiveRobotSensors(const container::ui::GuiPanelBounds& panel);
   void drawCameraPlacementWorkspace(const container::ui::GuiPanelBounds& panel);
   void drawLiveRobotOverlay();
-  void drawLiveRobotPose(glm::dvec3 position, double yaw, const robotics::TwinSensorFrustum* camera);
+  void drawLiveRobotPose(glm::dvec3 position, double yaw, const robotics::TwinSensorFrustum* camera,
+                         double metersPerRendererUnit);
   void retireLiveRobotPreviews();
   void drawLocalVideoReview();
   void drawVideoExport();

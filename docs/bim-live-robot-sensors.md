@@ -58,7 +58,9 @@ the camera calibration limits.
 **Pause view** holds the displayed sample while the simulator continues.
 **Resume live** jumps to the latest sample. **Scene overlay** hides or restores
 the robot pose and camera volume. The panel keeps the last complete sample
-when updates stop and marks the feed as stale.
+when updates stop and marks the feed as stale. If the editor temporarily cannot
+read a new snapshot, **Feed issue** stays visible until the file becomes
+readable. The panel then updates the camera images and telemetry together.
 
 ## Monitor independent live cameras
 

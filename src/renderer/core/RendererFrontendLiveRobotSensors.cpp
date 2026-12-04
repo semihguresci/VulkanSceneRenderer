@@ -43,40 +43,63 @@ ImVec4 sensorColor(uint32_t rgb, bool linearOutput) {
   return {channel(16), channel(8), channel(0), 1.f};
 }
 
+struct SnapshotVersion {
+  FileTime modified;
+  uintmax_t bytes{};
+  bool operator==(const SnapshotVersion&) const = default;
+};
+
 struct SnapshotRead {
-  std::optional<FileTime> time;
+  std::optional<SnapshotVersion> version;
   std::shared_ptr<const Frame> frame;
   std::string error;
 };
 
-SnapshotRead readSnapshot(const std::filesystem::path& path, std::optional<FileTime> previous) {
+std::optional<SnapshotRead> readSnapshot(const std::filesystem::path& path,
+                                         std::optional<SnapshotVersion> previous) {
   std::error_code error;
-  const auto modified = std::filesystem::last_write_time(path, error);
+  const auto version = [&] {
+    SnapshotVersion stamp{std::filesystem::last_write_time(path, error)};
+    if (!error)
+      stamp.bytes = std::filesystem::file_size(path, error);
+    return stamp;
+  };
+  const auto observed = version();
   if (error == std::errc::no_such_file_or_directory)
-    return {};
+    return SnapshotRead{};
   if (error)
-    return {{}, {}, error.message()};
-  if (modified == previous)
-    return {modified, {}, {}};
+    return SnapshotRead{.error = error.message()};
+  if (previous == observed)
+    return std::nullopt;
+
+  SnapshotRead result;
   try {
-    auto frame = std::make_shared<Frame>(robotics::readLiveRobotSensorFrame(path));
-    if (std::filesystem::last_write_time(path, error) != modified || error)
-      return {previous, {}, {}};
-    return {modified, std::move(frame), {}};
+    result.frame = std::make_shared<Frame>(robotics::readLiveRobotSensorFrame(path));
+  } catch (const robotics::LiveRobotSensorFormatError& issue) {
+    result.error = issue.what();
+  } catch (const std::invalid_argument& issue) {
+    result.error = issue.what();
   } catch (const std::exception& issue) {
-    return {modified, {}, issue.what()};
+    // Opening or reading the version may succeed on a later poll.
+    return SnapshotRead{.error = issue.what()};
   }
+  if (version() != observed || error)
+    return std::nullopt;
+  result.version = observed;
+  return result;
 }
 
-bool matchesModel(const BimManager* model, const Frame& frame) {
+std::optional<double> matchedModelScale(const BimManager* model, const Frame& frame) {
   const auto* labels = model && model->hasScene() ? model->sensorLabels() : nullptr;
   if (!labels || !labels->sceneSource || !labels->metersPerRendererUnit)
-    return false;
+    return std::nullopt;
   const auto& source = *labels->sceneSource;
   const double actualScale = source.metersPerUnscaledRendererUnit;
   const double expectedScale = frame.sceneSource.metersPerUnscaledRendererUnit;
-  return source.layers == frame.sceneSource.layers &&
-         std::abs(actualScale - expectedScale) <= 1e-6 * std::max(actualScale, expectedScale);
+  if (source.layers == frame.sceneSource.layers &&
+      std::abs(actualScale - expectedScale) <= 1e-6 * std::max(actualScale, expectedScale))
+    return labels->metersPerRendererUnit;
+  return std::nullopt;
 }
 
 float depthLimit(const Frame& frame, float manualLimit) {
@@ -277,8 +300,8 @@ void drawLidar(const Frame& frame, bool compact, bool linearOutput) {
 } // namespace
 
 struct RendererFrontend::LiveRobotSensorState {
-  std::future<SnapshotRead> read;
-  std::optional<FileTime> watched;
+  std::future<std::optional<SnapshotRead>> read;
+  std::optional<SnapshotVersion> watched;
   Clock::time_point pollAgain{};
   Clock::time_point uploadAgain{};
   std::shared_ptr<const Frame> latest, shown;
@@ -324,17 +347,16 @@ void RendererFrontend::processLiveRobotSensors() {
       !svc_.allocationManager.textureImageMatches(state.textures[0]))
     retireLiveRobotPreviews();
   if (state.read.valid() && state.read.wait_for(0ms) == std::future_status::ready) {
-    auto result = state.read.get();
-    if (result.time != state.watched || !result.error.empty())
-      state.readError = std::move(result.error);
-    state.watched = result.time;
-    if (result.frame && (!state.latest || result.frame->session != state.latest->session ||
-                         result.frame->sequence > state.latest->sequence)) {
-      const auto fileAge = FileTime::clock::now() - *result.time;
-      state.latestAt = now - std::clamp(std::chrono::duration_cast<Clock::duration>(fileAge),
-          Clock::duration::zero(), std::chrono::duration_cast<Clock::duration>(lateAfter * 2));
-      state.latest = std::move(result.frame);
-      state.readError.clear();
+    if (auto result = state.read.get()) {
+      state.readError = std::move(result->error);
+      state.watched = result->version;
+      if (result->frame && (!state.latest || result->frame->session != state.latest->session ||
+                            result->frame->sequence > state.latest->sequence)) {
+        const auto fileAge = FileTime::clock::now() - result->version->modified;
+        state.latestAt = now - std::clamp(std::chrono::duration_cast<Clock::duration>(fileAge),
+            Clock::duration::zero(), std::chrono::duration_cast<Clock::duration>(lateAfter * 2));
+        state.latest = std::move(result->frame);
+      }
     }
   }
   if (!state.read.valid() && now >= state.pollAgain) {
@@ -421,7 +443,7 @@ void RendererFrontend::drawLiveRobotSensors(const ui::GuiPanelBounds& panel) {
       if (actionEnd + style.ItemSpacing.x + overlayWidth <= contentEnd)
         ImGui::SameLine();
       ImGui::Checkbox("Scene overlay", &state.overlay);
-      if (!matchesModel(subs_.bimManager.get(), *frame)) {
+      if (!matchedModelScale(subs_.bimManager.get(), *frame)) {
         ImGui::PushTextWrapPos(0.f);
         ImGui::TextColored(sensorColor(0xF2BC7B, linearOutput), "Sensor source differs from this BIM model");
         ImGui::PopTextWrapPos();
@@ -508,13 +530,16 @@ void RendererFrontend::drawLiveRobotOverlay() {
     return;
   const auto& state = *liveRobotSensors_;
   const auto& frame = *state.shown;
-  if ((!state.paused && state.stale(Clock::now())) || !matchesModel(subs_.bimManager.get(), frame))
+  if (!state.paused && state.stale(Clock::now()))
+    return;
+  const auto scale = matchedModelScale(subs_.bimManager.get(), frame);
+  if (!scale)
     return;
   const auto& base = frame.positionMeters;
   const double displayedFar = std::min(frame.farMeters, std::max(3.0, frame.nearMeters * 1.1));
   const robotics::TwinSensorFrustum camera{frame.width, frame.height, frame.fx, frame.fy, frame.cx, frame.cy,
                                             frame.nearMeters, displayedFar, frame.worldFromCamera};
-  drawLiveRobotPose({base[0], base[1], base[2]}, frame.yawRadians, &camera);
+  drawLiveRobotPose({base[0], base[1], base[2]}, frame.yawRadians, &camera, *scale);
 }
 
 void RendererFrontend::appendLiveRobotTelemetry(nlohmann::json& json) const {
@@ -526,7 +551,7 @@ void RendererFrontend::appendLiveRobotTelemetry(nlohmann::json& json) const {
                         {"uploadError", state.uploadError}};
   if (state.shown) {
     const auto& frame = *state.shown;
-    status.update({{"sourceMatched", matchesModel(subs_.bimManager.get(), frame)}, {"session", frame.session},
+    status.update({{"sourceMatched", matchedModelScale(subs_.bimManager.get(), frame).has_value()}, {"session", frame.session},
                    {"robotId", frame.robotId}, {"tick", frame.tick}, {"sequence", frame.sequence},
                    {"width", frame.width}, {"height", frame.height}, {"lidarBeams", frame.lidarRangesMeters.size()},
                    {"cameraMissingPixels", state.missingPixels},
