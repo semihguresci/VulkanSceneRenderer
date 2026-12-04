@@ -202,6 +202,19 @@ bool finiteVector(const glm::vec<Length, Scalar>& value) {
   return true;
 }
 
+std::optional<ViewpointCameraBasis> normalizedCameraBasis(const glm::dvec3& direction, const glm::dvec3& up) {
+  const double directionLength = std::hypot(direction.x, direction.y, direction.z);
+  const double upLength = std::hypot(up.x, up.y, up.z);
+  if (!std::isfinite(directionLength) || directionLength <= 0.0 ||
+      !std::isfinite(upLength) || upLength <= 0.0)
+    return std::nullopt;
+  const glm::dvec3 forward = direction / directionLength;
+  const glm::dvec3 right = glm::cross(forward, up / upLength);
+  const double rightLength = glm::length(right);
+  if (rightLength <= 1.0e-6) return std::nullopt;
+  return ViewpointCameraBasis{glm::vec3(forward), glm::vec3(glm::cross(right / rightLength, forward))};
+}
+
 bool nonDefaultVector(const glm::vec3& value) {
   return value.x != 0.0f || value.y != 0.0f || value.z != 0.0f;
 }
@@ -1036,10 +1049,9 @@ bool readStandardCamera(std::string_view xml, ViewpointSnapshotState& snapshot) 
   TransformControls& camera = snapshot.camera;
   const glm::dvec3 forward = fromBcfAxes(*direction / directionLength);
   glm::dvec3 heading = forward;
-  if (std::hypot(forward.x, forward.z) <= 1.0e-6) {
-    if (const auto up = doubleVectorElement(*cameraBody, "CameraUpVector"))
-      heading = -std::copysign(1.0, forward.y) * fromBcfAxes(*up);
-  }
+  const auto up = doubleVectorElement(*cameraBody, "CameraUpVector");
+  if (std::hypot(forward.x, forward.z) <= 1.0e-6 && up)
+    heading = -std::copysign(1.0, forward.y) * fromBcfAxes(*up);
   camera.position = glm::vec3(fromBcfAxes(*position));
   camera.rotationDegrees.x =
       static_cast<float>(glm::degrees(std::asin(std::clamp(forward.y, -1.0, 1.0))));
@@ -1047,6 +1059,12 @@ bool readStandardCamera(std::string_view xml, ViewpointSnapshotState& snapshot) 
       static_cast<float>(glm::degrees(std::atan2(-heading.z, heading.x)));
   camera.rotationDegrees.z = 0.0f;
   camera.scale = {1.0f, 1.0f, 1.0f};
+  if (up) {
+    if (const auto basis = normalizedCameraBasis(forward, fromBcfAxes(*up));
+        basis && (std::abs(camera.rotationDegrees.x) > 89.0f ||
+                  glm::length(basis->up - cameraUp(basis->direction)) > 1.0e-5f))
+      snapshot.cameraBasis = *basis;
+  }
   snapshot.projection = projection;
   snapshot.standardMetricCoordinates = true;
   return true;
@@ -1206,6 +1224,12 @@ void writeNativeSnapshot(std::ostringstream& stream,
   writeVectorAttributes(stream, "Rotation", snapshot.camera.rotationDegrees);
   writeVectorAttributes(stream, "Scale", snapshot.camera.scale);
   stream << "/>\n";
+  if (snapshot.cameraBasis) {
+    stream << "    <CameraBasis";
+    writeVectorAttributes(stream, "Direction", snapshot.cameraBasis->direction);
+    writeVectorAttributes(stream, "Up", snapshot.cameraBasis->up);
+    stream << "/>\n";
+  }
   if (snapshot.projection) {
     const auto& projection = *snapshot.projection;
     stream << "    <Projection";
@@ -1213,6 +1237,12 @@ void writeNativeSnapshot(std::ostringstream& stream,
     writeAttribute(stream, "VerticalFieldOfView", projection.verticalFieldOfViewDegrees);
     writeAttribute(stream, "OrthographicViewHeight", projection.orthographicViewHeight);
     writeAttribute(stream, "AspectRatio", projection.aspectRatio);
+    if (projection.clipRange) {
+      writeAttribute(stream, "NearPlane", projection.clipRange->nearPlane);
+      writeAttribute(stream, "FarPlane", projection.clipRange->farPlane);
+      writeAttribute(stream, "InfiniteFar", projection.clipRange->infiniteFar);
+    }
+    if (projection.fixedAspect) writeAttribute(stream, "FixedAspect", true);
     stream << "/>\n";
   }
   stream << "    <SelectionState";
@@ -1271,6 +1301,16 @@ bool readNativeSnapshot(std::string_view body, std::string_view metadataTag,
   snapshot.camera.position = readVectorAttributes(*cameraTag, "Position", glm::vec3(0.0f));
   snapshot.camera.rotationDegrees = readVectorAttributes(*cameraTag, "Rotation", glm::vec3(0.0f));
   snapshot.camera.scale = readVectorAttributes(*cameraTag, "Scale", glm::vec3(1.0f));
+  // An older companion supplies the legacy pose and has no separate camera basis.
+  snapshot.cameraBasis.reset();
+  const float missingNumber = std::numeric_limits<float>::quiet_NaN();
+  if (const auto tag = openTag(body, "CameraBasis")) {
+    const ViewpointCameraBasis basis{
+        readVectorAttributes(*tag, "Direction", glm::vec3(missingNumber)),
+        readVectorAttributes(*tag, "Up", glm::vec3(missingNumber))};
+    if (!normalizedCameraBasis(glm::dvec3(basis.direction), glm::dvec3(basis.up))) return false;
+    snapshot.cameraBasis = basis;
+  }
   snapshot.projection.reset();
   if (const auto tag = openTag(body, "Projection")) {
     ViewpointProjectionState projection{};
@@ -1284,6 +1324,19 @@ bool readNativeSnapshot(std::string_view body, std::string_view metadataTag,
         projection.verticalFieldOfViewDegrees >= 180.0f ||
         projection.orthographicViewHeight <= 0.0f || projection.aspectRatio <= 0.0f)
       return false;
+    const auto infiniteFar = attribute(*tag, "InfiniteFar");
+    if (infiniteFar || attribute(*tag, "NearPlane") || attribute(*tag, "FarPlane")) {
+      if (!infiniteFar || (*infiniteFar != "true" && *infiniteFar != "false")) return false;
+      const ViewpointClipRange range{floatAttribute(*tag, "NearPlane", missingNumber),
+                                     floatAttribute(*tag, "FarPlane", missingNumber),
+                                     *infiniteFar == "true"};
+      if (!std::isfinite(range.nearPlane) || !std::isfinite(range.farPlane) ||
+          range.nearPlane < 0.0f || range.farPlane <= range.nearPlane ||
+          (projection.orthographic ? range.infiniteFar : range.nearPlane == 0.0f))
+        return false;
+      projection.clipRange = range;
+    }
+    projection.fixedAspect = boolAttribute(*tag, "FixedAspect", false);
     snapshot.projection = projection;
   }
   if (const auto tag = openTag(body, "SelectionState")) {
@@ -1947,7 +2000,12 @@ std::string exportStandardVisualization(const ViewpointSnapshotState& snapshot,
 
   const double scale = snapshot.standardMetricCoordinates ? 1.0 : snapshot.metresPerRendererUnit;
   const glm::dvec3 position = toBcfAxes(glm::dvec3(snapshot.camera.position) * scale);
-  const auto direction = cameraDirection(snapshot.camera);
+  const auto basis = snapshot.cameraBasis ? normalizedCameraBasis(glm::dvec3(snapshot.cameraBasis->direction),
+                                                                  glm::dvec3(snapshot.cameraBasis->up))
+                                         : std::nullopt;
+  if (snapshot.cameraBasis && !basis) return {};
+  const auto direction = basis ? basis->direction : cameraDirection(snapshot.camera);
+  const auto up = basis ? basis->up : cameraUp(direction);
   const auto projection = snapshot.projection.value_or(ViewpointProjectionState{});
   const double viewHeight = projection.orthographicViewHeight * scale;
   if (!std::isfinite(scale) || scale <= 0.0 || !finiteVector(position) ||
@@ -1977,7 +2035,7 @@ std::string exportStandardVisualization(const ViewpointSnapshotState& snapshot,
   body << "  <" << cameraTag << ">\n";
   writeVector(body, "CameraViewPoint", position, 4);
   writeVector(body, "CameraDirection", toBcfAxes(direction), 4);
-  writeVector(body, "CameraUpVector", toBcfAxes(cameraUp(direction)), 4);
+  writeVector(body, "CameraUpVector", toBcfAxes(up), 4);
   if (projection.orthographic) {
     body << "    <ViewToWorldScale>" << scalar(viewHeight)
          << "</ViewToWorldScale>\n";

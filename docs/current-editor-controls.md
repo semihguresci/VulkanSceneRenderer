@@ -942,9 +942,16 @@ changed to a representable cut before BCF export. For imports with undeclared
 length units, BCF exchange treats the source coordinate unit as a metre. The
 renderer import scale is removed when writing the standard view. [buildingSMART BCF 3.0 visualization format](https://github.com/buildingSMART/BCF-XML/blob/release_3_0/Documentation/README.md#clippingplanes-optional)
 
-Imported cameras use the editor's yaw and pitch controls. External viewers
-that resolve only IFC GUIDs may treat IFCX occurrences that share a GUID as
-one product for visibility.
+If an authored glTF camera is active, capture and export use its evaluated
+position, viewing direction, up direction, and lens. Restoring opens the
+saved view as an editable viewport camera. Keep the companion file to retain
+the authored camera's clipping distances and exact lens aspect ratio. A
+standard `.bcfv` carries the viewing direction and up direction, including
+camera roll. The editor fits its frustum to the viewport and uses the
+viewport's clipping distances.
+
+External viewers that resolve only IFC GUIDs may treat IFCX occurrences that
+share a GUID as one product for visibility.
 
 A viewpoint with a source fingerprint works with a byte-identical model at a
 different path, including its composed source layers. An incompatible revision

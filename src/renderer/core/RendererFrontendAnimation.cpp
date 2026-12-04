@@ -193,14 +193,19 @@ void RendererFrontend::updateGltfAnimation() {
     controls->cameraNode = gltfAnimationCameraNode_ ? static_cast<int>(*gltfAnimationCameraNode_) : -1;
   }
 }
+std::optional<container::geometry::gltf::AnimatedCameraState> RendererFrontend::evaluateGltfAnimationCamera() const {
+  if (!gltfAnimationCameraNode_ || !subs_.sceneManager) return std::nullopt;
+  const auto extent = svc_.swapChainManager.extent();
+  if (!extent.width || !extent.height) return std::nullopt;
+  return container::geometry::gltf::EvaluateAnimatedCamera(
+      subs_.sceneManager->animationSource(), sceneGraph_, *gltfAnimationCameraNode_,
+      float(extent.width) / float(extent.height));
+}
+
 bool RendererFrontend::applyGltfAnimationCamera() {
   gltfAnimationCamera_.reset();
-  if (!gltfAnimationCameraNode_ || !subs_.sceneManager) return false;
-  const auto extent = svc_.swapChainManager.extent();
-  if (!extent.width || !extent.height) return false;
   try {
-    gltfAnimationCamera_ = container::geometry::gltf::EvaluateAnimatedCamera(
-      subs_.sceneManager->animationSource(),sceneGraph_,*gltfAnimationCameraNode_,float(extent.width)/float(extent.height));
+    gltfAnimationCamera_ = evaluateGltfAnimationCamera();
     if (!gltfAnimationCamera_) return false;
     buffers_.cameraData = gltfAnimationCamera_->data;
     if (subs_.sceneController)

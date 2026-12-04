@@ -89,7 +89,12 @@ CameraController::SceneViewBounds sceneViewBoundsFromSceneManager(
 void copyCameraPose(container::scene::BaseCamera &target,
                     const container::scene::BaseCamera &source) {
   target.setPosition(source.position());
-  target.setYawPitch(source.yawDegrees(), source.pitchDegrees());
+  if (source.hasOrientationBasis()) {
+    const glm::vec3 direction = source.frontVector();
+    (void)target.setOrientationBasis(direction, source.upVector(direction));
+  } else {
+    target.setYawPitch(source.yawDegrees(), source.pitchDegrees());
+  }
   target.setScale(source.scale());
 }
 
@@ -129,6 +134,24 @@ glm::vec3 presetForward(container::ui::CameraViewPreset preset) {
 
 bool finiteVec3(const glm::vec3 &value) {
   return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
+}
+
+bool finiteMatrix(const glm::mat4 &matrix) {
+  for (int column = 0; column < 4; ++column) {
+    for (int row = 0; row < 4; ++row) {
+      if (!std::isfinite(matrix[column][row])) return false;
+    }
+  }
+  return true;
+}
+
+container::ui::ViewpointClipRange cameraClipRange(
+    const container::scene::BaseCamera &camera) {
+  if (const auto *perspective = dynamic_cast<const container::scene::PerspectiveCamera *>(&camera)) {
+    return {perspective->nearPlane(), perspective->farPlane(), perspective->infiniteFar()};
+  }
+  const auto &orthographic = static_cast<const container::scene::OrthographicCamera &>(camera);
+  return {orthographic.nearPlane(), orthographic.farPlane(), false};
 }
 
 float smoothStep(float t) {
@@ -334,6 +357,8 @@ void CameraController::lookAt(const glm::vec3 &target) {
 }
 
 void CameraController::setCameraNearFar(float nearPlane, float farPlane) {
+  viewportClipBeforeViewpoint_.reset();
+  if (camera_) camera_->setFixedAspectRatio(std::nullopt);
   if (auto *perspective =
           dynamic_cast<container::scene::PerspectiveCamera *>(camera_.get())) {
     perspective->setNearFar(nearPlane, farPlane);
@@ -342,6 +367,17 @@ void CameraController::setCameraNearFar(float nearPlane, float farPlane) {
                      camera_.get())) {
     orthographic->setNearFar(nearPlane, farPlane);
   }
+}
+
+void CameraController::clearViewpointLens() {
+  if (!viewportClipBeforeViewpoint_) {
+    camera_->setFixedAspectRatio(std::nullopt);
+    return;
+  }
+  const auto clip = *viewportClipBeforeViewpoint_;
+  const float nearPlane = isOrthographic() || clip.nearPlane > 0.0f
+      ? clip.nearPlane : std::min(kDefaultNearPlane, clip.farPlane * 0.5f);
+  setCameraNearFar(nearPlane, clip.farPlane);
 }
 
 void CameraController::syncOrthographicViewHeight(const ViewPivot &pivot) {
@@ -371,6 +407,7 @@ void CameraController::frameNodeOrScene(uint32_t nodeIndex) {
     return;
   }
 
+  clearViewpointLens();
   const float distance = std::max(kDefaultNearPlane * 4.0f,
                                   pivot.radius * 2.5f + kDefaultNearPlane);
   camera_->setPosition(pivot.center - camera_->frontVector() * distance);
@@ -395,10 +432,9 @@ void CameraController::orbit(uint32_t nodeIndex, float deltaX, float deltaY,
       std::max(glm::length(camera_->position() - pivot.center),
                kDefaultNearPlane * 4.0f);
   const float sensitivity = 0.20f * std::max(sensitivityScale, 0.01f);
-  camera_->setYawPitch(camera_->yawDegrees() + deltaX * sensitivity,
-                       camera_->pitchDegrees() + deltaY * sensitivity);
+  camera_->addYawPitch(deltaX * sensitivity, deltaY * sensitivity);
   camera_->setPosition(pivot.center - camera_->frontVector() * distance);
-  lookAt(pivot.center);
+  if (!camera_->hasOrientationBasis()) lookAt(pivot.center);
 }
 
 void CameraController::pan(uint32_t nodeIndex, float deltaX, float deltaY,
@@ -519,36 +555,31 @@ void CameraController::setOrthographic(uint32_t nodeIndex, bool enabled) {
     return;
   }
 
-  float nearPlane = kDefaultNearPlane;
-  float farPlane = kDefaultFarPlane;
+  const auto clip = viewportClipBeforeViewpoint_.value_or(cameraClipRange(*camera_));
   if (const auto *perspective =
           dynamic_cast<const container::scene::PerspectiveCamera *>(
               camera_.get())) {
     perspectiveFieldOfViewDegrees_ = perspective->fieldOfViewDegrees();
-    nearPlane = perspective->nearPlane();
-    farPlane = perspective->farPlane();
-  } else if (const auto *orthographic =
-                 dynamic_cast<const container::scene::OrthographicCamera *>(
-                     camera_.get())) {
-    nearPlane = orthographic->nearPlane();
-    farPlane = orthographic->farPlane();
   }
 
   std::unique_ptr<container::scene::BaseCamera> replacement;
   if (enabled) {
     auto orthographic = std::make_unique<container::scene::OrthographicCamera>();
-    orthographic->setNearFar(nearPlane, farPlane);
+    orthographic->setNearFar(clip.nearPlane, clip.farPlane);
     copyCameraPose(*orthographic, *camera_);
     replacement = std::move(orthographic);
   } else {
     auto perspective = std::make_unique<container::scene::PerspectiveCamera>();
     perspective->setFieldOfView(perspectiveFieldOfViewDegrees_);
-    perspective->setNearFar(nearPlane, farPlane);
+    const float nearPlane = clip.nearPlane > 0.0f
+        ? clip.nearPlane : std::min(kDefaultNearPlane, clip.farPlane * 0.5f);
+    perspective->setNearFar(nearPlane, clip.farPlane);
     copyCameraPose(*perspective, *camera_);
     replacement = std::move(perspective);
   }
 
   camera_ = std::move(replacement);
+  viewportClipBeforeViewpoint_.reset();
   inputManager_.setCamera(camera_.get());
   syncOrthographicViewHeight(resolveViewPivot(nodeIndex));
 }
@@ -564,7 +595,7 @@ void CameraController::toggleProjectionMode(uint32_t nodeIndex) {
       .orthographic = !current->orthographic,
       .verticalFieldOfViewDegrees = 0.0f,
       .orthographicViewHeight = 0.0f,
-      .aspectRatio = current->aspectRatio};
+      .aspectRatio = viewportAspectRatio(swapChainManager_.extent())};
   if (pivot.valid && std::isfinite(depth) && depth > 0.0) {
     // Match the visible height on the plane through the pivot, even when it is off-axis.
     if (next.orthographic) {
@@ -576,54 +607,97 @@ void CameraController::toggleProjectionMode(uint32_t nodeIndex) {
       next.verticalFieldOfViewDegrees = static_cast<float>(
           glm::degrees(2.0 * std::atan2(current->orthographicViewHeight * 0.5, depth)));
     }
-    if (restoreViewpointProjection(nodeIndex, next)) return;
+    CameraData cameraData{};
+    if (restoreViewpointCamera(cameraTransformControls(),
+                               next, captureViewpointBasis(), cameraData)) {
+      return;
+    }
   }
   setOrthographic(nodeIndex, next.orthographic);
 }
 
 std::optional<container::ui::ViewpointProjectionState>
 CameraController::captureViewpointProjection() const {
-  const float aspect = viewportAspectRatio(swapChainManager_.extent());
+  if (!camera_) return std::nullopt;
+  container::ui::ViewpointProjectionState projection;
+  const auto fixedAspect = camera_->fixedAspectRatio();
+  projection.aspectRatio = fixedAspect.value_or(viewportAspectRatio(swapChainManager_.extent()));
+  projection.fixedAspect = fixedAspect.has_value();
+  if (viewportClipBeforeViewpoint_) projection.clipRange = cameraClipRange(*camera_);
   if (const auto *camera =
           dynamic_cast<const container::scene::OrthographicCamera *>(
               camera_.get())) {
-    return container::ui::ViewpointProjectionState{
-        .orthographic = true,
-        .orthographicViewHeight = camera->viewHeight(),
-        .aspectRatio = aspect};
+    projection.orthographic = true;
+    projection.orthographicViewHeight = camera->viewHeight();
+  } else {
+    const auto &perspective = static_cast<const container::scene::PerspectiveCamera &>(*camera_);
+    projection.verticalFieldOfViewDegrees = perspective.fieldOfViewDegrees();
   }
-  if (const auto *camera =
-          dynamic_cast<const container::scene::PerspectiveCamera *>(
-              camera_.get())) {
-    return container::ui::ViewpointProjectionState{
-        .verticalFieldOfViewDegrees = camera->fieldOfViewDegrees(),
-        .aspectRatio = aspect};
-  }
-  return std::nullopt;
+  return projection;
 }
 
-bool CameraController::restoreViewpointProjection(
-    uint32_t nodeIndex,
-    const container::ui::ViewpointProjectionState &projection) {
-  if (!camera_ || !std::isfinite(projection.aspectRatio) ||
-      projection.aspectRatio <= 0.0f)
-    return false;
+std::optional<container::ui::ViewpointCameraBasis>
+CameraController::captureViewpointBasis() const {
+  if (!camera_ || !camera_->hasOrientationBasis()) return std::nullopt;
+  const glm::vec3 direction = camera_->frontVector();
+  return container::ui::ViewpointCameraBasis{direction, camera_->upVector(direction)};
+}
 
-  const float aspect = viewportAspectRatio(swapChainManager_.extent());
-  // Keep the entire authored frustum visible when our viewport is narrower.
-  const double fit =
-      std::max(1.0, static_cast<double>(projection.aspectRatio) / aspect);
-  if (projection.orthographic) {
-    const double height =
-        static_cast<double>(projection.orthographicViewHeight) * fit;
+bool CameraController::restoreViewpointCamera(
+    const container::ui::TransformControls &transform,
+    const std::optional<container::ui::ViewpointProjectionState> &projection,
+    const std::optional<container::ui::ViewpointCameraBasis> &basis,
+    CameraData &outCameraData) {
+  if (!camera_ || !finiteVec3(transform.position) || !finiteVec3(transform.scale) ||
+      (!basis && !finiteVec3(transform.rotationDegrees))) {
+    return false;
+  }
+
+  const float viewportAspect = viewportAspectRatio(swapChainManager_.extent());
+  const auto previousClip = cameraClipRange(*camera_);
+  const auto viewportClip = viewportClipBeforeViewpoint_.value_or(previousClip);
+  auto restoreClip = projection ? projection->clipRange.value_or(viewportClip) : previousClip;
+  const bool orthographic = projection ? projection->orthographic : isOrthographic();
+  if (!orthographic && restoreClip.nearPlane == 0.0f && projection && !projection->clipRange)
+    restoreClip.nearPlane = std::min(kDefaultNearPlane, restoreClip.farPlane * 0.5f);
+  if (!std::isfinite(restoreClip.nearPlane) || !std::isfinite(restoreClip.farPlane) ||
+      restoreClip.nearPlane < 0.0f || restoreClip.nearPlane >= restoreClip.farPlane ||
+      (orthographic ? restoreClip.infiniteFar : restoreClip.nearPlane == 0.0f)) {
+    return false;
+  }
+
+  std::optional<float> fixedAspect = camera_->fixedAspectRatio();
+  double fit = 1.0;
+  if (projection) {
+    if (!std::isfinite(projection->aspectRatio) || projection->aspectRatio <= 0.0f) return false;
+    if (projection->fixedAspect) {
+      fixedAspect = projection->aspectRatio;
+    } else {
+      fixedAspect.reset();
+      // Keep the saved frustum visible when this viewport is narrower.
+      fit = std::max(1.0, static_cast<double>(projection->aspectRatio) / viewportAspect);
+    }
+  }
+  const float aspect = fixedAspect.value_or(viewportAspect);
+
+  std::unique_ptr<container::scene::BaseCamera> restored;
+  if (orthographic) {
+    const double height = projection
+        ? static_cast<double>(projection->orthographicViewHeight) * fit
+        : static_cast<const container::scene::OrthographicCamera &>(*camera_).viewHeight();
     if (!std::isfinite(height) || height <= 0.0 ||
-        height * std::max(1.0f, aspect) >= std::numeric_limits<float>::max())
+        height * std::max(1.0f, aspect) >= std::numeric_limits<float>::max()) {
       return false;
-    setOrthographic(nodeIndex, true);
-    auto &camera = static_cast<container::scene::OrthographicCamera &>(*camera_);
-    camera.setViewHeight(static_cast<float>(height));
+    }
+    auto camera = std::make_unique<container::scene::OrthographicCamera>();
+    camera->setNearFar(restoreClip.nearPlane, restoreClip.farPlane);
+    if (fixedAspect) camera->setViewpointHeight(static_cast<float>(height));
+    else camera->setViewHeight(static_cast<float>(height));
+    restored = std::move(camera);
   } else {
-    const double fov = projection.verticalFieldOfViewDegrees;
+    const double fov = projection
+        ? projection->verticalFieldOfViewDegrees
+        : static_cast<const container::scene::PerspectiveCamera &>(*camera_).fieldOfViewDegrees();
     if (!std::isfinite(fov) || fov <= 0.0 || fov >= 180.0)
       return false;
     const double fittedFov =
@@ -636,12 +710,40 @@ bool CameraController::restoreViewpointProjection(
     if (tangent <= 0.0f || !std::isfinite(1.0f / tangent) ||
         !std::isfinite(1.0f / (aspect * tangent)))
       return false;
-    setOrthographic(nodeIndex, false);
-    auto &camera = static_cast<container::scene::PerspectiveCamera &>(*camera_);
-    camera.setFieldOfView(degrees);
-    perspectiveFieldOfViewDegrees_ = degrees;
+    auto camera = std::make_unique<container::scene::PerspectiveCamera>();
+    camera->setNearFar(restoreClip.nearPlane, restoreClip.farPlane, restoreClip.infiniteFar);
+    camera->setFieldOfView(degrees);
+    restored = std::move(camera);
   }
+
+  restored->setFixedAspectRatio(fixedAspect);
+  restored->setPosition(transform.position);
+  restored->setScale(transform.scale);
+  if (basis) {
+    if (!restored->setOrientationBasis(basis->direction, basis->up)) return false;
+  } else {
+    restored->setYawPitch(transform.rotationDegrees.y, transform.rotationDegrees.x);
+  }
+
+  const glm::mat4 viewProjection = restored->viewProjection(viewportAspect);
+  if (!finiteMatrix(viewProjection) ||
+      !finiteMatrix(glm::mat4(glm::inverse(glm::dmat4(viewProjection)))) ||
+      !finiteMatrix(restored->shadowProjectionMatrix(viewportAspect))) {
+    return false;
+  }
+  if (const auto *perspective = dynamic_cast<const container::scene::PerspectiveCamera *>(restored.get())) {
+    perspectiveFieldOfViewDegrees_ = perspective->fieldOfViewDegrees();
+  } else if (const auto *perspective = dynamic_cast<const container::scene::PerspectiveCamera *>(camera_.get())) {
+    perspectiveFieldOfViewDegrees_ = perspective->fieldOfViewDegrees();
+  }
+  if (projection) {
+    if (projection->clipRange) viewportClipBeforeViewpoint_ = viewportClip;
+    else viewportClipBeforeViewpoint_.reset();
+  }
+  camera_ = std::move(restored);
+  inputManager_.setCamera(camera_.get());
   cancelViewAnimation();
+  updateCameraBuffer(outCameraData, {});
   return true;
 }
 
@@ -656,6 +758,7 @@ void CameraController::setViewPreset(uint32_t nodeIndex,
     return;
   }
 
+  clearViewpointLens();
   float distance = glm::length(camera_->position() - pivot.center);
   if (!std::isfinite(distance) || distance <= kDefaultNearPlane * 4.0f) {
     distance = std::max(kDefaultNearPlane * 4.0f,
@@ -779,7 +882,10 @@ void CameraController::updateCameraBuffer(
   const float aspect = viewportAspectRatio(swapChainManager_.extent());
 
   outCameraData.viewProj = camera_->viewProjection(aspect);
-  outCameraData.inverseViewProj = glm::inverse(outCameraData.viewProj);
+  outCameraData.inverseViewProj = camera_->hasOrientationBasis() ||
+          camera_->fixedAspectRatio() || viewportClipBeforeViewpoint_
+      ? glm::mat4(glm::inverse(glm::dmat4(outCameraData.viewProj)))
+      : glm::inverse(outCameraData.viewProj);
   outCameraData.cameraWorldPosition = glm::vec4(camera_->position(), 1.0f);
   outCameraData.cameraForward = glm::vec4(camera_->frontVector(), 0.0f);
 
@@ -834,7 +940,11 @@ void CameraController::applyCameraTransform(
     return;
   cancelViewAnimation();
   camera_->setPosition(controls.position);
-  camera_->setYawPitch(controls.rotationDegrees.y, controls.rotationDegrees.x);
+  if (!camera_->hasOrientationBasis() ||
+      controls.rotationDegrees.y != camera_->yawDegrees() ||
+      controls.rotationDegrees.x != camera_->pitchDegrees()) {
+    camera_->setYawPitch(controls.rotationDegrees.y, controls.rotationDegrees.x);
+  }
   camera_->setScale(controls.scale);
   updateCameraBuffer(outCameraData, cameraBuffer);
 }

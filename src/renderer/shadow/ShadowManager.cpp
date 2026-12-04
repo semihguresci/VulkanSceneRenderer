@@ -755,7 +755,7 @@ void ShadowManager::update(const container::scene::BaseCamera* camera,
     nearPlane = orthoCam->nearPlane();
     farPlane = orthoCam->farPlane();
   }
-  update(camera->viewMatrix(), camera->projectionMatrix(aspectRatio),
+  update(camera->viewMatrix(), camera->shadowProjectionMatrix(aspectRatio),
          nearPlane, farPlane, lightDirection, shadowSettings,
          casterSceneBounds, imageIndex);
 }

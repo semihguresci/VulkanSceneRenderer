@@ -553,6 +553,10 @@ python tests/validation/bim_bcf_section_viewpoint_runtime_regression.py `
   --validation-layer "$env:VK_LAYER_PATH" --output out/measurement-review/bcf
 ```
 
+Add `--authored-camera-capture` to verify local, companion, and standard-only
+restores from authored glTF cameras. This mode checks the camera matrices and
+depth-tested floor-plan pixels with 4× MSAA in Forward and Deferred raster.
+
 Run the [Windows keyboard review](#windows-keyboard-review) for a native
 150% scale check of model opening, numeric ruler editing and CSV and BCF export.
 

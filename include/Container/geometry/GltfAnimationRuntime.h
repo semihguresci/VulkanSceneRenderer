@@ -20,6 +20,7 @@ struct AnimatedCameraState {
   float nearPlane{0.1f};
   float farPlane{1000.0f};
   bool orthographic{};
+  bool infiniteFar{};
 };
 
 // Canonical binary32 node evaluator used by playback and detached camera-pose

@@ -817,6 +817,7 @@ private:
   void queueCaptureLightEvent(const container::temporal::CaptureEvent&);
   void processCaptureLightEvent();
   [[nodiscard]] EditableLightId resolveCaptureLightTarget(const container::temporal::CaptureLightTarget&) const;
+  [[nodiscard]] std::optional<container::geometry::gltf::AnimatedCameraState> evaluateGltfAnimationCamera() const;
   bool applyGltfAnimationCamera();
   void updateGltfDeformation();
   void prepareGltfDeformationFrame(uint32_t imageIndex);
