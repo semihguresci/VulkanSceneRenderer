@@ -34,6 +34,7 @@ OPERATOR_COLORS = {
     "frustum": (108, 160, 255), "occupancy": (179, 151, 255),
     "collision": (255, 57, 49),
 }
+OPERATOR_OVERLAY_KINDS = {"operator-alarm", "sensor-frustum", "occupancy-grid"}
 COLLISION = {"otherEntityId": DOOR_ID, "positionMeters": [-.03, .42, 1.72], "normal": [-1, 0, 0]}
 STALE_CONTACT_ROBOT = "fixture/inspection-robot"
 STALE_CONTACT = {"otherEntityId": DOOR_ID, "positionMeters": [-.03, -.47, 1.58]}
@@ -220,13 +221,19 @@ def ink_counts(path):
             for name, rgb in COLORS.items()}
 
 
-def operator_masks(path):
+def viewport_pixels(path):
     import numpy as np
     from PIL import Image
 
     with Image.open(path) as image:
         require(image.size == (WIDTH, HEIGHT), f"Unexpected size for {path}")
-        pixels = np.asarray(image.convert("RGB").crop(VIEWPORT_REGION), dtype=np.int16)
+        return np.asarray(image.convert("RGB").crop(VIEWPORT_REGION))
+
+
+def operator_masks(path):
+    import numpy as np
+
+    pixels = viewport_pixels(path).astype(np.int16)
     return {name: np.logical_or(np.all(np.abs(pixels - rgb) <= 6, axis=2),
                                 np.all(np.abs(pixels - tuple(map(srgb, rgb))) <= 6, axis=2))
             for name, rgb in OPERATOR_COLORS.items()}
@@ -334,9 +341,7 @@ def check_operator_capture(path, state, source, cursor):
     require(all(grid[key] == GRID[key] for key in ("width", "height", "origin", "yaw", "resolutionMeters")), grid)
     close_point(grid["rendererOrigin"], grid_point(0, 0, meters), "Occupancy grid origin")
     require(grid["occupiedCells"] == GRID["cells"].count("#"), grid)
-    if expired:
-        require(not any(counts.values()), f"Cleared/expired overlays remain visible: {path}: {counts}")
-    else:
+    if not expired:
         # One far-plane corner falls above the image. The visible portion
         # of the connecting edge must survive clipping at the frame border.
         require(clip_projected_pixel(state, corners[4])[1] < 0, "Frustum no longer exercises clipping")
@@ -351,9 +356,50 @@ def check_operator_capture(path, state, source, cursor):
     trajectories = ink_counts(path)
     require(trajectories["plan"] > 10 and trajectories["observed"] > 10 and trajectories["pose"] > 10,
             f"Robot paths or pose disappeared with operator overlays: {path}: {trajectories}")
-    return {"image": path.name, "cursorNanoseconds": cursor, "overlayPixels": counts,
+    count_field = "palettePixels" if expired else "overlayPixels"
+    return {"image": path.name, "cursorNanoseconds": cursor, count_field: counts,
             "trajectoryPixels": trajectories, "alarms": alarms, "frustum": frustum, "occupancy": grid,
             "collisions": collisions}, mask
+
+
+def without_operator_overlays(recording):
+    events = []
+    for event in recording["events"]:
+        if event["kind"] in OPERATOR_OVERLAY_KINDS:
+            continue
+        if event["kind"] == "robot-pose" and "contact" in event["payload"]:
+            payload = {key: value for key, value in event["payload"].items() if key != "contact"}
+            event = dict(event, payload=payload)
+        events.append(event)
+    return dict(recording, events=events)
+
+
+def check_matched_replay(actual, control, control_path):
+    require(actual["camera"] == control["camera"], f"Replay control changed the camera: {control_path}")
+    replay = actual["bimTwinReplay"]
+    tracks = []
+    for track in replay["tracks"]:
+        if track["kind"] in OPERATOR_OVERLAY_KINDS:
+            continue
+        if track["kind"] == "robot-pose" and "contact" in track:
+            track = {key: value for key, value in track.items() if key != "contact"}
+        tracks.append(track)
+    require(control["bimTwinReplay"] == dict(replay, tracks=tracks),
+            f"Replay control changed unrelated tracks or replay state: {control_path}")
+
+
+def verify_cleared_viewport(cleared, control):
+    import numpy as np
+
+    actual, expected = viewport_pixels(cleared), viewport_pixels(control)
+    changed = np.any(actual != expected, axis=2)
+    if changed.any():
+        y, x = np.argwhere(changed)[0]
+        left, top, _, _ = VIEWPORT_REGION
+        raise RuntimeError(f"Cleared replay {cleared.name} differs from {control.name} at {int(changed.sum())} "
+                           f"viewport pixels. First difference at ({x + left}, {y + top}) is "
+                           f"{actual[y, x].tolist()} versus {expected[y, x].tolist()}")
+    return hashlib.sha256(actual.tobytes()).hexdigest()
 
 
 def verify_raw_exr(plain, replay):
@@ -375,6 +421,8 @@ def verify_raw_exr(plain, replay):
 def verify_operator_rendering(args, work, model, ingested, source, deferred_baseline, deferred_active):
     import numpy as np
 
+    control_recording = work / "operator-free.json"
+    write_json(control_recording, without_operator_overlays(json_at(ingested)))
     results = {}
     for technique in ("deferred-raster", "forward-raster"):
         tag = technique.split("-")[0]
@@ -389,6 +437,13 @@ def verify_operator_rendering(args, work, model, ingested, source, deferred_base
 
         cleared, cleared_state = capture(args, work, f"operator-{tag}-cleared", model, technique, ingested, CLEARED)
         cleared_result, _ = check_operator_capture(cleared, cleared_state, source, CLEARED)
+        # Keep the replay composition, robot poses, and trajectories in both captures.
+        # Other UI elements can use colors similar to the operator palette.
+        control, control_state = capture(args, work, f"operator-{tag}-cleared-reference", model, technique,
+                                         control_recording, CLEARED)
+        check_matched_replay(cleared_state, control_state, control)
+        cleared_result["referenceImage"] = control.name
+        cleared_result["matchedViewportPixelsSha256"] = verify_cleared_viewport(cleared, control)
         baseline = deferred_baseline if tag == "deferred" else capture(
             args, work, "operator-forward-baseline-viewport", model, technique, raw=True)[0]
         replay_raw, raw_state = capture(args, work, f"operator-{tag}-viewport", model, technique, ingested, LATE,
