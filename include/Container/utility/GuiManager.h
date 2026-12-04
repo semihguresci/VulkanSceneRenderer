@@ -1443,11 +1443,24 @@ struct ViewpointBimComponent {
   std::string sourceId;
 };
 
+struct ViewpointCameraBasis {
+  glm::vec3 direction{0.0f, 0.0f, -1.0f};
+  glm::vec3 up{0.0f, 1.0f, 0.0f};
+};
+
+struct ViewpointClipRange {
+  float nearPlane{};
+  float farPlane{};
+  bool infiniteFar{};
+};
+
 struct ViewpointProjectionState {
   bool orthographic{false};
   float verticalFieldOfViewDegrees{60.0f};
   float orthographicViewHeight{10.0f};
   float aspectRatio{1.0f};
+  std::optional<ViewpointClipRange> clipRange{};
+  bool fixedAspect{};
 };
 
 struct ViewpointComponentVisibility {
@@ -1468,6 +1481,7 @@ struct ViewpointSnapshotState {
   std::string label{};
   TransformControls camera{};
   std::optional<ViewpointProjectionState> projection{};
+  std::optional<ViewpointCameraBasis> cameraBasis{};
   uint32_t selectedMeshNode{std::numeric_limits<uint32_t>::max()};
   uint32_t selectedBimObjectIndex{std::numeric_limits<uint32_t>::max()};
   std::string selectedBimGuid{};

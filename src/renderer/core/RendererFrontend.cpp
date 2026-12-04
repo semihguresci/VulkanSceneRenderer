@@ -9475,10 +9475,10 @@ RendererFrontend::UpscaleResourceRequest RendererFrontend::currentUpscaleResourc
       subs_.cameraController->camera());
   if (gltfAnimationCamera_) {
     request.eligible = !gltfAnimationCamera_->orthographic;
-    request.infiniteFar = request.eligible && gltfAnimationCamera_->projection[2][2] == 0.0f;
+    request.infiniteFar = gltfAnimationCamera_->infiniteFar;
   } else if (camera) {
     request.eligible = true;
-    request.infiniteFar = !std::isfinite(camera->farPlane());
+    request.infiniteFar = camera->infiniteFar() || !std::isfinite(camera->farPlane());
   }
   return request;
 }
@@ -10768,6 +10768,40 @@ RendererFrontend::currentViewpointSnapshot(bool includeTransientVisibility) cons
   if (subs_.cameraController) {
     snapshot.camera = subs_.cameraController->cameraTransformControls();
     snapshot.projection = subs_.cameraController->captureViewpointProjection();
+    snapshot.cameraBasis = subs_.cameraController->captureViewpointBasis();
+  }
+  if (gltfAnimationCameraNode_ && !sensorCameraCapture_.camera && !cameraPlacementViewActive() &&
+      !neuralCaptureCamera_ && !photoRegistrationCamera_) {
+    try {
+      // Capture can run after camera selection but before the next refresh.
+      if (const auto authored = evaluateGltfAnimationCamera()) {
+        const auto &view = authored->view;
+        const glm::vec3 direction{-view[0][2], -view[1][2], -view[2][2]};
+        const glm::vec3 up{view[0][1], view[1][1], view[2][1]};
+        const glm::vec3 heading = glm::length(glm::vec2(direction.x, direction.z)) > 1e-6f
+            ? direction : -std::copysign(1.0f, direction.y) * up;
+        snapshot.camera = {};
+        snapshot.camera.position = glm::vec3(authored->data.cameraWorldPosition);
+        snapshot.camera.rotationDegrees = {
+            glm::degrees(std::asin(std::clamp(direction.y, -1.0f, 1.0f))),
+            glm::degrees(std::atan2(-heading.z, heading.x)), 0.0f};
+        snapshot.cameraBasis = container::ui::ViewpointCameraBasis{direction, up};
+
+        const double verticalScale = std::abs(double(authored->projection[1][1]));
+        auto &projection = snapshot.projection.emplace();
+        projection.orthographic = authored->orthographic;
+        projection.aspectRatio = static_cast<float>(verticalScale / std::abs(double(authored->projection[0][0])));
+        projection.fixedAspect = true;
+        projection.clipRange = container::ui::ViewpointClipRange{
+            authored->nearPlane, authored->farPlane, authored->infiniteFar};
+        if (projection.orthographic)
+          projection.orthographicViewHeight = static_cast<float>(2.0 / verticalScale);
+        else
+          projection.verticalFieldOfViewDegrees = static_cast<float>(glm::degrees(2.0 * std::atan(1.0 / verticalScale)));
+      }
+    } catch (const std::invalid_argument &) {
+      // An invalid authored camera falls back to the viewport during rendering, too.
+    }
   }
   snapshot.selectedMeshNode = sceneState_.selectedMeshNode;
   snapshot.selectedBimObjectIndex = selectedBimObjectIndex_;
@@ -10900,8 +10934,15 @@ bool RendererFrontend::restoreViewpointSnapshot(
   snapshot.camera.position = glm::vec3(glm::dvec3(snapshot.camera.position) * unitScale);
   if (!isFiniteVec3(snapshot.camera.position))
     return fail("Viewpoint camera is outside the renderer's coordinate range");
-  if (snapshot.projection)
-    snapshot.projection->orthographicViewHeight *= static_cast<float>(unitScale);
+  if (snapshot.projection) {
+    if (snapshot.projection->orthographic)
+      snapshot.projection->orthographicViewHeight =
+          static_cast<float>(snapshot.projection->orthographicViewHeight * unitScale);
+    if (auto &clip = snapshot.projection->clipRange) {
+      clip->nearPlane = static_cast<float>(clip->nearPlane * unitScale);
+      clip->farPlane = static_cast<float>(clip->farPlane * unitScale);
+    }
+  }
 
   if (snapshot.presentation) {
     auto &presentation = *snapshot.presentation;
@@ -10924,15 +10965,10 @@ bool RendererFrontend::restoreViewpointSnapshot(
 
   finishEditGestures();
 
-  if (snapshot.projection &&
-      !subs_.cameraController->restoreViewpointProjection(
-          sceneState_.selectedMeshNode, *snapshot.projection)) {
-    return false;
-  }
-  subs_.cameraController->applyCameraTransform(
-      snapshot.camera, buffers_.cameraData, {});
-  // The saved pose belongs to the viewport camera. Release the authored
-  // camera before refreshing the view so it cannot override that pose.
+  if (!subs_.cameraController->restoreViewpointCamera(
+          snapshot.camera, snapshot.projection, snapshot.cameraBasis, buffers_.cameraData))
+    return fail("Viewpoint camera has an invalid pose or projection");
+  // Restore an independent viewport camera even if a glTF camera supplied the saved pose.
   if (gltfAnimationCameraNode_)
     (void)setGltfCameraNode(std::nullopt);
   refreshCameraData();

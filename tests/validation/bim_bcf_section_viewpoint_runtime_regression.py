@@ -1,6 +1,7 @@
 """Verify restored IFC sections against a native framebuffer and an independent BCF reader."""
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -166,7 +167,7 @@ def validate_run(output, validation_layer):
     verify_layers(messages, validation_layer, None)
 
 
-def captures(target, frames, technique, model, *, camera_model=None, msaa=1):
+def captures(target, frames, technique, model, *, camera_model=None, msaa=1, include_camera_sources=False):
     from PIL import Image
 
     result = {}
@@ -195,6 +196,10 @@ def captures(target, frames, technique, model, *, camera_model=None, msaa=1):
         if camera_model is not None:
             require(Path(state["scene"]["primary"]).resolve() == camera_model.resolve(), f"Wrong primary model: {image}")
             result[name].update(sourceCamera=state["gltfAnimation"]["selectedCameraNode"], build=receipt["build"])
+        if include_camera_sources:
+            sources = state["gltfCameraAuthoring"]
+            require(not sources["truncated"], f"Incomplete camera sources: {image}")
+            result[name]["cameraSources"] = {key: sources[key] for key in ("revision", "publications", "authored", "evaluated", "rests")}
     return result
 
 
@@ -436,7 +441,7 @@ def run_witness(renderer, output, technique, validation_bin, schema, generate_on
     return report
 
 
-def write_authored_camera(path):
+def authored_camera_asset():
     asset = Asset()
     position = asset.accessor("VEC3", [(99, -1, 0), (101, -1, 0), (100, 1, 0)])
     indices = asset.accessor("SCALAR", [0, 1, 2], 5123, indices=True)
@@ -444,7 +449,11 @@ def write_authored_camera(path):
     asset.model["nodes"].append({"name": "Away from BIM", "camera": 0, "translation": [100, 0, 8]})
     asset.model["scenes"][0]["nodes"].append(1)
     asset.model["cameras"] = [{"type": "perspective", "perspective": {"yfov": 0.7, "znear": 0.1, "zfar": 200}}]
-    asset.write(path)
+    return asset
+
+
+def write_authored_camera(path):
+    authored_camera_asset().write(path)
 
 
 def run_authored_camera_witness(renderer, output, technique, validation_bin, schema, generate_only):
@@ -534,6 +543,224 @@ def run_authored_camera_witness(renderer, output, technique, validation_bin, sch
     return report
 
 
+@dataclass(frozen=True)
+class AuthoredCaptureCamera:
+    kind: str
+    eye: tuple[float, float, float]
+    yaw: float
+    roll: float
+    aspect: float
+    near: float
+    far: float
+    vertical: float
+
+    @property
+    def name(self):
+        return "infinite-perspective" if math.isinf(self.far) else self.kind
+
+    def axes(self):
+        yaw, roll = map(math.radians, (self.yaw, self.roll))
+        sy, cy, sr, cr = math.sin(yaw), math.cos(yaw), math.sin(roll), math.cos(roll)
+        right = (cy * cr, sr, -sy * cr)
+        up = (-cy * sr, cr, sy * sr)
+        forward = (-sy, 0., -cy)
+        return right, up, forward
+
+    def view_projection(self, *, standard=False):
+        right, up, forward = self.axes()
+        view = np.eye(4)
+        view[:3, :3] = [right, up, -np.asarray(forward)]
+        view[:3, 3] = -view[:3, :3] @ self.eye
+        perspective = self.kind == "perspective"
+        vertical_scale = 1. / (math.tan(self.vertical / 2.) if perspective else self.vertical)
+        aspect = self.aspect
+        if standard:
+            aspect = WIDTH / HEIGHT
+            vertical_scale /= max(1., self.aspect / aspect)
+        depth_scale = self.near if perspective else 1.
+        if math.isinf(self.far):
+            depth_slope, depth_offset = 0., self.near
+        else:
+            depth_range = self.far - self.near
+            depth_slope, depth_offset = depth_scale / depth_range, depth_scale * self.far / depth_range
+        projection = np.array([
+            [vertical_scale / aspect, 0., 0., 0.],
+            [0., vertical_scale, 0., 0.],
+            [0., 0., depth_slope, depth_offset],
+            [0., 0., -1., 0.] if perspective else [0., 0., 0., 1.],
+        ])
+        return (projection @ view).T
+
+
+CAPTURE_CAMERAS = (
+    AuthoredCaptureCamera("perspective", (.25, 1.15, 8.), 2., 17., 1.2, .15, 48., .62),
+    AuthoredCaptureCamera("orthographic", (-.15, 1.08, 9.), -1., -23., 1.75, .35, 55., 1.6),
+    AuthoredCaptureCamera("perspective", (-.3, 1.05, 7.), -2., 11., 1.6, .18, math.inf, .68),
+)
+
+
+def write_capture_cameras(path):
+    asset = authored_camera_asset()
+    nodes, cameras = (asset.model[key] for key in ("nodes", "cameras"))
+    parent_translation = (4., .75, -2.)
+    parent = len(nodes) + len(CAPTURE_CAMERAS)
+    children = []
+    for camera in CAPTURE_CAMERAS:
+        yaw, roll = map(math.radians, (camera.yaw / 2., camera.roll / 2.))
+        sy, cy, sr, cr = math.sin(yaw), math.cos(yaw), math.sin(roll), math.cos(roll)
+        lens = {"znear": camera.near}
+        if not math.isinf(camera.far):
+            lens["zfar"] = camera.far
+        if camera.kind == "perspective":
+            lens.update(yfov=camera.vertical, aspectRatio=camera.aspect)
+        else:
+            lens.update(xmag=camera.vertical * camera.aspect, ymag=camera.vertical)
+        children.append(len(nodes))
+        nodes.append({"name": camera.name, "camera": len(cameras), "rotation": [sy * sr, sy * cr, cy * sr, cy * cr],
+                      "translation": [a - b for a, b in zip(camera.eye, parent_translation, strict=True)]})
+        cameras.append({"type": camera.kind, camera.kind: lens})
+    nodes.append({"name": "Camera mount", "translation": list(parent_translation), "children": children})
+    asset.model["scenes"][0]["nodes"].append(parent)
+    asset.write(path)
+
+
+def exported_authored_camera(path, settings, schema):
+    root = ET.parse(path).getroot()
+    if schema is not None:
+        from lxml import etree
+
+        etree.XMLSchema(etree.parse(str(schema))).assertValid(etree.parse(str(path)))
+    perspective = settings.kind == "perspective"
+    tag = "PerspectiveCamera" if perspective else "OrthogonalCamera"
+    lens_tag = "FieldOfView" if perspective else "ViewToWorldScale"
+    camera = root.find(tag)
+    require(root.tag == "VisualizationInfo" and camera is not None
+            and len(root.findall("PerspectiveCamera")) + len(root.findall("OrthogonalCamera")) == 1,
+            f"Expected exactly one authored {tag} in {path}")
+    _, up, forward = settings.axes()
+    expected = {"CameraViewPoint": renderer_to_bcf(settings.eye), "CameraDirection": renderer_to_bcf(forward, direction=True),
+                "CameraUpVector": renderer_to_bcf(up, direction=True)}
+    actual = {field: vec(camera, field) for field in expected}
+    for field in expected:
+        np.testing.assert_allclose(actual[field], expected[field], atol=2.e-6, rtol=0., err_msg=f"{path} {field}")
+    lens = float(camera.findtext(lens_tag, "nan"))
+    aspect = float(camera.findtext("AspectRatio", "nan"))
+    expected_lens = math.degrees(settings.vertical) if perspective else 2. * settings.vertical / IMPORT_SCALE
+    require(math.isclose(lens, expected_lens, rel_tol=2.e-6) and math.isclose(aspect, settings.aspect, rel_tol=2.e-6)
+            and {child.tag for child in camera} == {*expected, lens_tag, "AspectRatio"},
+            f"Wrong authored lens, aspect or standard BCF fields in {path}")
+    return {"file": str(path), "type": tag, "aspect": aspect, "lens": lens,
+            **{name: value.tolist() for name, value in actual.items()}}
+
+
+def require_infinite_perspective(sample, camera):
+    clip_z = np.asarray(sample["camera"]["unjitteredViewProjColumns"])[:, 2]
+    require(np.all(clip_z[:3] == 0.) and math.isclose(clip_z[3], camera.near, rel_tol=2.e-6),
+            f"Infinite reversed-Z perspective changed its exact depth slope or near plane: {sample['image']}")
+
+
+def run_authored_capture_witness(renderer, output, technique, validation_bin, schema, generate_only):
+    model, camera_model = output / "beam-section.ifc", output / "authored-capture-cameras.gltf"
+    write_ifc(model)
+    write_capture_cameras(camera_model)
+    paired, standard = output / "paired", output / "detached"
+    paired.mkdir()
+    standard.mkdir()
+    style = {**PLAN, "depthTest": True, "color": [1., 0., 1.], "opacity": 1., "lineWidth": 3.}
+    plan_off = {**style, "enabled": False}
+    away = {"cameraSelection": {"sourceNode": 1}, "bimFloorPlan": plan_off}
+    actions = {1: {"sectionPlane": SECTION, "bimAnnotations": {}}}
+    samples, standard_actions, standard_samples = {}, {}, {}
+    for profile_index, camera in enumerate(CAPTURE_CAMERAS):
+        start = 24 * profile_index
+        path = paired / f"{camera.name}.bcfv"
+        for offset, label in ((4, "off"), (8, "reference"), (12, "away"), (16, "local")):
+            samples[start + offset] = (f"{camera.name}-{label}", CENTER)
+        actions.setdefault(start + 1, {}).update({"cameraSelection": {"sourceNode": profile_index + 2},
+                                                  "bimFloorPlan": plan_off})
+        actions.update({start + 5: {"bimFloorPlan": style}, start + 6: viewpoint("capture"), start + 7: viewpoint("export", path),
+                        start + 9: away, start + 13: viewpoint("restore")})
+        # A fresh renderer has never captured either lens or clip range locally.
+        standard_actions.update({start + 1: away, start + 4: viewpoint("import", standard / path.name),
+                                 start + 9: away, start + 12: viewpoint("import", path)})
+        standard_samples[start + 3] = (f"{camera.name}-detached-away", CENTER)
+        standard_samples[start + 7] = (f"{camera.name}-standard", CENTER)
+        standard_samples[start + 16] = (f"{camera.name}-companion", CENTER)
+    spec, standard_spec = paired / "sequence.json", standard / "sequence.json"
+    sequence(spec, samples, actions)
+    sequence(standard_spec, standard_samples, standard_actions)
+    report = {"fixture": str(model), "cameraFixture": str(camera_model), "technique": technique,
+              "msaaSamples": 4, "generateOnly": generate_only, "passed": False}
+    if generate_only:
+        return report
+    validation_layer, report["validationLayer"] = layer_files(validation_bin, VALIDATION)
+    layer_env = layer_environment(output, {}, validation_bin, None)
+    report["rendererSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
+    first = run(renderer, model, spec, paired, technique, layer_env, camera_model=camera_model, msaa=4)
+    validate_run(first, validation_layer)
+    captured = captures(first[0], samples, technique, model, camera_model=camera_model, msaa=4, include_camera_sources=True)
+    report["captures"] = {label: {key: value for key, value in sample.items() if key != "pixels"}
+                          for label, sample in captured.items()}
+    save(output / "results.json", report)
+    report["exports"] = {}
+    for camera in CAPTURE_CAMERAS:
+        path = paired / f"{camera.name}.bcfv"
+        require(Path(f"{path}.container.xml").is_file(), f"Missing companion for {path}")
+        report["exports"][camera.name] = exported_authored_camera(path, camera, schema)
+        shutil.copyfile(path, standard / path.name)
+    second = run(renderer, model, standard_spec, standard, technique, layer_env, camera_model=camera_model, msaa=4)
+    validate_run(second, validation_layer)
+    detached = captures(second[0], standard_samples, technique, model, camera_model=camera_model, msaa=4,
+                        include_camera_sources=True)
+    report["captures"].update({label: {key: value for key, value in sample.items() if key != "pixels"}
+                               for label, sample in detached.items()})
+    save(output / "results.json", report)
+    for data in (captured, detached):
+        initial = next(iter(data.values()))["cameraSources"]
+        require(len(initial["authored"]) == len(CAPTURE_CAMERAS) + 1 and initial["publications"] == 0
+                and all(sample["cameraSources"] == initial for sample in data.values()),
+                "Restoring a BIM viewpoint modified the glTF camera sources")
+    for profile_index, camera in enumerate(CAPTURE_CAMERAS):
+        prefix = camera.name
+        off, reference, away_sample, local_sample = [captured[f"{prefix}-{label}"] for label in ("off", "reference", "away", "local")]
+        viewport = reference["pixels"].astype(np.int16)
+        ink = (np.minimum(viewport[:, :, 0] - viewport[:, :, 1], viewport[:, :, 2] - viewport[:, :, 1]) > 25) & (
+            np.max(np.abs(viewport - off["pixels"].astype(np.int16)), axis=-1) > 10)
+        ink_count = int(np.count_nonzero(ink))
+        require(off["sourceCamera"] == reference["sourceCamera"] == profile_index + 2
+                and away_sample["sourceCamera"] == detached[f"{prefix}-detached-away"]["sourceCamera"] == 1
+                and np.any(viewport != away_sample["pixels"])
+                and not off["floorPlan"]["requested"] and ink_count >= 40 and reference["floorPlan"]["depthTest"]
+                and reference["floorPlan"]["recordedPipeline"] == "bim-floor-plan-oit-msaa",
+                f"The {prefix} authored view did not produce distinctive depth-tested floor-plan ink")
+        matching_camera(reference["camera"], off["camera"])
+        np.testing.assert_allclose(reference["camera"]["unjitteredViewProjColumns"], camera.view_projection(), rtol=0., atol=2.e-5)
+        if math.isinf(camera.far):
+            require_infinite_perspective(reference, camera)
+        report["captures"][f"{prefix}-reference"]["depthTestedInkPixels"] = ink_count
+        for label, sample in (("local", local_sample), ("companion", detached[f"{prefix}-companion"])):
+            matching_camera(reference["camera"], sample["camera"])
+            if math.isinf(camera.far):
+                require_infinite_perspective(sample, camera)
+            delta = np.max(np.abs(viewport - sample["pixels"].astype(np.int16)), axis=-1)
+            matching_ink = int(np.count_nonzero(ink & (delta <= 2)))
+            changed = int(np.count_nonzero(delta > 2))
+            require(sample["sourceCamera"] == -1 and sample["floorPlan"] == reference["floorPlan"]
+                    and matching_ink >= .98 * ink_count and changed <= WIDTH * HEIGHT * .002,
+                    f"The {prefix} {label} restore did not reproduce the authored view and plan: {sample['image']}")
+            report["captures"][f"{prefix}-{label}"].update(matchingInkPixels=matching_ink,
+                                                           pixelsDifferentFromReference=changed)
+        state = detached[f"{prefix}-standard"]
+        require(state["sourceCamera"] == -1 and not state["floorPlan"]["requested"],
+                f"Bare standard restore did not apply the viewport camera independently: {state['image']}")
+        np.testing.assert_allclose(state["camera"]["position"], camera.eye, rtol=0., atol=2.e-5)
+        axes = [0, 1, 3]  # Standard BCF supplies optical framing and orientation, with local camera clip planes.
+        np.testing.assert_allclose(np.asarray(state["camera"]["unjitteredViewProjColumns"])[:, axes],
+                                   camera.view_projection(standard=True)[:, axes], rtol=0., atol=2.e-5)
+    report["passed"] = True
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path)
@@ -541,7 +768,9 @@ def main():
     parser.add_argument("--validation-layer", "--layer-dir", type=Path)
     parser.add_argument("--bcf-schema", type=Path, help="Offline buildingSMART 3.0 visinfo.xsd alongside shared-types.xsd")
     parser.add_argument("--technique", choices=TECHNIQUES, action="append")
-    parser.add_argument("--authored-camera", action="store_true", help="Test viewport restoration from a selected glTF camera")
+    authored = parser.add_mutually_exclusive_group()
+    authored.add_argument("--authored-camera", action="store_true", help="Test viewport restoration from a selected glTF camera")
+    authored.add_argument("--authored-camera-capture", action="store_true", help="Save and restore active authored camera views")
     parser.add_argument("--generate-only", action="store_true")
     args = parser.parse_args()
     if not args.generate_only and os.environ.get(OPT_IN) != "1":
@@ -554,11 +783,15 @@ def main():
     schema = args.bcf_schema.resolve(strict=True) if args.bcf_schema else None
     args.output.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="run-", dir=args.output.resolve()))
+    witness = run_witness
+    if args.authored_camera_capture:
+        witness = run_authored_capture_witness
+    elif args.authored_camera:
+        witness = run_authored_camera_witness
     for technique in args.technique or TECHNIQUES:
         lane = output / technique
         lane.mkdir()
         try:
-            witness = run_authored_camera_witness if args.authored_camera else run_witness
             report = witness(renderer, lane, technique, validation, schema, args.generate_only)
         except Exception:
             print(f"{technique} evidence: {lane}", flush=True)

@@ -94,8 +94,13 @@ public:
   void toggleProjectionMode(uint32_t nodeIndex);
   [[nodiscard]] std::optional<container::ui::ViewpointProjectionState>
   captureViewpointProjection() const;
-  [[nodiscard]] bool restoreViewpointProjection(
-      uint32_t nodeIndex, const container::ui::ViewpointProjectionState &projection);
+  [[nodiscard]] std::optional<container::ui::ViewpointCameraBasis>
+  captureViewpointBasis() const;
+  [[nodiscard]] bool restoreViewpointCamera(
+      const container::ui::TransformControls &transform,
+      const std::optional<container::ui::ViewpointProjectionState> &projection,
+      const std::optional<container::ui::ViewpointCameraBasis> &basis,
+      container::gpu::CameraData &outCameraData);
   void setViewPreset(uint32_t nodeIndex,
                      container::ui::CameraViewPreset preset);
   void setBimElevationView(
@@ -163,6 +168,7 @@ private:
                                                float speedScale) const;
   void lookAt(const glm::vec3& target);
   void setCameraNearFar(float nearPlane, float farPlane);
+  void clearViewpointLens();
   void syncOrthographicViewHeight(const ViewPivot &pivot);
   void animateView(const glm::vec3 &targetPosition, const glm::vec3 &forward);
   void cancelViewAnimation();
@@ -190,6 +196,7 @@ private:
 
   std::unique_ptr<container::scene::BaseCamera> camera_;
   float perspectiveFieldOfViewDegrees_{60.0f};
+  std::optional<container::ui::ViewpointClipRange> viewportClipBeforeViewpoint_;
   ViewAnimation viewAnimation_{};
   std::optional<NavigationPivot> selectionPivotOverride_{};
   mutable uint32_t cachedNodePivotIndex_{std::numeric_limits<uint32_t>::max()};

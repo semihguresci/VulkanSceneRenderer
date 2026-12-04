@@ -66,7 +66,8 @@ std::optional<AnimatedCameraState> EvaluateAnimatedCamera(
       throw std::invalid_argument("invalid animated perspective camera parameters");
     state.projection = container::math::perspectiveRH_ReverseZ(fov,aspect,state.nearPlane,state.farPlane);
     state.shadowProjection = state.projection;
-    if (camera.zfar == 0) { state.projection[2][2] = 0; state.projection[3][2] = state.nearPlane; }
+    state.infiniteFar = camera.zfar == 0;
+    if (state.infiniteFar) { state.projection[2][2] = 0; state.projection[3][2] = state.nearPlane; }
   } else if (sourceCamera.type == "orthographic") {
     state.orthographic = true;
     const auto& camera = sourceCamera.orthographic;

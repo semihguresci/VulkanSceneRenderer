@@ -883,6 +883,8 @@ TEST_F(BcfProjectArchiveTest, RoundTripsContainerSnapshotFields) {
   ASSERT_TRUE(bcf::SaveVisualizationInfo(snapshot, path));
   const auto imported = bcf::LoadVisualizationInfo(path);
   ASSERT_TRUE(imported.has_value());
+  EXPECT_FALSE(imported->cameraBasis);
+  EXPECT_FALSE(imported->projection);
   EXPECT_EQ(imported->label, snapshot.label);
   EXPECT_FLOAT_EQ(imported->camera.position.x, snapshot.camera.position.x);
   EXPECT_FLOAT_EQ(imported->camera.position.y, snapshot.camera.position.y);
@@ -1123,6 +1125,7 @@ TEST(BcfViewpoint, ImportsStandardPerspectiveCameraWithoutContainerSnapshot) {
   EXPECT_EQ(imported->selectedBimGuid, "3abc000000000000000000");
   EXPECT_EQ(imported->selectedBimSourceId, "#123");
   EXPECT_TRUE(imported->standardMetricCoordinates);
+  EXPECT_FALSE(imported->cameraBasis);
   ASSERT_TRUE(imported->clippingPlanes);
   EXPECT_TRUE(imported->clippingPlanes->empty());
 
@@ -1144,6 +1147,92 @@ TEST(BcfViewpoint, ImportsStandardPerspectiveCameraWithoutContainerSnapshot) {
   EXPECT_TRUE(loaded->markup.snapshotFile.empty());
   EXPECT_TRUE(loaded->markup.pins.empty());
   EXPECT_TRUE(loaded->markup.lines.empty());
+}
+
+TEST(BcfViewpoint, ImportsStandardVerticalCameraBasis) {
+  const auto imported = bcf::ImportVisualizationInfo(R"xml(
+<VisualizationInfo>
+  <OrthogonalCamera>
+    <CameraViewPoint><X>10</X><Y>5</Y><Z>2</Z></CameraViewPoint>
+    <CameraDirection><X>0</X><Y>0</Y><Z>-1</Z></CameraDirection>
+    <CameraUpVector><X>3</X><Y>4</Y><Z>0</Z></CameraUpVector>
+    <ViewToWorldScale>12.5</ViewToWorldScale>
+    <AspectRatio>2.5</AspectRatio>
+  </OrthogonalCamera>
+</VisualizationInfo>
+)xml");
+  ASSERT_TRUE(imported);
+  ASSERT_TRUE(imported->cameraBasis);
+  EXPECT_EQ(imported->cameraBasis->direction, glm::vec3(0, -1, 0));
+  EXPECT_EQ(imported->cameraBasis->up, glm::vec3(0.6f, 0, -0.8f));
+  ASSERT_TRUE(imported->projection);
+  EXPECT_TRUE(imported->projection->orthographic);
+  EXPECT_FLOAT_EQ(imported->projection->orthographicViewHeight, 12.5f);
+  EXPECT_FLOAT_EQ(imported->projection->aspectRatio, 2.5f);
+  EXPECT_FALSE(imported->projection->fixedAspect);
+  EXPECT_FALSE(imported->projection->clipRange);
+}
+
+TEST_F(BcfProjectArchiveTest, PreservesAuthoredCameraBasisAndNativeClipRanges) {
+  using namespace container::ui;
+  for (const bool orthographic : {false, true}) {
+    SCOPED_TRACE(orthographic);
+    auto snapshot = sampleSnapshot();
+    snapshot.metresPerRendererUnit = 0.001;
+    snapshot.cameraBasis = ViewpointCameraBasis{{0, 0, -1}, {0.6f, 0.8f, 0}};
+    snapshot.projection = ViewpointProjectionState{
+        .orthographic = orthographic,
+        .verticalFieldOfViewDegrees = 37.5f,
+        .orthographicViewHeight = 3500.0f,
+        .aspectRatio = 2.5f,
+        .clipRange = ViewpointClipRange{orthographic ? 0.0f : 0.25f, 1500.0f, !orthographic},
+        .fixedAspect = true};
+    const auto xml = bcf::ExportVisualizationInfo(snapshot);
+    ASSERT_FALSE(xml.empty());
+    EXPECT_EQ(xml.find("NearPlane"), std::string::npos);
+    EXPECT_EQ(xml.find("FarPlane"), std::string::npos);
+    EXPECT_EQ(xml.find("InfiniteFar"), std::string::npos);
+    EXPECT_EQ(xml.find("FixedAspect"), std::string::npos);
+    const auto standard = bcf::ImportVisualizationInfo(xml);
+    ASSERT_TRUE(standard);
+    EXPECT_TRUE(standard->standardMetricCoordinates);
+    EXPECT_EQ(standard->camera.position, glm::vec3(0.001f, 0.002f, 0.003f));
+    ASSERT_TRUE(standard->cameraBasis);
+    EXPECT_EQ(standard->cameraBasis->direction, snapshot.cameraBasis->direction);
+    EXPECT_EQ(standard->cameraBasis->up, snapshot.cameraBasis->up);
+    ASSERT_TRUE(standard->projection);
+    EXPECT_EQ(standard->projection->orthographic, orthographic);
+    if (orthographic)
+      EXPECT_FLOAT_EQ(standard->projection->orthographicViewHeight, 3.5f);
+    else
+      EXPECT_FLOAT_EQ(standard->projection->verticalFieldOfViewDegrees, 37.5f);
+    EXPECT_FLOAT_EQ(standard->projection->aspectRatio, 2.5f);
+    EXPECT_FALSE(standard->projection->fixedAspect);
+    EXPECT_FALSE(standard->projection->clipRange);
+
+    const auto path = directory / (orthographic ? "ortho.bcfv" : "perspective.bcfv");
+    ASSERT_TRUE(bcf::SaveVisualizationInfo(snapshot, path));
+    const auto paired = bcf::LoadVisualizationInfo(path);
+    const auto native = bcf::ImportVisualizationInfo(bcf::ExportNativeViewpoint(snapshot));
+    for (const auto* restored : {&paired, &native}) {
+      ASSERT_TRUE(*restored);
+      EXPECT_FALSE((*restored)->standardMetricCoordinates);
+      EXPECT_DOUBLE_EQ((*restored)->metresPerRendererUnit, snapshot.metresPerRendererUnit);
+      EXPECT_EQ((*restored)->camera.position, snapshot.camera.position);
+      ASSERT_TRUE((*restored)->cameraBasis);
+      EXPECT_EQ((*restored)->cameraBasis->direction, snapshot.cameraBasis->direction);
+      EXPECT_EQ((*restored)->cameraBasis->up, snapshot.cameraBasis->up);
+      ASSERT_TRUE((*restored)->projection);
+      EXPECT_EQ((*restored)->projection->orthographic, orthographic);
+      EXPECT_FLOAT_EQ((*restored)->projection->orthographicViewHeight, 3500.0f);
+      EXPECT_FLOAT_EQ((*restored)->projection->aspectRatio, 2.5f);
+      EXPECT_TRUE((*restored)->projection->fixedAspect);
+      ASSERT_TRUE((*restored)->projection->clipRange);
+      EXPECT_FLOAT_EQ((*restored)->projection->clipRange->nearPlane, orthographic ? 0.0f : 0.25f);
+      EXPECT_FLOAT_EQ((*restored)->projection->clipRange->farPlane, 1500.0f);
+      EXPECT_EQ((*restored)->projection->clipRange->infiniteFar, !orthographic);
+    }
+  }
 }
 
 TEST(BcfViewpoint, RoundTripsTopicCommentsAndViewpointPins) {
@@ -2023,6 +2112,8 @@ TEST_F(BcfProjectArchiveTest, PreservesSectionBoxAndEditorStateThroughFolderAndA
 TEST_F(BcfProjectArchiveTest, StandardClippingWinsOverAStaleCompanion) {
   auto snapshot = sampleSnapshot();
   snapshot.metresPerRendererUnit = 0.001;
+  snapshot.projection = container::ui::ViewpointProjectionState{
+      .clipRange = container::ui::ViewpointClipRange{0.25f, 1500.0f, false}, .fixedAspect = true};
   snapshot.clippingPlanes = std::vector<glm::dvec4>{{0.0, -1.0, 0.0, 12000.0}};
   snapshot.presentation.emplace();
   snapshot.presentation->sectionPlane = {.enabled = true, .normal = {0, -1, 0}, .offset = 12000.0f};
@@ -2041,6 +2132,9 @@ TEST_F(BcfProjectArchiveTest, StandardClippingWinsOverAStaleCompanion) {
   ASSERT_TRUE(independentlyChanged);
   EXPECT_TRUE(independentlyChanged->standardMetricCoordinates);
   EXPECT_FALSE(independentlyChanged->presentation);
+  ASSERT_TRUE(independentlyChanged->projection);
+  EXPECT_FALSE(independentlyChanged->projection->clipRange);
+  EXPECT_FALSE(independentlyChanged->projection->fixedAspect);
   ASSERT_TRUE(independentlyChanged->clippingPlanes);
   ASSERT_EQ(independentlyChanged->clippingPlanes->size(), 1u);
   EXPECT_DOUBLE_EQ(independentlyChanged->clippingPlanes->front().w, 15.0);
