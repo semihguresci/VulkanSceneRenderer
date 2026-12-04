@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,12 @@ struct RosCameraSnapshot {
   RosCameraCalibration calibration;
   // Full-resolution opaque RGBA8 in top-left row order.
   std::vector<std::uint8_t> rgba;
+};
+
+// An I/O failure that can clear without a new snapshot publication.
+class RosCameraSnapshotReadError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
 };
 
 // Reads one atomically published, bounded RGB CameraInfo snapshot without ROS.

@@ -278,41 +278,53 @@ class Worker {
       std::error_code error;
       const auto timestamp = fs::last_write_time(config_.snapshot, error);
       if (!error && lastWrite != timestamp) {
-        lastWrite = timestamp;
+        const auto snapshotUnchanged = [&] {
+          return fs::last_write_time(config_.snapshot, error) == timestamp && !error;
+        };
         try {
           auto input = readRosCameraSnapshot(config_.snapshot);
-          if (input.robotId != config_.robotId || input.cameraId != config_.cameraId || input.opticalFrame != config_.opticalFrame)
-            throw std::runtime_error("Identity mismatch.");
-          const bool newSession = session != input.session;
-          if (newSession || input.sequence > sequence) {
-            if (newSession) totalDrops += input.droppedImages;
-            else {
-              totalDrops += input.sequence - sequence - 1;
-              if (input.droppedImages >= producerDrops) totalDrops += input.droppedImages - producerDrops;
+          if (stop.stop_requested()) return;
+          if (snapshotUnchanged()) {
+            lastWrite = timestamp;
+            if (input.robotId != config_.robotId || input.cameraId != config_.cameraId || input.opticalFrame != config_.opticalFrame)
+              throw std::runtime_error("Identity mismatch.");
+            const bool newSession = session != input.session;
+            if (newSession || input.sequence > sequence) {
+              if (newSession) totalDrops += input.droppedImages;
+              else {
+                totalDrops += input.sequence - sequence - 1;
+                if (input.droppedImages >= producerDrops) totalDrops += input.droppedImages - producerDrops;
+              }
+              const auto age = std::max(fs::file_time_type::duration::zero(), fs::file_time_type::clock::now() - timestamp);
+              const auto acquired = std::int64_t(input.acquisitionStamp.seconds) * 1'000'000'000 +
+                                    input.acquisitionStamp.nanoseconds;
+              LiveCameraFrame frame{.width = input.width, .height = input.height,
+                  .acquisition = CameraAcquisitionTime{CameraAcquisitionTime::Clock::Ros, acquired},
+                  .adapterReceiveUnixNs = input.receivedUnixNanoseconds,
+                  .received = Clock::now() - std::chrono::duration_cast<Clock::duration>(age),
+                  .receivedWall = WallClock::now(),
+                  .opticalFrame = input.opticalFrame, .calibrationId = input.calibrationId,
+                  .displayAspectRatio = static_cast<double>(input.width) / input.height};
+              if (observer_) {
+                if (!session.empty() && newSession) observer_->onDiscontinuity(index_);
+                observer_->onFrame(index_, frame, input.rgba, &input);
+                lastArrival = Clock::now();
+              }
+              makePreview(frame, std::move(input.rgba));
+              publish(std::move(frame), newSession, stop, totalDrops);
+              session = std::move(input.session);
+              sequence = input.sequence;
+              producerDrops = input.droppedImages;
             }
-            const auto age = std::max(fs::file_time_type::duration::zero(), fs::file_time_type::clock::now() - timestamp);
-            const auto acquired = std::int64_t(input.acquisitionStamp.seconds) * 1'000'000'000 +
-                                  input.acquisitionStamp.nanoseconds;
-            LiveCameraFrame frame{.width = input.width, .height = input.height,
-                .acquisition = CameraAcquisitionTime{CameraAcquisitionTime::Clock::Ros, acquired},
-                .adapterReceiveUnixNs = input.receivedUnixNanoseconds,
-                .received = Clock::now() - std::chrono::duration_cast<Clock::duration>(age),
-                .receivedWall = WallClock::now(),
-                .opticalFrame = input.opticalFrame, .calibrationId = input.calibrationId,
-                .displayAspectRatio = static_cast<double>(input.width) / input.height};
-            if (observer_) {
-              if (!session.empty() && newSession) observer_->onDiscontinuity(index_);
-              observer_->onFrame(index_, frame, input.rgba, &input);
-              lastArrival = Clock::now();
-            }
-            makePreview(frame, std::move(input.rgba));
-            publish(std::move(frame), newSession, stop, totalDrops);
-            session = std::move(input.session);
-            sequence = input.sequence;
-            producerDrops = input.droppedImages;
           }
+        } catch (const RosCameraSnapshotReadError&) {
+          // A temporary sharing violation can clear without a new modification time.
+          setState(CameraFeedState::Waiting, "The configured ROS snapshot could not be read.", stop);
         } catch (const std::exception&) {
-          setState(CameraFeedState::Waiting, "Waiting for a valid ROS snapshot with the configured camera identity.", stop);
+          if (snapshotUnchanged()) {
+            lastWrite = timestamp;
+            setState(CameraFeedState::Waiting, "Waiting for a valid ROS snapshot with the configured camera identity.", stop);
+          }
         }
       } else if (error && error != std::errc::no_such_file_or_directory) {
         setState(CameraFeedState::Waiting, "The configured ROS snapshot could not be read.", stop);
@@ -320,7 +332,7 @@ class Worker {
         lastWrite.reset();
         setState(CameraFeedState::Waiting, "Waiting for the ROS 2 adapter snapshot.", stop);
       }
-      if (observer_ && lastArrival && Clock::now() - *lastArrival >= config_.staleAfter) {
+      if (observer_ && !stop.stop_requested() && lastArrival && Clock::now() - *lastArrival >= config_.staleAfter) {
         observer_->onDiscontinuity(index_);
         lastArrival.reset();
       }

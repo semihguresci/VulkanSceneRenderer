@@ -24,9 +24,15 @@ constexpr std::size_t kMaxImagePixels = 8'388'608;
   throw std::runtime_error("ROS camera snapshot: " + std::string(message));
 }
 
+[[noreturn]] void unreadable(std::string_view message) {
+  throw RosCameraSnapshotReadError("ROS camera snapshot: " + std::string(message));
+}
+
 void readBytes(std::istream& input, std::span<std::uint8_t> bytes) {
-  if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
+  if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
+    if (input.bad() || !input.eof()) unreadable("file could not be read");
     invalid("file is incomplete");
+  }
 }
 
 const Json& field(const Json& value, std::string_view name) {
@@ -173,10 +179,12 @@ RosCameraSnapshot readMetadata(const Json& value) {
 
 RosCameraSnapshot readRosCameraSnapshot(const std::filesystem::path& path) {
   std::error_code error;
-  if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error)) || error)
+  const auto status = std::filesystem::symlink_status(path, error);
+  if (error) unreadable("file status could not be read");
+  if (!std::filesystem::is_regular_file(status))
     invalid("file is missing or is not a regular file");
   std::ifstream input(path, std::ios::binary);
-  if (!input) invalid("file could not be opened");
+  if (!input) unreadable("file could not be opened");
   std::array<std::uint8_t, kMagic.size() + 4> prefix{};
   readBytes(input, prefix);
   if (!std::equal(kMagic.begin(), kMagic.end(), prefix.begin())) invalid("file has an invalid signature");
@@ -198,7 +206,9 @@ RosCameraSnapshot readRosCameraSnapshot(const std::filesystem::path& path) {
       output += 4;
     }
   }
-  if (input.peek() != std::char_traits<char>::eof() || input.bad())
+  const auto trailing = input.peek();
+  if (input.bad() || (input.fail() && !input.eof())) unreadable("file could not be read");
+  if (trailing != std::char_traits<char>::eof())
     invalid("image payload does not match the declared dimensions");
   return result;
 }
