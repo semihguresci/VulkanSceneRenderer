@@ -5732,15 +5732,10 @@ void RendererFrontend::focusBimObject(uint32_t objectIndex) {
 }
 
 void RendererFrontend::focusMeshNode(uint32_t nodeIndex) {
-  if (nodeIndex == scene::SceneGraph::kInvalidNode || sceneGraph_.getNode(nodeIndex) == nullptr) return;
+  const auto* node = sceneGraph_.getNode(nodeIndex);
+  if (!node || node->retired || !beginViewportNavigation()) return;
   finishEditGestures();
-  if (subs_.cameraController) {
-    subs_.cameraController->selectMeshNode(nodeIndex, sceneState_.selectedMeshNode);
-    subs_.cameraController->frameNodeOrScene(nodeIndex);
-    refreshCameraData();
-  } else {
-    sceneState_.selectedMeshNode = nodeIndex;
-  }
+  subs_.cameraController->selectMeshNode(nodeIndex, sceneState_.selectedMeshNode);
   selectedBimObjectIndex_ = UINT32_MAX;
   if (subs_.lightingManager) subs_.lightingManager->selectEditableLight({});
   selectionNavigationAnchor_ = {};
@@ -5749,6 +5744,9 @@ void RendererFrontend::focusMeshNode(uint32_t nodeIndex) {
   selectedBimDrawCommands_.clear();
   selectedBimNativePointDrawCommands_.clear();
   selectedBimNativeCurveDrawCommands_.clear();
+  syncCameraSelectionPivotOverride();
+  subs_.cameraController->frameNodeOrScene(nodeIndex);
+  refreshCameraData();
   if (subs_.guiManager) {
     subs_.guiManager->setSectionPlaneVisualEditable(false);
     subs_.guiManager->setStatusMessage("Focused scene node " + std::to_string(nodeIndex));
