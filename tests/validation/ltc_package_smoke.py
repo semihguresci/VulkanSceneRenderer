@@ -33,6 +33,20 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def verify_archive_checksum(archive):
+    checksum = archive.with_suffix(".zip.sha256")
+    if not checksum.is_file():
+        checksum = archive.parent / "SHA256SUMS.txt"
+    hashes = {}
+    for row in checksum.read_text(encoding="utf-8-sig").splitlines():
+        match = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?(.+)", row)
+        if match:
+            hashes[match[2]] = match[1].lower()
+    digest = sha256(archive)
+    require(hashes.get(archive.name) == digest, f"ZIP checksum mismatch: {archive} ({checksum})")
+    return digest
+
+
 def safe_relative(name):
     require(isinstance(name, str), f"Invalid package relative path: {name!r}")
     relative = PurePosixPath(name)
@@ -100,14 +114,7 @@ def inspect_package(root, archive):
     for name in ("README.md", "THIRD_PARTY_NOTICES.md", "ltc-area-lighting.md",
                  "models/validation/cornell_box_local_light.gltf"):
         require((root / name).is_file(), "Missing packaged guide or sample: " + name)
-    checksum_file = archive.parent / "SHA256SUMS.txt"
-    checksums = {}
-    for line in checksum_file.read_text(encoding="utf-8-sig").splitlines():
-        match = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?(.+)", line)
-        if match:
-            checksums[match[2]] = match[1].lower()
-    archive_hash = sha256(archive)
-    require(checksums.get(archive.name) == archive_hash, "ZIP differs from SHA256SUMS.txt")
+    archive_hash = verify_archive_checksum(archive)
     with zipfile.ZipFile(archive) as package:
         manifest_names = [name for name in package.namelist() if name.endswith("/build-info.json")]
         require(len(manifest_names) == 1, "Archive must contain exactly one build-info.json")
@@ -193,7 +200,7 @@ def capture(root, output, cwd, env, name, technique, mode, ready, source_commit,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", type=Path, required=True, help="Extracted package directory")
-    parser.add_argument("--archive", type=Path, required=True, help="ZIP beside its SHA256SUMS.txt")
+    parser.add_argument("--archive", type=Path, required=True, help="ZIP beside its checksum receipt")
     parser.add_argument("--output", type=Path, required=True, help="A fresh output directory outside the runtime")
     parser.add_argument("--timeout", type=int, default=120, help="Timeout in seconds per launch")
     parser.add_argument("--preflight-only", action="store_true", help="Verify package payload without launching Vulkan")

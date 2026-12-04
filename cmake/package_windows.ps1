@@ -26,7 +26,8 @@ $packageName = "VulkanSceneRenderer-$Version-windows-x64"
 if ($IncludeRoboticsPreview) { $packageName += '-robotics-preview' }
 $stagingDirectory = Join-Path $outputDirectory $packageName
 $archivePath = Join-Path $outputDirectory "$packageName.zip"
-$outputs = @($stagingDirectory, $archivePath)
+$archiveChecksumPath = "$archivePath.sha256"
+$outputs = @($stagingDirectory, $archivePath, $archiveChecksumPath)
 if ($InstallerSmokeIdentity -and -not $InnoSetupCompiler) {
     throw '-InstallerSmokeIdentity requires -InnoSetupCompiler.'
 }
@@ -878,8 +879,12 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($stagingDirectory, $archivePath,
     [IO.Compression.CompressionLevel]::Optimal, $true)
 $hash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-$checksumName = $(if ($IncludeRoboticsPreview) { "$packageName.zip.sha256" } else { 'SHA256SUMS.txt' })
-"$hash  $packageName.zip" | Set-Content -LiteralPath (Join-Path $outputDirectory $checksumName) -Encoding ASCII
+$archiveChecksum = "$hash  $packageName.zip"
+$archiveChecksum | Set-Content -LiteralPath $archiveChecksumPath -Encoding ASCII
+if (-not $IncludeRoboticsPreview) {
+    # Keep the legacy ordinary package receipt for consumers that expect it.
+    $archiveChecksum | Set-Content -LiteralPath (Join-Path $outputDirectory 'SHA256SUMS.txt') -Encoding ASCII
+}
 Write-Output "Created $archivePath"
 Write-Output "SHA256: $hash"
 

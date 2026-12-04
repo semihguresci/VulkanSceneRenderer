@@ -461,9 +461,10 @@ to glTF. [Source and attribution](https://github.com/KhronosGroup/glTF-Sample-As
 ### Extracted Windows packages
 
 Build a Release ZIP with the pinned FSR SDK and a separate ZIP with
-`ENABLE_FSR_UPSCALING=OFF`. Use distinct package output directories so each
-archive has its own `SHA256SUMS.txt` receipt. Set `$enabledZip` and `$sdkOffZip`
-to the archives. [Windows packaging instructions](build-and-test.md#windows-release-package)
+`ENABLE_FSR_UPSCALING=OFF`. Keep each archive beside its `.zip.sha256`
+checksum, or keep the separate `SHA256SUMS.txt` files supplied with older
+packages. Set `$enabledZip` and `$sdkOffZip` to the archives.
+[Windows packaging instructions](build-and-test.md#windows-release-package)
 
 ```powershell
 python -B tests/validation/fsr_windows_package_smoke.py `
