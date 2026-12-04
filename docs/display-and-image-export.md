@@ -162,8 +162,10 @@ With `--probe-monitor-edge`, it uses the X screen's right boundary.
 
 To measure native clipping with `VK_TRUE`, build the test layer and pass its
 directory to the visibility test. The control changes the swapchain flag
-at creation and forwards the original scissors. The report lists changed
-pixels by capture type and desktop state. Qualification counts viewport PNG or
+at creation and forwards the original scissors. The test pairs each control
+with a production run on the same display backend, Vulkan device UUID, driver
+library, and renderer build. The report lists changed pixels by capture type
+and desktop state. Qualification counts viewport PNG or
 scene-linear EXR damage within the native region observed around each capture.
 Viewport PNG evidence requires a change larger than one 8-bit RGB level. EXR
 evidence includes stale or nonfinite pixels and finite differences past the
