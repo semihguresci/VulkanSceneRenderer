@@ -15,6 +15,7 @@ from gltf_accessor_runtime_regression import Asset
 PUNCTUAL = 'KHR_lights_punctual'
 POINTER = 'KHR_animation_pointer'
 POINT = dict(type='point', source='imported', nodeName='Point owner')
+SYNC_VALIDATION = b'khronos_validation.validate_sync = true\n'
 
 
 def write_json(path, value):
@@ -89,13 +90,16 @@ def exact(first, second):
     assert difference(first, second).getbbox() is None, (first[0], second[0])
 
 
-def visibly_changed(first, second):
+def visibly_changed(first, second, *, crop=None):
     delta = difference(first, second)
+    if crop is not None:
+        delta = delta.crop(crop)
     pixels = delta.tobytes()
     assert sum(max(pixels[i:i + 3]) > 5 for i in range(0, len(pixels), 3)) >= 250, (first[0], second[0])
 
 
-def run(renderer, output, name, source, technique, sample_frames, events=(), extra=(), *, fix_camera=False, with_ui=False):
+def run(renderer, output, name, source, technique, sample_frames, events=(), extra=(), *,
+        fix_camera=False, with_ui=False, viewport_only=False, extent=None):
     prefix = output / name
     sequence = prefix.with_suffix('.json')
     settings = dict(schemaVersion=1, frames=sample_frames[-1], sampleFrames=sample_frames, events=events)
@@ -104,8 +108,12 @@ def run(renderer, output, name, source, technique, sample_frames, events=(), ext
     write_json(sequence, settings)
     image = prefix.with_suffix('.png')
     log = prefix.with_suffix('.log')
-    window = ('--width', '1280', '--height', '720') if with_ui else (
-        '--no-ui', '--screenshot-viewport', '--width', '640', '--height', '360')
+    width, height = extent or ((1280, 720) if with_ui else (640, 360))
+    window = ['--width', str(width), '--height', str(height)]
+    if not with_ui:
+        window.append('--no-ui')
+    if viewport_only or not with_ui:
+        window.append('--screenshot-viewport')
     command = [str(renderer), '--model', str(source), '--hidden', '--validation', *window,
                '--render-technique', technique, '--display-mode', 'lit', '--no-bloom', '--no-taa',
                '--msaa', '1', '--camera-position', '0', '0', '6',
@@ -122,9 +130,42 @@ def run(renderer, output, name, source, technique, sample_frames, events=(), ext
                          log.read_text(encoding='utf-8', errors='replace'), re.I), log
     images = [image.with_name(f'{image.stem}.frame-{frame:04d}.png') for frame in sample_frames[:-1]] + [image]
     if with_ui:
-        assert all(json.loads(path.with_suffix('.png.capture.json').read_text())['includesUi'] for path in images)
+        for path in images:
+            receipt = json.loads(path.with_suffix('.png.capture.json').read_bytes())
+            assert receipt['includesUi'] == (not viewport_only), (path, receipt)
+            assert receipt['source'] == ('viewport' if viewport_only else 'window'), (path, receipt)
     return {frame: (path, json.loads(path.with_suffix('.telemetry.json').read_text(encoding='utf-8')))
             for frame, path in zip(sample_frames, images)}
+
+
+def png_opacity_cases(renderer, output):
+    source = output / 'png-opacity.gltf'
+    extent = (1440, 1000)
+    fixture(source, position=(-.8, .35, 2.5))
+    # This region contains the projected point light and excludes the editor dock and toolbar.
+    overlay_region = (310, 250, 570, 505)
+    nonopaque_pixels = {}
+    for technique in ('deferred-raster', 'forward-raster'):
+        samples = {}
+        for scope in ('viewport', 'window'):
+            folder = output / f'png-opacity-{technique}-{scope}'
+            folder.mkdir()
+            (folder / 'vk_layer_settings.txt').write_bytes(SYNC_VALIDATION)
+            samples[scope] = run(renderer, folder, 'capture', source, technique, [4],
+                                 [dict(frame=1, lightSelection=POINT)], ('--no-ray-query',),
+                                 fix_camera=True, with_ui=True, viewport_only=(scope == 'viewport'),
+                                 extent=extent)[4]
+            path, state = samples[scope]
+            assert point(samples[scope])['selected'], (path, state['lightEdits'])
+            assert state['camera']['position'] == [0, 0, 6], (path, state['camera'])
+            with Image.open(path) as image:
+                assert image.mode == 'RGBA' and image.size == extent, (path, image.mode, image.size)
+                nonopaque_pixels[f'{technique}/{scope}'] = sum(image.getchannel('A').histogram()[:255])
+        assert samples['viewport'][1]['camera'] == samples['window'][1]['camera'], samples
+        visibly_changed(samples['viewport'], samples['window'], crop=overlay_region)
+    assert not any(nonopaque_pixels.values()), nonopaque_pixels
+    print(f'PASS opaque Viewport and Window PNGs: {nonopaque_pixels}', flush=True)
+    return len(nonopaque_pixels)
 
 
 def raster_cases(renderer, output, technique, source, baked):
@@ -184,11 +225,17 @@ def main():
     parser.add_argument('--renderer', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--raster-only', action='store_true')
+    parser.add_argument('--png-opacity-only', action='store_true',
+                        help='Capture the fixed light overlay in both raster pipelines and PNG scopes.')
     args = parser.parse_args()
     renderer = args.renderer.resolve(strict=True)
     output = args.output.resolve()
     output.mkdir(parents=True)
-    (output / 'vk_layer_settings.txt').write_bytes(b'khronos_validation.validate_sync = true\n')
+    if args.png_opacity_only:
+        count = png_opacity_cases(renderer, output)
+        write_json(output / 'results.json', dict(passed=True, captures={'png-opacity': count}, renderer=str(renderer)))
+        return
+    (output / 'vk_layer_settings.txt').write_bytes(SYNC_VALIDATION)
     source, baked, animated = (output / name for name in ('source.gltf', 'baked.gltf', 'animated.gltf'))
     fixture(source)
     fixture(baked, intensity=45, position=(.25, 1, 3))
@@ -213,6 +260,7 @@ def main():
     history(gui[4], 1, 0)
     history(gui[6], 0, 1)
     counts['editor-controls'] = len(gui)
+    counts['png-opacity'] = png_opacity_cases(renderer, output)
     if not args.raster_only:
         states = run(renderer, output, 'reference', source, 'path-tracing', [2, 4, 6, 8],
                      [edit(3, dict(intensity=45)), action(5, 'undo'), action(7, 'redo')],
