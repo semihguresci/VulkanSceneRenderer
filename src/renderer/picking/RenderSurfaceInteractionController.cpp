@@ -543,13 +543,16 @@ void RenderSurfaceInteractionController::handleViewportActions(
                                                deltaY, 1.0f);
     }
   }
-  if (keyboardAllowed && !hasCommandModifier(input)) {
-    if (input.keyPressed(GLFW_KEY_HOME)) {
+  const bool resetView = input.keyPressed(GLFW_KEY_HOME);
+  const bool frameSelection = input.keyPressed(GLFW_KEY_F);
+  if (keyboardAllowed && (resetView || frameSelection) && !hasCommandModifier(input) &&
+      (!context.beginViewportNavigation || context.beginViewportNavigation())) {
+    if (resetView) {
       context.cameraController.resetCameraForScene();
       if (context.setStatusMessage) {
         context.setStatusMessage("Camera reset to scene bounds");
       }
-    } else if (input.keyPressed(GLFW_KEY_F)) {
+    } else {
       context.cameraController.frameNodeOrScene(context.selectedMeshNode);
       if (context.setStatusMessage) {
         context.setStatusMessage("Camera framed selection");

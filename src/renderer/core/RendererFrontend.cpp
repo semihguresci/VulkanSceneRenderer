@@ -5659,6 +5659,7 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
           clearMeasurementCandidate();
       },
       .measurementRegion = std::move(regionCallbacks),
+      .beginViewportNavigation = [this] { return beginViewportNavigation(); },
   });
   } catch (const std::exception& error) {
     if(!hasSelectedEditableLight && !lightEditGestureActive()) throw;
@@ -10783,6 +10784,67 @@ bool RendererFrontend::bimObjectVisibleByLayer(uint32_t objectIndex) const {
   }
 }
 
+namespace {
+
+void copyAuthoredViewpointCamera(
+    const container::geometry::gltf::AnimatedCameraState &authored,
+    container::ui::ViewpointSnapshotState &snapshot) {
+  const auto &view = authored.view;
+  const glm::vec3 direction{-view[0][2], -view[1][2], -view[2][2]};
+  const glm::vec3 up{view[0][1], view[1][1], view[2][1]};
+  const glm::vec3 heading = glm::length(glm::vec2(direction.x, direction.z)) > 1e-6f
+      ? direction : -std::copysign(1.0f, direction.y) * up;
+  snapshot.camera = {};
+  snapshot.camera.position = glm::vec3(authored.data.cameraWorldPosition);
+  snapshot.camera.rotationDegrees = {
+      glm::degrees(std::asin(std::clamp(direction.y, -1.0f, 1.0f))),
+      glm::degrees(std::atan2(-heading.z, heading.x)), 0.0f};
+  snapshot.cameraBasis = container::ui::ViewpointCameraBasis{direction, up};
+
+  const double verticalScale = std::abs(double(authored.projection[1][1]));
+  auto &projection = snapshot.projection.emplace();
+  projection.orthographic = authored.orthographic;
+  projection.aspectRatio = static_cast<float>(verticalScale / std::abs(double(authored.projection[0][0])));
+  projection.fixedAspect = true;
+  projection.clipRange = container::ui::ViewpointClipRange{
+      authored.nearPlane, authored.farPlane, authored.infiniteFar};
+  if (projection.orthographic)
+    projection.orthographicViewHeight = static_cast<float>(2.0 / verticalScale);
+  else
+    projection.verticalFieldOfViewDegrees = static_cast<float>(glm::degrees(2.0 * std::atan(1.0 / verticalScale)));
+}
+
+} // namespace
+
+bool RendererFrontend::beginViewportNavigation() {
+  const auto reject = [this](const char *message) {
+    if (subs_.guiManager) subs_.guiManager->setStatusMessage(message);
+    return false;
+  };
+  if (!subs_.cameraController || !subs_.cameraController->camera())
+    return reject("The viewport camera is unavailable.");
+  if (sensorCameraCapture_.camera || cameraPlacementViewActive() || neuralCaptureCamera_ || photoRegistrationCamera_)
+    return reject("Exit the active camera preview before navigating the viewport.");
+  if (!gltfAnimationCameraNode_) return true;
+  if (renderSetupPreview_)
+    return reject("Deactivate the render setup before navigating the viewport.");
+
+  std::optional<container::geometry::gltf::AnimatedCameraState> authored;
+  try {
+    authored = evaluateGltfAnimationCamera();
+  } catch (const std::invalid_argument &) {
+    // Rendering already uses the viewport when the authored camera is invalid.
+  }
+  if (authored) {
+    container::ui::ViewpointSnapshotState snapshot{};
+    copyAuthoredViewpointCamera(*authored, snapshot);
+    if (!subs_.cameraController->restoreViewpointCamera(
+            snapshot.camera, snapshot.projection, snapshot.cameraBasis, buffers_.cameraData))
+      return reject("The authored camera cannot be copied to the viewport.");
+  }
+  return setGltfCameraNode(std::nullopt);
+}
+
 container::ui::ViewpointSnapshotState
 RendererFrontend::currentViewpointSnapshot(bool includeTransientVisibility) const {
   container::ui::ViewpointSnapshotState snapshot{};
@@ -10795,31 +10857,8 @@ RendererFrontend::currentViewpointSnapshot(bool includeTransientVisibility) cons
       !neuralCaptureCamera_ && !photoRegistrationCamera_) {
     try {
       // Capture can run after camera selection but before the next refresh.
-      if (const auto authored = evaluateGltfAnimationCamera()) {
-        const auto &view = authored->view;
-        const glm::vec3 direction{-view[0][2], -view[1][2], -view[2][2]};
-        const glm::vec3 up{view[0][1], view[1][1], view[2][1]};
-        const glm::vec3 heading = glm::length(glm::vec2(direction.x, direction.z)) > 1e-6f
-            ? direction : -std::copysign(1.0f, direction.y) * up;
-        snapshot.camera = {};
-        snapshot.camera.position = glm::vec3(authored->data.cameraWorldPosition);
-        snapshot.camera.rotationDegrees = {
-            glm::degrees(std::asin(std::clamp(direction.y, -1.0f, 1.0f))),
-            glm::degrees(std::atan2(-heading.z, heading.x)), 0.0f};
-        snapshot.cameraBasis = container::ui::ViewpointCameraBasis{direction, up};
-
-        const double verticalScale = std::abs(double(authored->projection[1][1]));
-        auto &projection = snapshot.projection.emplace();
-        projection.orthographic = authored->orthographic;
-        projection.aspectRatio = static_cast<float>(verticalScale / std::abs(double(authored->projection[0][0])));
-        projection.fixedAspect = true;
-        projection.clipRange = container::ui::ViewpointClipRange{
-            authored->nearPlane, authored->farPlane, authored->infiniteFar};
-        if (projection.orthographic)
-          projection.orthographicViewHeight = static_cast<float>(2.0 / verticalScale);
-        else
-          projection.verticalFieldOfViewDegrees = static_cast<float>(glm::degrees(2.0 * std::atan(1.0 / verticalScale)));
-      }
+      if (const auto authored = evaluateGltfAnimationCamera())
+        copyAuthoredViewpointCamera(*authored, snapshot);
     } catch (const std::invalid_argument &) {
       // An invalid authored camera falls back to the viewport during rendering, too.
     }
@@ -12347,7 +12386,26 @@ void RendererFrontend::presentSceneControls() {
 
   syncCameraSelectionPivotOverride();
   container::ui::ViewportNavigationState navigationState{};
-  if (subs_.cameraController) {
+  const auto *navigationCamera = renderCameraOverride();
+  std::optional<container::geometry::gltf::AnimatedCameraState> newAuthoredCamera;
+  if (!navigationCamera && gltfAnimationCameraNode_) {
+    // Selection clears the cached camera before the next buffer update.
+    try {
+      newAuthoredCamera = evaluateGltfAnimationCamera();
+      if (newAuthoredCamera) navigationCamera = &*newAuthoredCamera;
+    } catch (const std::invalid_argument &) {
+      // An invalid authored camera uses the viewport for rendering as well.
+    }
+  }
+  if (navigationCamera) {
+    navigationState.projectionMode = navigationCamera->orthographic
+        ? container::ui::CameraProjectionMode::Orthographic
+        : container::ui::CameraProjectionMode::Perspective;
+    const auto &view = navigationCamera->view;
+    navigationState.cameraForward = {-view[0][2], -view[1][2], -view[2][2]};
+    navigationState.cameraUp = {view[0][1], view[1][1], view[2][1]};
+    navigationState.cameraRight = {view[0][0], view[1][0], view[2][0]};
+  } else if (subs_.cameraController) {
     navigationState.projectionMode =
         subs_.cameraController->isOrthographic()
             ? container::ui::CameraProjectionMode::Orthographic
@@ -12363,35 +12421,28 @@ void RendererFrontend::presentSceneControls() {
   if (!cameraPlacementViewActive() && !photoRegistrationCamera_) subs_.guiManager->drawViewportNavigationOverlay(
       workspace.center, navigationState,
       [this](container::ui::CameraViewPreset preset) {
-        if (!subs_.cameraController) {
-          return;
-        }
+        if (!beginViewportNavigation()) return;
         subs_.cameraController->setViewPreset(sceneState_.selectedMeshNode,
                                               preset);
         refreshCameraData();
       },
       [this](float deltaX, float deltaY) {
-        if (!subs_.cameraController) {
-          return;
-        }
+        if (!beginViewportNavigation()) return;
         subs_.cameraController->orbit(sceneState_.selectedMeshNode, deltaX,
                                       deltaY, 1.0f);
         refreshCameraData();
       },
       [this](float deltaX, float deltaY) {
-        if (!subs_.cameraController) {
-          return;
-        }
+        if (!beginViewportNavigation()) return;
         subs_.cameraController->pan(sceneState_.selectedMeshNode, deltaX,
                                     -deltaY, 2.0f);
         refreshCameraData();
       },
-      [this]() {
-        if (!subs_.cameraController) {
-          return;
-        }
-        subs_.cameraController->toggleProjectionMode(
-            sceneState_.selectedMeshNode);
+      [this](container::ui::CameraProjectionMode mode) {
+        if (!beginViewportNavigation()) return;
+        if (subs_.cameraController->isOrthographic() ==
+            (mode == container::ui::CameraProjectionMode::Orthographic)) return;
+        subs_.cameraController->toggleProjectionMode(sceneState_.selectedMeshNode);
         refreshCameraData();
       });
   subs_.guiManager->setMeasurementSceneScale(measurementSceneScale());

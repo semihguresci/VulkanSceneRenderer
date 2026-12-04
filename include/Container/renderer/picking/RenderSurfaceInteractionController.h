@@ -61,6 +61,7 @@ class RenderSurfaceInteractionController {
     std::function<bool()> finishMeasurement{};
     std::function<void()> undoMeasurementPoint{};
     MeasurementRegionCallbacks measurementRegion{};
+    std::function<bool()> beginViewportNavigation{};
   };
 
   void process(Context context);
