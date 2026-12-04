@@ -61,7 +61,7 @@ def exercise(editor, work, watched, model_source, expected_revision):
         verify_revision(sample, expected_revision)
         return state
 
-    initial = wait_sensor('the initial Robot Sensors previews', lambda state: state.get('imagesReady'))
+    initial = wait_sensor('the initial Robot Sensors previews', lambda state: state.get('imagesReady'), timeout=90)
     validate_presented(initial, sequence=INITIAL, tick=100, x=1., missing_pixels=0)
     assert not initial['readError'], initial
     write_json(work / 'initial.json', initial)
