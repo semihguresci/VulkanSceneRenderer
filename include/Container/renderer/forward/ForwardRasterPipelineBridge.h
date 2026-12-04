@@ -57,6 +57,7 @@ enum class ForwardRasterPipelineId {
   BimPointCloudDisplayDepth,
   BimSectionDisplayFill,
   BimSectionDisplayGridDepth,
+  BimTechnicalDisplayDepthFrontCull,
   SelectionMask,
   SelectionOutline,
   PostProcess,
@@ -171,6 +172,8 @@ forwardRasterPipelineName(ForwardRasterPipelineId id) {
     return "bim-section-display-fill";
   case ForwardRasterPipelineId::BimSectionDisplayGridDepth:
     return "bim-section-display-grid-depth";
+  case ForwardRasterPipelineId::BimTechnicalDisplayDepthFrontCull:
+    return "bim-technical-display-depth-front-cull";
   case ForwardRasterPipelineId::SelectionMask:
     return "selection-mask";
   case ForwardRasterPipelineId::SelectionOutline:

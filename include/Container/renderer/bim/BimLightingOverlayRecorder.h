@@ -215,6 +215,7 @@ void recordBimXrayClashOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,
                                VkExtent2D extent, const DebugOverlayRenderer *debugOverlay);
 
 [[nodiscard]] bool presentsBimTechnicalLines(const FrameRecordParams &p);
+[[nodiscard]] bool referenceBimTechnicalLinesNeedDepth(const FrameRecordParams &p);
 [[nodiscard]] bool hasMultisampleRasterWireframeOverlayDraws(const FrameRecordParams &p);
 [[nodiscard]] bool hasMultisampleRasterEditorDiagnosticDraws(const FrameRecordParams &p);
 void recordRasterEditorDiagnostics(VkCommandBuffer cmd, const FrameRecordParams &p,
@@ -229,7 +230,8 @@ void recordMultisampleRasterEditorDiagnostics(
     const DeferredDebugOverlayRecordInputs &inputs, bool depthTest,
     VkDescriptorSet oitSet, bool multisample = false);
 void recordBimTechnicalPresentationLines(VkCommandBuffer cmd, const FrameRecordParams &p,
-                                        VkExtent2D extent, const DebugOverlayRenderer *debugOverlay);
+                                        VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
+                                        bool resolvedDepthAvailable = false);
 
 [[nodiscard]] bool recordBimSelectionStrokeMask(VkCommandBuffer cmd, const FrameRecordParams &p,
                                                 VkExtent2D extent, const DebugOverlayRenderer *debugOverlay);

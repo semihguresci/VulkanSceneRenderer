@@ -356,8 +356,8 @@ void registerForwardRasterPipelineRecipes(PipelineRegistry &registry) {
                          "post-process");
   const auto floorPlanDisplayLayout = forwardRasterPipelineLayoutName(
       ForwardRasterPipelineLayoutId::BimFloorPlanDisplay);
-  // The section grid selects native wireframe or geometry fallback stages
-  // when the pipeline is built. The fill, line and point pipelines use fixed stages.
+  // The section grid and technical contours select native wireframe or geometry
+  // fallback stages at build time. The fill, line and point pipelines use fixed stages.
   for (const auto pipeline : {ForwardRasterPipelineId::BimFloorPlanDisplayDepth,
                               ForwardRasterPipelineId::BimPointCloudDisplayDepth,
                               ForwardRasterPipelineId::BimSectionDisplayFill}) {
@@ -490,7 +490,8 @@ forwardRasterSceneDepthGeometryReady(const FrameRecordParams &p) {
 }
 
 [[nodiscard]] bool referenceOverlaysNeedDepth(const FrameRecordParams &p) {
-  return hasReferenceBimSectionOverlays(p) || referenceBimMarkersNeedDepth(p) || referenceMeshHoverNeedsDepth(p) ||
+  return hasReferenceBimSectionOverlays(p) || referenceBimMarkersNeedDepth(p) ||
+         referenceMeshHoverNeedsDepth(p) || referenceBimTechnicalLinesNeedDepth(p) ||
          (isReferenceRayTechnique(p.runtime.activeTechnique) && !p.screenshot.sceneLinear &&
           p.bim.floorPlan.enabled && p.bim.floorPlan.depthTest &&
           p.bim.floorPlanDrawCommands != nullptr && !p.bim.floorPlanDrawCommands->empty());
@@ -1095,9 +1096,10 @@ void recordForwardRasterPostProcessPass(
        .encodeSrgbOutput = p.postProcess.encodeSrgbOutput,
        .recordAfterFullscreenDraw = [&sharedContext, &p, extent,
                                      postProcessSets, hasSelectionStroke](VkCommandBuffer passCmd) {
-         recordBimTechnicalPresentationLines(passCmd, p, extent, sharedContext.debugOverlay());
          const bool resolvedDepthAvailable = sharedContext.isPassActive(RenderPassId::DepthPrepass) &&
              sharedContext.isPassActive(RenderPassId::DepthToReadOnly);
+         recordBimTechnicalPresentationLines(passCmd, p, extent, sharedContext.debugOverlay(),
+                                             resolvedDepthAvailable);
          if (hasForwardRasterNativePrimitiveDraws(p))
            recordReferenceBimNativePrimitives(passCmd, p, extent, sharedContext.debugOverlay(),
                                               resolvedDepthAvailable);

@@ -196,7 +196,7 @@ using fixed cameras and paired viewport and scene-linear captures.
 | Floor-plan linework | Drawn | Drawn | Drawn |
 | Section-plane grid, cap fill, hatching and section markers | Drawn when enabled and geometry is available | Drawn when enabled and geometry is available | Drawn when enabled and geometry is available |
 | Issue and clash markers | Drawn when enabled and geometry is available | Drawn in **Lit** when enabled and geometry is available | Drawn when enabled and geometry is available |
-| BIM elevation in Hidden line style | Depth-tested contours | Missing | Depth-tested contours |
+| BIM elevation contours in Hidden line or Technical style | Drawn | Drawn in **Lit** | Drawn |
 | Triangle-mesh selection outlines | Drawn | Drawn for selected BIM and primary glTF geometry in **Lit** | Drawn |
 | Triangle-mesh hover outlines | Drawn | Drawn for unselected BIM and primary glTF geometry in **Lit** | Drawn |
 | Native BIM points, line curves, and filled metric strokes | Drawn, including hover and selection | Drawn in **Lit** | Drawn, including hover and selection |
@@ -250,6 +250,15 @@ This reference path displays the base primitives. Native picking, hover, and
 selection use their existing routes. **Standard error** and raw scene-linear
 EXR omit the overlay. Changing only the native layers' visibility preserves
 the raw pixels and accumulated samples.
+
+Both reference engines show **Hidden line** and **Technical** elevation
+contours in the **Lit** viewport, Viewport PNG, and Window PNG. **Hidden line**
+always uses depth. In **Technical**, turn off **Depth-tested lines** for X-ray
+contours. The depth test uses resolved depth from opaque and alpha-masked
+geometry, so contours remain visible through blended transparent surfaces.
+Both styles retain their line settings and follow the scene's clipping planes.
+Changing only the elevation style at a fixed camera preserves raw scene-linear
+EXR pixels and accumulated samples.
 
 Issue pins, BIM mesh hover outlines, native point and curve highlights, section-cap
 and cut-plane previews, and depth-tested elevation contours in Technical and
