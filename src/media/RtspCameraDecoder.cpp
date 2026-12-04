@@ -674,14 +674,16 @@ struct RtspCameraDecoder::Impl {
     }
 
     const auto base = frame->time_base.num > 0 && frame->time_base.den > 0 ? frame->time_base : stream->time_base;
+    // An in-band SPS can change the aspect ratio without a reconnect.
+    const auto sampleAspect = detail::decodedSampleAspectRatio(
+        *frame, {frame->sample_aspect_ratio, stream->sample_aspect_ratio, stream->codecpar->sample_aspect_ratio});
     RtspCameraFrame result{
         .width = static_cast<uint32_t>(frame->width), .height = static_cast<uint32_t>(frame->height),
         .rgba = {}, .pts = frame->pts == AV_NOPTS_VALUE ? std::nullopt : std::optional{frame->pts},
         .timeBase = {base.num, base.den}, .received = arrival.steady, .receivedWall = arrival.wall,
         .receiveIsPacket = correlated, .acquired = std::nullopt, .hardware = hardware.info(),
-        // An in-band SPS can change the aspect ratio without a reconnect.
-        .displayAspectRatio = detail::decodedDisplayAspectRatio(
-            *frame, {frame->sample_aspect_ratio, stream->sample_aspect_ratio, stream->codecpar->sample_aspect_ratio}),
+        .displayAspectRatio = sampleAspect.displayAspect(frame->width, frame->height),
+        .sampleAspectRatio = sampleAspect,
     };
     result.acquired = wallSample(arrival);
     const int rowBytes = frame->width * 4;
