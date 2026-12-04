@@ -156,7 +156,8 @@ def video_output_path(base, job, output):
     if "video" not in job:
         return None
     video = job["video"]
-    fields(video, "video", ("output", "encoding", "timeBase", "frameRate"), ("bitrate", "orientation"))
+    fields(video, "video", ("output", "encoding", "timeBase", "frameRate"),
+           ("bitrate", "orientation", "encoderBackend", "encoderDevice"))
     if output.suffix.lower() != ".png":
         raise ValueError("video export requires PNG render outputs")
     destination = path_from(base, "video output", video["output"])
@@ -173,6 +174,16 @@ def video_output_path(base, job, output):
         if encoding != "h264Mp4":
             raise ValueError("video.bitrate is available only for h264Mp4")
         integer(video["bitrate"], "video.bitrate", 10_000, 100_000_000)
+    if "encoderBackend" in video or "encoderDevice" in video:
+        if encoding != "h264Mp4":
+            raise ValueError("video.encoderBackend and video.encoderDevice are available only for h264Mp4")
+        backend = video.get("encoderBackend")
+        if "encoderBackend" in video and backend not in ("software", "auto", "vulkan", "cuda"):
+            raise ValueError("video.encoderBackend must be software, auto, vulkan or cuda")
+        if "encoderDevice" in video:
+            if backend not in ("auto", "vulkan", "cuda"):
+                raise ValueError("video.encoderDevice requires an explicit auto, vulkan or cuda encoderBackend")
+            integer(video["encoderDevice"], "video.encoderDevice", 0, 255)
     if video.get("orientation", "topLeft") not in ("topLeft", "flipVertical"):
         raise ValueError("video.orientation must be topLeft or flipVertical")
     for key in ("timeBase", "frameRate"):

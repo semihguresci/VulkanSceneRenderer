@@ -296,6 +296,11 @@ size, with black bars when the aspect ratios differ. Choose top-left display
 orientation or a vertical flip. H.264 exposes a target bitrate and encodes
 BT.709 limited-range YUV. FFV1 keeps full-range RGB. Both use an sRGB transfer.
 
+For H.264, choose **Output → Encoder backend** to set the backend for the
+next export. **Application default** follows the process preference. With
+**Automatic**, **Vulkan Video**, or **NVIDIA (NVENC)**, enter a **Device ordinal**
+from 0 to 255 or use `-1` for the backend's default device.
+
 | Source | Input | Image policy |
 | --- | --- | --- |
 | Render queue PNGs | Ordered frame manifest | Display sRGB. Declare whether the source captures include editor UI. |
@@ -341,6 +346,15 @@ sources. A direct `renderQueue` job includes `includesUi` and points to a JSON
 manifest with `version`, `timeBase` and ordered `frames`. Each entry has `path`
 relative to the manifest, `tick`, `frameIndex`, and `includesUi`. Camera
 provenance can be included as `cameraNode` or `angleDegrees`.
+
+For an H.264 job, set `encoderBackend` to `software`, `auto`, `vulkan`, or
+`cuda` to choose the encoder backend for that export. With `auto`, `vulkan`,
+or `cuda`, `encoderDevice` accepts an optional integer ordinal from 0 to 255.
+For example, `"encoderBackend": "vulkan"` and `"encoderDevice": 0` request
+Vulkan Video on device 0. An explicit backend without an ordinal uses its
+default device. Omitting both fields uses the process preferences
+`CONTAINER_VIDEO_ENCODE` and `CONTAINER_VIDEO_ENCODE_DEVICE`. The export
+status and `.video.json` receipt show the actual backend and any fallback.
 
 Offline exports read the source in order and do not drop frames. A live queue
 holds four frames by default. Set `liveQueueFrames` from 1 to 8. When the queue
@@ -430,6 +444,8 @@ when it finishes. For a retry, choose an unused destination or move the
 completed frames and their sidecars before rendering that job again.
 
 Add `video` to a PNG job to encode the verified images after the full job
-renders. The queue uses the capture dimensions and excludes editor overlays.
+renders. For H.264, the `video` block accepts `encoderBackend` and
+`encoderDevice` with the same values as direct video export jobs. The queue
+uses the capture dimensions and excludes editor overlays.
 It keeps the stills and sidecars alongside the finished movie. Its video
 receipt preserves the render queue frame index and camera node or orbit angle.

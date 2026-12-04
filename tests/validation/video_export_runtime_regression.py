@@ -1,4 +1,4 @@
-"""Verify exported video timing and pixels with independent FFmpeg tools, without Vulkan."""
+"""Verify headless video export timing, pixels, and optional hardware encoding with FFmpeg."""
 
 import argparse
 from fractions import Fraction
@@ -47,12 +47,12 @@ def make_job(source, input_path, output, **settings):
     }
 
 
-def run_export(renderer, location, name, job, *, fail=False):
+def run_export(renderer, location, name, job, *, fail=False, env=None):
     request = write_json(location / f"{name}.json", job)
     log = location / f"{name}.log"
     with log.open("wb") as stream:
         result = subprocess.run([str(renderer), "--export-video", str(request)], stdout=stream,
-                                stderr=subprocess.STDOUT, cwd=renderer.parent, timeout=40)
+                                stderr=subprocess.STDOUT, cwd=renderer.parent, timeout=40, env=env)
     if fail:
         assert result.returncode, log
     elif result.returncode:
@@ -187,6 +187,78 @@ def encode_render_queue(renderer, ffmpeg, ffprobe, work, h264):
     proof["missingFramePublishesNothing"] = True
     proof["preservedCompletedExport"] = True
     return proof, pngs
+
+
+def verify_backend_overrides(renderer, ffmpeg, ffprobe, work):
+    pngs = render_queue_source(work)
+    original = hashes(pngs)
+    ticks = (100, 140, 180, 220)
+    manifest = render_queue_manifest(work / "encoder-input.json", pngs, ticks, camera=True)
+    report = {"rendererSha256": hashes([renderer])[renderer.name], "encodes": {}, "rejections": {}}
+
+    def job(name, encoding="h264Mp4", **settings):
+        suffix = ".mp4" if encoding == "h264Mp4" else ".mkv"
+        movie = work / f"{name}{suffix}"
+        request = make_job("renderQueue", manifest, movie, includesUi=False, encoding=encoding,
+                           timing="cfr", frameRate=RATE_25, **settings)
+        del request["finalDurationPts"]
+        if encoding == "h264Mp4":
+            request["bitrate"] = 2_000_000
+        return request, movie
+
+    def process(backend, device="0"):
+        return dict(os.environ, CONTAINER_VIDEO_ENCODE=backend, CONTAINER_VIDEO_ENCODE_DEVICE=device)
+
+    def encode(name, process_backend, expected, *, device="0", encoding="h264Mp4", fallback=None, **settings):
+        request, movie = job(name, encoding, **settings)
+        log = run_export(renderer, work, name, request, env=process(process_backend, device))
+        proof = check_movie(movie, ffmpeg, ffprobe, codec="h264" if encoding == "h264Mp4" else "ffv1",
+                            ticks=ticks, frame_indices=range(1, 5), pts=(0, 40, 80, 120),
+                            durations=(40, 40, 40, 40), camera=[4] * 4)
+        hardware = proof["receipt"]["encodeHardware"]
+        assert hardware["backend"] == expected, (name, hardware)
+        if expected == "vulkan":
+            assert hardware["device"] and hardware["surfaceLimit"] > 0 and not hardware["reason"], (name, hardware)
+        elif fallback:
+            assert fallback in hardware["reason"].lower(), (name, hardware)
+        elif encoding == "ffv1Matroska":
+            assert "FFV1 uses software encoding" in hardware["reason"], (name, hardware)
+        else:
+            assert hardware["reason"] == "Software encoding selected.", (name, hardware)
+        report["encodes"][name] = dict(processBackend=process_backend, processDevice=device,
+                                     job=request, log=str(log), movieSha256=hashes([movie])[movie.name], **proof)
+
+    encode("inherit-software", "software", "software")
+    encode("inherit-vulkan", "vulkan", "vulkan")
+    encode("vulkan-over-software", "software", "vulkan", encoderBackend="vulkan", encoderDevice=0)
+    encode("software-over-vulkan", "vulkan", "software", encoderBackend="software")
+    encode("auto-over-software", "software", "vulkan", encoderBackend="auto", encoderDevice=0)
+    # An explicit recipe uses its own ordinal independently of the process ordinal.
+    encode("device-over-process", "vulkan", "vulkan", device="255", encoderBackend="vulkan", encoderDevice=0)
+    encode("vulkan-device-fallback", "vulkan", "software", fallback="vulkan device 255",
+           encoderBackend="vulkan", encoderDevice=255)
+    encode("cuda-device-fallback", "vulkan", "software", fallback="cuda", encoderBackend="cuda", encoderDevice=255)
+    encode("ffv1-remains-software", "vulkan", "software", encoding="ffv1Matroska")
+
+    for name, encoding, settings, error in (
+            ("unknown-backend", "h264Mp4", {"encoderBackend": "nvenc"}, "encoderBackend accepts"),
+            ("non-string-backend", "h264Mp4", {"encoderBackend": False}, "encoderBackend accepts"),
+            ("device-without-backend", "h264Mp4", {"encoderDevice": 0}, "encoderDevice requires"),
+            ("device-with-software", "h264Mp4", {"encoderBackend": "software", "encoderDevice": 0}, "encoderDevice requires"),
+            ("negative-device", "h264Mp4", {"encoderBackend": "vulkan", "encoderDevice": -1}, "Invalid video export value for encoderDevice"),
+            ("device-above-limit", "h264Mp4", {"encoderBackend": "vulkan", "encoderDevice": 256}, "Invalid video export value for encoderDevice"),
+            ("fractional-device", "h264Mp4", {"encoderBackend": "auto", "encoderDevice": 0.5}, "Invalid video export value for encoderDevice"),
+            ("string-device", "h264Mp4", {"encoderBackend": "vulkan", "encoderDevice": "0"}, "Invalid video export value for encoderDevice"),
+            ("ffv1-backend", "ffv1Matroska", {"encoderBackend": "software"}, "Only H.264 accepts"),
+            ("ffv1-device", "ffv1Matroska", {"encoderDevice": 0}, "Only H.264 accepts")):
+        request, movie = job(name, encoding, **settings)
+        log = run_export(renderer, work, name, request, fail=True, env=process("vulkan"))
+        message = log.read_text(encoding="utf-8", errors="replace")
+        assert error in message, (name, message)
+        assert not movie.exists() and not Path(f"{movie}.video.json").exists(), movie
+        report["rejections"][name] = {"log": str(log), "expectedDiagnostic": error}
+    assert hashes(pngs) == original and not list(work.glob(".container-video-*")), work
+    return report
 
 
 def linear(value):
@@ -398,6 +470,8 @@ def main():
     parser.add_argument("--ffprobe", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--skip-h264", action="store_true", help="Run the FFV1 profile only")
+    parser.add_argument("--backend-overrides", action="store_true",
+                        help="Verify recipe overrides using OpenH264 and working Vulkan Video H.264 encoders")
     parser.add_argument("--interrupt-live", action="store_true",
                         help="Gracefully stop live capture with a targeted console interrupt instead of a source limit")
     parser.add_argument("--verify-locked-live-input", action="store_true",
@@ -405,10 +479,16 @@ def main():
     args = parser.parse_args()
     if args.verify_locked_live_input and os.name != "nt":
         parser.error("--verify-locked-live-input requires a native Windows filesystem")
+    if args.backend_overrides and (args.skip_h264 or args.interrupt_live or args.verify_locked_live_input):
+        parser.error("--backend-overrides runs a separate suite with H.264 enabled")
     renderer = args.renderer.resolve(strict=True)
     ffmpeg, ffprobe = args.ffmpeg.resolve(strict=True), args.ffprobe.resolve(strict=True)
     work = args.output.resolve()
     work.mkdir(parents=True, exist_ok=False)
+    if args.backend_overrides:
+        write_json(work / "results.json", verify_backend_overrides(renderer, ffmpeg, ffprobe, work))
+        print(f"Native video backend overrides and independent frame verification passed in {work}")
+        return
     report, pngs = encode_render_queue(renderer, ffmpeg, ffprobe, work, not args.skip_h264)
     report["recordedCamera"] = encode_recorded(renderer, ffmpeg, ffprobe, work, pngs)
     report["liveRgb"] = encode_live(renderer, ffmpeg, ffprobe, work, pngs, args.interrupt_live)
