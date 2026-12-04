@@ -203,6 +203,20 @@ Json packageBuildMismatches(const Json& package, const Json& build) {
   return mismatches;
 }
 
+std::string_view packageSha256(const Json& value) {
+  const auto* hash = value.get_ptr<const std::string*>();
+  if (!hash || hash->size() != 64 || !std::ranges::all_of(*hash, [](unsigned char digit) {
+        return std::isxdigit(digit) != 0;
+      })) return {};
+  return *hash;
+}
+
+bool matchesPackageSha256(std::string_view expected, std::string_view actual) {
+  return !expected.empty() && std::ranges::equal(expected, actual, [](unsigned char expectedDigit, char actualDigit) {
+    return std::tolower(expectedDigit) == actualDigit;
+  });
+}
+
 bool checkPackageExecutable(Json& component, const Json& package, const char* canonicalName,
                             const std::string& actualHash) {
   auto& evidence = component["executableInventory"];
@@ -212,31 +226,64 @@ bool checkPackageExecutable(Json& component, const Json& package, const char* ca
   const auto expected = hashes->find(canonicalName);
   if (expected == hashes->end()) return true;
 
-  const auto hash = expected->is_string() ? std::string_view(expected->get_ref<const std::string&>()) : std::string_view{};
-  const bool valid = hash.size() == 64 && std::ranges::all_of(hash, [](unsigned char digit) {
-    return std::isxdigit(digit) != 0;
-  });
-  if (valid) evidence["expectedSha256"] = *expected;
-  if (valid && std::ranges::equal(hash, actualHash, [](unsigned char expectedDigit, char actualDigit) {
-        return std::tolower(expectedDigit) == actualDigit;
-      })) {
+  const auto hash = packageSha256(*expected);
+  if (!hash.empty()) evidence["expectedSha256"] = *expected;
+  if (matchesPackageSha256(hash, actualHash)) {
     evidence["status"] = "matched";
     return true;
   }
 
   evidence["status"] = "mismatched";
   component["error"] = {{"stage", "package-executable"},
-      {"message", std::string(canonicalName) + (valid ? " differs from the SHA-256 in build-info.json."
-                                                     : " has an invalid SHA-256 entry in build-info.json.")},
+      {"message", std::string(canonicalName) + (hash.empty() ? " has an invalid SHA-256 entry in build-info.json."
+                                                            : " differs from the SHA-256 in build-info.json.")},
       {"action", "Reinstall or extract the complete matching dataset package into a fresh folder."}};
   return false;
 }
 
-std::string shaderPathKey(std::string path) {
+std::string packagePathKey(std::string path) {
 #ifdef _WIN32
   std::ranges::transform(path, path.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
 #endif
   return path;
+}
+
+Json captureRuntimeDllInventory(const fs::path& directory, const Json& package) {
+  std::vector<std::string> missing, changed;
+  bool listed = false;
+  const auto manifest = package.find("runtime_sha256");
+  if (manifest != package.end() && manifest->is_object()) {
+    std::unordered_map<std::string, fs::directory_entry> files;
+    for (const auto& file : fs::directory_iterator(directory)) {
+      auto key = packagePathKey(portablePath(file.path().filename()));
+      if (key.ends_with(".dll")) files.emplace(std::move(key), file);
+    }
+    for (const auto& [name, digest] : manifest->items()) {
+      const auto key = packagePathKey(name);
+      if (!key.ends_with(".dll") || key.find_first_of("/\\:") != std::string::npos ||
+          key.find('\0') != std::string::npos) continue;
+      listed = true;
+      const auto installed = files.find(key);
+      if (installed == files.end()) {
+        missing.push_back(name);
+        continue;
+      }
+
+      // Hash only actual top-level entries, with no path traversal or symbolic-link resolution.
+      const auto expected = packageSha256(digest);
+      std::error_code error;
+      if (!expected.empty() && fs::is_regular_file(installed->second.symlink_status(error)) && !error) {
+        try {
+          if (matchesPackageSha256(expected, util::FingerprintFileContent(installed->second.path()).digest)) continue;
+        } catch (const std::exception&) {
+          // An unreadable DLL cannot be verified against its packaged contents.
+        }
+      }
+      changed.push_back(name);
+    }
+  }
+  return {{"scope", listed ? "packaged-runtime-dll-inventory" : "not-listed"},
+          {"missing", std::move(missing)}, {"changed", std::move(changed)}};
 }
 
 Json captureShaderInventory(const Json& shaders, const Json& package) {
@@ -249,7 +296,7 @@ Json captureShaderInventory(const Json& shaders, const Json& package) {
       "spv_shaders/deferred_directional.frag.spv", "spv_shaders/deferred_directional_no_ddgi.frag.spv"};
   std::unordered_map<std::string, std::string_view> installed;
   for (const auto& shader : shaders) {
-    installed.emplace(shaderPathKey(shader.at("path").get<std::string>()),
+    installed.emplace(packagePathKey(shader.at("path").get<std::string>()),
                       shader.at("sha256").get_ref<const std::string&>());
   }
 
@@ -265,7 +312,7 @@ Json captureShaderInventory(const Json& shaders, const Json& package) {
   const auto manifest = package.find("runtime_sha256");
   if (manifest != package.end() && manifest->is_object()) {
     for (const auto& [path, digest] : manifest->items()) {
-      const auto key = shaderPathKey(path);
+      const auto key = packagePathKey(path);
       if (!key.starts_with("spv_shaders/") || !key.ends_with(".spv")) continue;
       ++packagedShaders;
       const auto found = installed.find(key);
@@ -378,9 +425,18 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
     const bool missingShaders = !inventory.at("missing").empty();
     const bool changedShaders = !inventory.at("changed").empty();
     renderer["shaderInventory"] = inventory;
+    auto runtimeDlls = captureRuntimeDllInventory(executable.parent_path(), packageDocument);
+    const bool missingRuntimeDlls = !runtimeDlls.at("missing").empty();
+    const bool changedRuntimeDlls = !runtimeDlls.at("changed").empty();
+    renderer["runtimeDllInventory"] = std::move(runtimeDlls);
     const auto& rendererHash = identity.at("executable").at("sha256").get_ref<const std::string&>();
     if (!checkPackageExecutable(renderer, packageDocument, "VulkanSceneRenderer.exe", rendererHash)) {
       renderer["status"] = "mismatched-executable";
+    } else if (missingRuntimeDlls || changedRuntimeDlls) {
+      renderer.update({{"status", missingRuntimeDlls ? "missing-runtime-dlls" : "invalid-runtime-dlls"},
+          {"error", {{"stage", "package-runtime-dlls"},
+                     {"message", "Packaged runtime DLLs are missing or could not be verified against build-info.json. See runtimeDllInventory."},
+                     {"action", "Reinstall or extract the complete matching dataset package into a fresh folder."}}}});
     } else {
       const StagingDirectory staging(fs::canonical(fs::temp_directory_path()));
       const auto probe = probeDatasetRuntime(executable, staging.path());

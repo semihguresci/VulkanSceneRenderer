@@ -162,6 +162,11 @@ and check the installed runtimes. `unsupported-loader` reports the required
 and detected Vulkan loader versions when the version query succeeds. Use the
 loader supplied with the package or update the installed Vulkan runtime.
 `unsupported-device` points to a Vulkan driver or device capability failure.
+`missing-runtime-dlls` and `invalid-runtime-dlls` list packaged DLLs that are
+missing or fail verification in `renderer.runtimeDllInventory`. Restore the
+matching package before launching the renderer. The bundled Vulkan loader is
+checked when it is listed in the package inventory. System-loader packages
+use the installed loader when their inventory omits `vulkan-1.dll`.
 `missing-shaders` and `invalid-shaders` list the
 affected files in `shaderInventory`. Restore `spv_shaders` from the matching
 package. `mismatched-build` identifies a difference between the package's
