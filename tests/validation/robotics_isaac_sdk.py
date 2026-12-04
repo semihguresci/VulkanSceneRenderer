@@ -178,16 +178,20 @@ def verify_sdk_receipt(report, backend, bundle, evidence):
              "SDK receipt is missing the verified IFC colliders")
     usd_rays = _witness_rows(stage, "usdRayWitnesses", "name", names)
     physx_rays = _witness_rows(report, "rayWitnesses", "name", names)
+    usd_fields = {"sourceId", "colliderPath", "faceIndex", "distanceMeters", "positionMeters", "normalWorld"}
     for ray, usd, physx in zip(rays, usd_rays, physx_rays, strict=True):
         hit = physx.get("actual")
         source_id = ray["sourceId"]
         collider = colliders.get(str(source_id))
         label = f"PhysX {ray['name']}"
+        usd_label = f"OpenUSD collider ray {ray['name']}"
         is_hit = source_id is not None
-        _require(usd.get("sourceId") == source_id and usd.get("colliderPath") == collider
-                 and physx.get("expected") == ray and isinstance(hit, dict) and hit.get("hit") is is_hit,
+        _require(physx.get("expected") == ray and isinstance(hit, dict) and hit.get("hit") is is_hit,
                  f"{label}: SDK receipt does not match the native collision witness")
+        _require(usd_fields <= usd.keys() and usd["sourceId"] == source_id and usd["colliderPath"] == collider,
+                 f"{usd_label}: SDK receipt does not match the native collision witness")
         if not is_hit:
+            _require(all(usd[field] is None for field in usd_fields), f"{usd_label}: miss must have null hit evidence")
             continue
         _require((hit.get("collision") or hit.get("rigidBody")) == collider, f"{label}: unexpected IFC collider")
         distance = finite_number(hit.get("distance"), f"{label} distance")
@@ -197,6 +201,13 @@ def verify_sdk_receipt(report, backend, bundle, evidence):
         check_vector(vector(hit.get("position"), f"{label} position"), position, f"{label} position", RAY_TOLERANCE_METERS)
         check_vector(vector(hit.get("normal"), f"{label} normal"), ray["normalWorld"], f"{label} normal",
                      RAY_NORMAL_COMPONENT_TOLERANCE)
+
+        face = usd["faceIndex"]
+        _require(type(face) is int and face >= 0, f"{usd_label}: expected a nonnegative triangle face index")
+        usd_distance = finite_number(usd["distanceMeters"], f"{usd_label} distance")
+        check_vector([usd_distance], [ray["distanceMeters"]], f"{usd_label} distance")
+        check_vector(vector(usd["positionMeters"], f"{usd_label} position"), position, f"{usd_label} position")
+        check_vector(vector(usd["normalWorld"], f"{usd_label} normal"), ray["normalWorld"], f"{usd_label} normal")
 
     render = report.get("renderWitness")
     _require(isinstance(render, dict) and render.get("resolution") == list(RESOLUTION),

@@ -588,7 +588,9 @@ class SdkCompletionReceiptTests(BundleWorkspace):
         receipt_path.unlink(missing_ok=True)
 
         def finish(*_args, **_kwargs):
-            if receipt is not None:
+            if isinstance(receipt, bytes):
+                receipt_path.write_bytes(receipt)
+            elif receipt is not None:
                 write_json(receipt_path, receipt)
             return SimpleNamespace(returncode=exit_code)
 
@@ -652,6 +654,39 @@ class SdkCompletionReceiptTests(BundleWorkspace):
         for field, value in (("poseWitnesses", bad_pose), ("rayWitnesses", bad_hit)):
             with self.subTest(field=field), self.assertRaises(RuntimeError):
                 self.check_worker(dict(self.report, **{field: value}))
+
+    def test_sdk_process_rejects_incorrect_or_malformed_usd_hit_values(self):
+        for field, value in (("distanceMeters", 4.), ("distanceMeters", math.nan),
+                             ("positionMeters", [4., 1., 2.]), ("positionMeters", [4., 2.]),
+                             ("normalWorld", [1., 0., 0.]),
+                             ("faceIndex", -1), ("faceIndex", True), ("faceIndex", 1.0)):
+            report = copy.deepcopy(self.report)
+            report["stageVerification"]["usdRayWitnesses"][-1][field] = value
+            # A tampered receipt may contain a NaN token the worker would never write.
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(RuntimeError, "wall-x-oblique"):
+                self.check_worker(json.dumps(report).encode("utf-8"))
+
+    def test_sdk_process_requires_complete_usd_hit_evidence(self):
+        for field in ("distanceMeters", "positionMeters", "normalWorld", "faceIndex"):
+            report = copy.deepcopy(self.report)
+            del report["stageVerification"]["usdRayWitnesses"][-1][field]
+            with self.subTest(missing=field), self.assertRaisesRegex(RuntimeError, "wall-x-oblique"):
+                self.check_worker(report)
+
+    def test_sdk_process_requires_explicit_null_usd_miss_evidence(self):
+        rays = self.report["stageVerification"]["usdRayWitnesses"]
+        clear_index = next(index for index, ray in enumerate(rays) if ray["name"] == "clear")
+        for field, value in (("sourceId", 27), ("colliderPath", rays[0]["colliderPath"]), ("faceIndex", 0),
+                             ("distanceMeters", 1.), ("positionMeters", [-1., 0., 1.]),
+                             ("normalWorld", [1., 0., 0.])):
+            report = copy.deepcopy(self.report)
+            miss = report["stageVerification"]["usdRayWitnesses"][clear_index]
+            del miss[field]
+            with self.subTest(missing=field), self.assertRaisesRegex(RuntimeError, "clear"):
+                self.check_worker(report)
+            miss[field] = value
+            with self.subTest(unexpected=field), self.assertRaisesRegex(RuntimeError, "clear"):
+                self.check_worker(report)
 
     def test_sdk_process_rejects_partial_stage_and_render_witnesses(self):
         for key in ("products", "colliders", "usdRayWitnesses"):
