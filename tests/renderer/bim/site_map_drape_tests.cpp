@@ -173,6 +173,92 @@ TEST(SiteMapDrape, CoversTheFarEdgeAfterRoundingTheShorterAxis) {
   EXPECT_GE(atlas.boundsMetres[2], east);
 }
 
+TEST(SiteMapDrape, CoarsenedAtlasAveragesSourceCoverageAndColor) {
+  constexpr Rgba red{255, 0, 0, 255};
+  constexpr Rgba blue{0, 0, 255, 255};
+  constexpr Rgba noData{0, 255, 0, 0};
+  constexpr Rgba clear{0, 0, 0, 0};
+  constexpr std::array stripes{red, noData, red, blue};
+  auto image = SolidImage(4, 2, red);
+  image.pixelCenterTransform = {0.25, 0.5, 0.0, 0.75, 0.0, -0.5};
+  image.bounds = {0.0, 0.0, 2.0, 1.0};
+  for (size_t pixel = 0; pixel < size_t(image.width) * image.height; ++pixel) {
+    const auto& color = stripes[pixel % stripes.size()];
+    for (size_t channel = 0; channel < color.size(); ++channel)
+      image.rgba[pixel * color.size() + channel] = std::byte(color[channel]);
+  }
+  const util::SiteMapLayerSettings settings;
+  const std::array layers{SiteMapDrapeInput{settings, &image}};
+
+  const auto native = ComposeSiteMapAtlas(layers, std::nullopt);
+  ASSERT_EQ(native.width, 4u);
+  ASSERT_EQ(native.height, 2u);
+  EXPECT_EQ(PixelAt(native, 0.25, 0.75), red);
+  EXPECT_EQ(PixelAt(native, 0.75, 0.75), clear);
+  EXPECT_EQ(PixelAt(native, 1.25, 0.75), red);
+  EXPECT_EQ(PixelAt(native, 1.75, 0.75), blue);
+
+  const auto atlas = ComposeSiteMapAtlas(layers, std::array{0.0, 0.0, 4096.0, 1.0});
+  ASSERT_EQ(atlas.width, util::kMaxSiteMapImageEdge);
+  ASSERT_EQ(atlas.height, 1u);
+  const auto half = PixelAt(atlas, 0.5, 0.5);
+  EXPECT_EQ((std::array{half[0], half[1], half[2]}), (std::array<uint8_t, 3>{255, 0, 0}));
+  // The conservative fitting step can put mathematical half coverage either side of the byte rounding tie.
+  EXPECT_GE(half[3], 127);
+  EXPECT_LE(half[3], 128);
+  EXPECT_EQ(PixelAt(atlas, 1.5, 0.5), (Rgba{188, 0, 188, 255}));
+  EXPECT_EQ(PixelAt(atlas, 2.5, 0.5), clear);
+
+  const auto sourceHole = util::SampleSiteMapImage(image, {0.75, 0.75});
+  EXPECT_EQ(sourceHole.coverage, util::SiteMapImageCoverage::NoData);
+  EXPECT_EQ(sourceHole.column, 1u);
+  EXPECT_EQ(sourceHole.row, 0u);
+  EXPECT_EQ(sourceHole.rgba, noData);
+  const auto sourceBlue = util::SampleSiteMapImage(image, {1.75, 0.25});
+  EXPECT_EQ(sourceBlue.coverage, util::SiteMapImageCoverage::Covered);
+  EXPECT_EQ(sourceBlue.column, 3u);
+  EXPECT_EQ(sourceBlue.row, 1u);
+  EXPECT_EQ(sourceBlue.rgba, blue);
+}
+
+TEST(SiteMapDrape, CoarsenedAtlasRetainsSubpixelAndAffineSourceFootprints) {
+  constexpr Rgba red{255, 0, 0, 255};
+  constexpr Rgba green{0, 255, 0, 255};
+  constexpr Rgba blue{0, 0, 255, 255};
+  constexpr Rgba clear{0, 0, 0, 0};
+  auto inset = SolidImage(1, 1, red);
+  inset.pixelCenterTransform = {2.25, 0.25, 0.0, 0.25, 0.0, -0.25};
+  inset.bounds = {2.125, 0.125, 2.375, 0.375};
+  auto rotated = SolidImage(1, 1, green);
+  rotated.pixelCenterTransform = {4.0, 0.25, 0.25, 0.25, 0.25, -0.25};
+  rotated.bounds = {3.75, 0.0, 4.25, 0.5};
+  auto skewed = SolidImage(1, 1, blue);
+  skewed.pixelCenterTransform = {6.0, 0.5, 0.25, 0.5, 0.0, -0.5};
+  skewed.bounds = {5.625, 0.25, 6.375, 0.75};
+  const util::SiteMapLayerSettings settings;
+  const std::array layers{SiteMapDrapeInput{settings, &inset}, SiteMapDrapeInput{settings, &rotated},
+                          SiteMapDrapeInput{settings, &skewed}};
+
+  const auto atlas = ComposeSiteMapAtlas(layers, std::array{0.0, 0.0, 4096.0, 1.0});
+  ASSERT_EQ(atlas.width, util::kMaxSiteMapImageEdge);
+  ASSERT_EQ(atlas.height, 1u);
+  // The inset covers 1/16 of a preview texel, and the rotated footprint covers 1/16 on each side of easting 4.
+  EXPECT_EQ(PixelAt(atlas, 2.5, 0.5), (Rgba{255, 0, 0, 16}));
+  EXPECT_EQ(PixelAt(atlas, 3.5, 0.5), (Rgba{0, 255, 0, 16}));
+  EXPECT_EQ(PixelAt(atlas, 4.5, 0.5), (Rgba{0, 255, 0, 16}));
+  // The skewed pixel covers 1/8 of each texel, less than its axis-aligned bounding box.
+  EXPECT_EQ(PixelAt(atlas, 5.5, 0.5), (Rgba{0, 0, 255, 32}));
+  EXPECT_EQ(PixelAt(atlas, 6.5, 0.5), (Rgba{0, 0, 255, 32}));
+  EXPECT_EQ(PixelAt(atlas, 7.5, 0.5), clear);
+
+  const auto source = util::SampleSiteMapImage(rotated, {4.0, 0.25});
+  EXPECT_EQ(source.coverage, util::SiteMapImageCoverage::Covered);
+  EXPECT_EQ(source.column, 0u);
+  EXPECT_EQ(source.row, 0u);
+  EXPECT_EQ(source.rgba, green);
+  EXPECT_EQ(util::SampleSiteMapImage(rotated, {3.79, 0.46}).coverage, util::SiteMapImageCoverage::Outside);
+}
+
 TEST(SiteMapDrape, WarpsRotatedImageToNorthUp) {
   auto image = SolidImage(2, 2, Rgba{255, 0, 0, 255});
   image.pixelCenterTransform = {0.5, 0.0, 1.0, 0.5, 1.0, 0.0};

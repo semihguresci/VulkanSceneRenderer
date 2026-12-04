@@ -16,6 +16,9 @@
 #include <stdexcept>
 #include <utility>
 
+#include <glm/vec2.hpp>
+#include <glm/vec3.hpp>
+
 namespace container::renderer {
 namespace {
 
@@ -66,6 +69,19 @@ double GridCoordinate(double coordinate) {
   return std::abs(nearest - coordinate) <= 1e-7 ? nearest : coordinate;
 }
 
+void BlendLinearMapPixel(uint8_t* destination, const std::array<float, 3>& source, float alpha) {
+  if (alpha <= 0.0f) return;
+  const float retained = (1.0f - alpha) * (static_cast<float>(destination[3]) / 255.0f);
+  const float output = alpha + retained;
+  const auto encodedAlpha = static_cast<uint8_t>(std::lround(output * 255.0f));
+  if (encodedAlpha == 0) return;
+  const auto& linear = LinearSrgb();
+  for (size_t channel = 0; channel < 3; ++channel)
+    destination[channel] = EncodeSrgb(
+        (source[channel] * alpha + linear[destination[channel]] * retained) / output);
+  destination[3] = encodedAlpha;
+}
+
 void BlendMapPixel(uint8_t* destination, const std::array<uint8_t, 3>& source, float alpha) {
   if (alpha <= 0.0f) return;
   if (destination[3] == 0 || alpha >= 1.0f) {
@@ -73,14 +89,8 @@ void BlendMapPixel(uint8_t* destination, const std::array<uint8_t, 3>& source, f
     destination[3] = static_cast<uint8_t>(std::lround(alpha * 255.0f));
     return;
   }
-  const float retained = (1.0f - alpha) * (static_cast<float>(destination[3]) / 255.0f);
-  const float output = alpha + retained;
   const auto& linear = LinearSrgb();
-  for (size_t channel = 0; channel < 3; ++channel) {
-    destination[channel] = EncodeSrgb(
-        (linear[source[channel]] * alpha + linear[destination[channel]] * retained) / output);
-  }
-  destination[3] = static_cast<uint8_t>(std::lround(output * 255.0f));
+  BlendLinearMapPixel(destination, {linear[source[0]], linear[source[1]], linear[source[2]]}, alpha);
 }
 
 struct PixelInterval {
@@ -101,8 +111,192 @@ util::SiteMapPoint ToAtlasPixel(const SiteMapAtlas& atlas, double resolution,
           (atlas.boundsMetres[3] - point[1]) / resolution};
 }
 
+struct PixelOverlap {
+  PixelInterval pixels;
+  double lower{}, upper{};
+
+  [[nodiscard]] double weight(uint32_t pixel) const {
+    return (std::min)(upper, double(pixel) + 1.0) - (std::max)(lower, double(pixel));
+  }
+};
+
+PixelOverlap OverlapPixels(double a, double b, uint32_t limit) {
+  const auto [low, high] = std::minmax(a, b);
+  const double lower = std::clamp(low, 0.0, double(limit));
+  const double upper = std::clamp(high, 0.0, double(limit));
+  if (!(upper > lower)) return {};
+  return {{static_cast<uint32_t>(std::floor(lower)), static_cast<uint32_t>(std::ceil(upper))}, lower, upper};
+}
+
+struct AreaSample {
+  glm::dvec3 premultiplied{0.0};
+  double coverage{};
+
+  void add(const util::SiteMapImage& image, uint32_t column, uint32_t row, double weight) {
+    const size_t offset = (size_t(row) * image.width + column) * 4;
+    if (offset > image.rgba.size() || image.rgba.size() - offset < 4) return;
+    const auto* pixel = image.rgba.data() + offset;
+    const double alpha = weight * std::to_integer<uint8_t>(pixel[3]) / 255.0;
+    if (alpha <= 0.0) return;
+    coverage += alpha;
+    const auto& linear = LinearSrgb();
+    for (int channel = 0; channel < 3; ++channel)
+      premultiplied[channel] += alpha * linear[std::to_integer<uint8_t>(pixel[channel])];
+  }
+
+  void paint(uint8_t* destination, double opacityPerSourcePixel) const {
+    if (coverage <= 0.0) return;
+    const auto color = glm::vec3(premultiplied / coverage);
+    const float alpha = static_cast<float>(std::clamp(coverage * opacityPerSourcePixel, 0.0, 1.0));
+    BlendLinearMapPixel(destination, {color.x, color.y, color.z}, alpha);
+  }
+};
+
+std::vector<PixelOverlap> AxisOverlaps(uint32_t count, double origin, double step, uint32_t limit) {
+  std::vector<PixelOverlap> result;
+  result.reserve(count);
+  for (uint32_t index = 0; index < count; ++index)
+    result.push_back(OverlapPixels(std::fma(index, step, origin), std::fma(index + 1.0, step, origin), limit));
+  return result;
+}
+
+void PaintAxisAlignedArea(SiteMapAtlas& atlas, const util::SiteMapImage& image,
+    PixelInterval columns, PixelInterval rows, glm::dvec2 origin, glm::dvec2 step,
+    double opacityPerSourcePixel, size_t& remaining, std::stop_token stop) {
+  const auto sourceColumns = AxisOverlaps(columns.size(), origin.x, step.x, image.width);
+  const auto sourceRows = AxisOverlaps(rows.size(), origin.y, step.y, image.height);
+  const auto sourceVisits = [](const std::vector<PixelOverlap>& spans) {
+    size_t count = 0;
+    for (const auto& span : spans) count += span.pixels.size();
+    return count;
+  };
+  ChargeWork(remaining, sourceVisits(sourceColumns) * sourceVisits(sourceRows));
+  for (uint32_t row = rows.first; row < rows.end; ++row) {
+    util::checkModelImportCancellation(stop);
+    const auto& ys = sourceRows[row - rows.first];
+    for (uint32_t column = columns.first; column < columns.end; ++column) {
+      const auto& xs = sourceColumns[column - columns.first];
+      AreaSample sample;
+      for (uint32_t y = ys.pixels.first; y < ys.pixels.end; ++y) {
+        if ((y & 63u) == 0) util::checkModelImportCancellation(stop);
+        const double weightY = ys.weight(y);
+        for (uint32_t x = xs.pixels.first; x < xs.pixels.end; ++x)
+          sample.add(image, x, y, xs.weight(x) * weightY);
+      }
+      sample.paint(atlas.rgba.data() + (size_t(row) * atlas.width + column) * 4, opacityPerSourcePixel);
+    }
+  }
+}
+
+// A cell starts as a quadrilateral, with at most one extra vertex per clip plane.
+struct Footprint {
+  std::array<glm::dvec2, 12> points{};
+  size_t size{};
+};
+
+Footprint ClipFootprint(const Footprint& input, int axis, double boundary, double inward) {
+  Footprint clipped;
+  if (input.size == 0) return clipped;
+  auto previous = input.points[input.size - 1];
+  double previousSide = inward * (previous[axis] - boundary);
+  for (size_t index = 0; index < input.size; ++index) {
+    const auto point = input.points[index];
+    const double side = inward * (point[axis] - boundary);
+    if ((side < 0.0 && previousSide > 0.0) || (side > 0.0 && previousSide < 0.0)) {
+      auto crossing = previous + (point - previous) * (previousSide / (previousSide - side));
+      crossing[axis] = boundary;
+      clipped.points[clipped.size++] = crossing;
+    }
+    if (side >= 0.0) clipped.points[clipped.size++] = point;
+    previous = point;
+    previousSide = side;
+  }
+  return clipped;
+}
+
+Footprint ClipStrip(const Footprint& input, int axis, double minimum, double maximum) {
+  return ClipFootprint(ClipFootprint(input, axis, minimum, 1.0), axis, maximum, -1.0);
+}
+
+PixelInterval FootprintPixels(const Footprint& footprint, int axis, uint32_t limit) {
+  if (footprint.size < 3) return {};
+  const auto vertices = std::span(footprint.points).first(footprint.size);
+  const auto [low, high] = std::ranges::minmax(vertices, {}, [axis](const auto& point) { return point[axis]; });
+  return OverlapPixels(low[axis], high[axis], limit).pixels;
+}
+
+double FootprintArea(const Footprint& footprint) {
+  double twiceArea = 0.0;
+  for (size_t index = 1; index + 1 < footprint.size; ++index) {
+    const auto a = footprint.points[index] - footprint.points[0];
+    const auto b = footprint.points[index + 1] - footprint.points[0];
+    twiceArea += a.x * b.y - a.y * b.x;
+  }
+  return 0.5 * std::abs(twiceArea);
+}
+
+AreaSample SampleAffineArea(const util::SiteMapImage& image, glm::dvec2 corner, glm::dvec2 right, glm::dvec2 down,
+    size_t& remaining, std::stop_token stop) {
+  const Footprint cell{{corner, corner + right, corner + right + down, corner + down}, 4};
+  const auto covered = ClipStrip(ClipStrip(cell, 0, 0.0, image.width), 1, 0.0, image.height);
+  const auto rows = FootprintPixels(covered, 1, image.height);
+  ChargeWork(remaining, rows.size());
+  AreaSample sample;
+  for (uint32_t row = rows.first; row < rows.end; ++row) {
+    if ((row & 63u) == 0) util::checkModelImportCancellation(stop);
+    const auto strip = ClipStrip(covered, 1, row, double(row) + 1.0);
+    const auto columns = FootprintPixels(strip, 0, image.width);
+    ChargeWork(remaining, columns.size());
+    for (uint32_t column = columns.first; column < columns.end; ++column)
+      sample.add(image, column, row, FootprintArea(ClipStrip(strip, 0, column, double(column) + 1.0)));
+  }
+  return sample;
+}
+
+void PaintImageryArea(SiteMapAtlas& atlas, const util::SiteMapImage& image, double resolution,
+    float opacity, size_t& remaining, std::stop_token stop) {
+  const auto start = ToAtlasPixel(atlas, resolution, {image.bounds.west, image.bounds.north});
+  const auto end = ToAtlasPixel(atlas, resolution, {image.bounds.east, image.bounds.south});
+  const auto columns = OverlapPixels(start[0], end[0], atlas.width).pixels;
+  const auto rows = OverlapPixels(start[1], end[1], atlas.height).pixels;
+  if (columns.size() == 0 || rows.size() == 0) return;
+  ChargeWork(remaining, size_t(rows.size()) * columns.size());
+
+  const auto& a = image.pixelCenterTransform;
+  const double determinant = std::fma(a[1], a[5], -a[2] * a[4]);
+  const double opacityPerSourcePixel = opacity * std::abs(determinant / resolution / resolution);
+  if (!(opacityPerSourcePixel > 0.0)) return;
+  const auto first = util::SiteMapImageCoordinates(image, {
+      std::fma(columns.first, resolution, atlas.boundsMetres[0]),
+      std::fma(-double(rows.first), resolution, atlas.boundsMetres[3])});
+  if (!first) return;
+  // The world file maps sample centres; move into source pixel-edge coordinates for area clipping.
+  const glm::dvec2 origin((*first)[0] + 0.5, (*first)[1] + 0.5);
+  const glm::dvec2 right(a[5] * resolution / determinant, -a[4] * resolution / determinant);
+  const glm::dvec2 down(a[2] * resolution / determinant, -a[1] * resolution / determinant);
+  if (!std::isfinite(right.x) || !std::isfinite(right.y) || !std::isfinite(down.x) || !std::isfinite(down.y)) return;
+  if (a[2] == 0.0 && a[4] == 0.0) {
+    PaintAxisAlignedArea(atlas, image, columns, rows, origin, {right.x, down.y},
+                         opacityPerSourcePixel, remaining, stop);
+    return;
+  }
+  for (uint32_t row = rows.first; row < rows.end; ++row) {
+    util::checkModelImportCancellation(stop);
+    const auto rowOrigin = origin + double(row - rows.first) * down;
+    for (uint32_t column = columns.first; column < columns.end; ++column) {
+      const auto corner = rowOrigin + double(column - columns.first) * right;
+      const auto sample = SampleAffineArea(image, corner, right, down, remaining, stop);
+      sample.paint(atlas.rgba.data() + (size_t(row) * atlas.width + column) * 4, opacityPerSourcePixel);
+    }
+  }
+}
+
 void PaintImagery(SiteMapAtlas& atlas, const util::SiteMapImage& image, double resolution,
                   float opacity, size_t& remaining, std::stop_token stop) {
+  if (resolution > ImageResolution(image)) {
+    PaintImageryArea(atlas, image, resolution, opacity, remaining, stop);
+    return;
+  }
   const auto start = ToAtlasPixel(atlas, resolution, {image.bounds.west, image.bounds.north});
   const auto end = ToAtlasPixel(atlas, resolution, {image.bounds.east, image.bounds.south});
   const auto columns = PixelCentres(start[0], end[0], atlas.width);
