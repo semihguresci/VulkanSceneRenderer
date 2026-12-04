@@ -68,7 +68,7 @@ constexpr int64_t kMaxPixels = 16'777'216;
 constexpr int kMaxPacketBytes = 8 * 1024 * 1024;
 constexpr int kMaxReadBytes = 64 * 1024 * 1024;
 constexpr unsigned kMaxPackets = 2048;
-constexpr std::size_t kMaxStartupPackets = 64;
+constexpr std::size_t kMaxRetryPackets = 64;
 
 void checkOptions(const RtspCameraOptions& options) {
   if (options.openTimeout < 100ms || options.openTimeout > 30s ||
@@ -480,34 +480,52 @@ struct RtspCameraDecoder::Impl {
     awaitIdr = true;
   }
 
-  void discardStartupPackets() {
-    startupPackets.clear();
-    startupParameters.reset();
-    startupBytes = 0;
+  void discardRetryPackets() {
+    retryPackets.clear();
+    retryParameters.reset();
+    retryBytes = 0;
   }
 
-  void rememberStartupPacket() {
-    if (presented || !hardware.enabled() || !tap || (startupPackets.empty() && !tap->idr())) return;
-    if (startupPackets.size() == kMaxStartupPackets || packet->size > kMaxPacketBytes - startupBytes) {
-      discardStartupPackets();
+  void rememberRetryPacket() {
+    if (!hardware.enabled() || !tap) return;
+    const auto& parameters = tap->parameters();
+    bool parameterSetsChanged = false;
+    if (tap->idr() && parameters && !parameters->extradata.empty()) {
+      parameterSetsChanged = lastIdrParameters && lastIdrParameters->extradata != parameters->extradata;
+      lastIdrParameters = parameters;
+    }
+    if (presented && parameterSetsChanged) discardRetryPackets();
+    if (retryPackets.empty() && (!tap->idr() || (presented && !parameterSetsChanged))) return;
+    if (retryPackets.size() == kMaxRetryPackets || packet->size > kMaxPacketBytes - retryBytes) {
+      discardRetryPackets();
       return;
     }
     std::unique_ptr<AVPacket, PacketCloser> copy(av_packet_clone(packet.get()));
     if (!copy) {
-      discardStartupPackets();
+      discardRetryPackets();
       return;
     }
-    if (startupPackets.empty()) startupParameters = tap->parameters();
-    startupPackets.push_back(std::move(copy));
-    startupBytes += packet->size;
+    if (retryPackets.empty()) retryParameters = parameters;
+    retryPackets.push_back(std::move(copy));
+    retryBytes += packet->size;
   }
 
-  bool replayStartup(const char* reason) {
-    if (startupPackets.empty()) return false;
+  void retireRetryPackets() {
+    if (!hardware.enabled() || retryPackets.empty()) return;
+    // Delayed frames from before a changed IDR must not retire its packets.
+    // With no packet correlation, stop buffering to avoid replaying a frame
+    // that may already have been presented.
+    if (!presented || !frame->opaque_ref || std::ranges::any_of(retryPackets, [&](const auto& saved) {
+          return saved->opaque_ref && saved->opaque_ref->buffer == frame->opaque_ref->buffer;
+        })) discardRetryPackets();
+  }
+
+  bool replayBufferedPackets(const char* reason) {
+    if (retryPackets.empty()) return false;
     waitForSoftwareIdr(reason);
-    openCodec(nullptr, startupParameters.get());
-    startupParameters.reset();
-    startupBytes = 0;
+    openCodec(nullptr, retryParameters.get());
+    retryParameters.reset();
+    retryBytes = 0;
     awaitIdr = false;
     draining = false;
     return true;
@@ -522,6 +540,7 @@ struct RtspCameraDecoder::Impl {
   }
 
   void finishFormatFallback() {
+    discardRetryPackets();
     waitForSoftwareIdr(std::exchange(formatFallback, {}));
     openCodec(nullptr);
     awaitIdr = false;
@@ -532,12 +551,12 @@ struct RtspCameraDecoder::Impl {
   }
 
   bool sendPacket(int& bytes, unsigned& packets) {
-    if (!hardware.enabled() && !awaitIdr && !startupPackets.empty()) {
+    if (!hardware.enabled() && !awaitIdr && !retryPackets.empty()) {
       // These access units already went to the recorder. Replay only to the
       // decoder, with the original packet timing and arrival metadata.
-      const auto sent = avcodec_send_packet(codec.get(), startupPackets.front().get());
+      const auto sent = avcodec_send_packet(codec.get(), retryPackets.front().get());
       watch.require(sent, Error::Connection);
-      startupPackets.pop_front();
+      retryPackets.pop_front();
       return true;
     }
     for (;;) {
@@ -602,13 +621,13 @@ struct RtspCameraDecoder::Impl {
         watch.require(sent, Error::Connection);
         return true;
       }
-      rememberStartupPacket();
+      rememberRetryPacket();
       auto sent = avcodec_send_packet(codec.get(), packet.get());
       try {
         watch.check();
         hardware.check(sent, "Could not feed a camera packet to the hardware decoder.");
       } catch (const detail::HardwareDecodeFailure& error) {
-        if (replayStartup(error.what())) {
+        if (replayBufferedPackets(error.what())) {
           av_packet_unref(packet.get());
           return true;
         }
@@ -697,7 +716,7 @@ struct RtspCameraDecoder::Impl {
               checkDimensions(frame->width, frame->height);
               hardware.receive(*frame);
               auto result = convert();
-              if (!presented && hardware.enabled()) discardStartupPackets();
+              retireRetryPackets();
               presented = true;
               return result;
             }
@@ -718,16 +737,16 @@ struct RtspCameraDecoder::Impl {
             finishFormatFallback();
             continue;
           }
-          if (replayStartup(error.what())) continue;
+          if (replayBufferedPackets(error.what())) continue;
           waitForSoftwareIdr(error.what());
           if (draining) break;
         }
       }
-      discardStartupPackets();
+      discardRetryPackets();
       format.reset();
       return std::nullopt;
     } catch (...) {
-      discardStartupPackets();
+      discardRetryPackets();
       format.reset();
       throw;
     }
@@ -743,12 +762,12 @@ struct RtspCameraDecoder::Impl {
   std::unique_ptr<SwsContext, decltype(&sws_freeContext)> scale{nullptr, sws_freeContext};
   std::optional<PacketTap> tap;
   std::optional<HardwareVideoProfile> checkedVulkanProfile;
-  std::deque<std::unique_ptr<AVPacket, PacketCloser>> startupPackets;
-  std::shared_ptr<const CameraH264Parameters> startupParameters;
+  std::deque<std::unique_ptr<AVPacket, PacketCloser>> retryPackets;
+  std::shared_ptr<const CameraH264Parameters> retryParameters, lastIdrParameters;
   std::string formatFallback;
   AVStream* stream{};
   const AVCodec* decoder{};
-  int startupBytes{};
+  int retryBytes{};
   bool draining{}, awaitIdr{}, presented{}, inputEnded{};
 };
 

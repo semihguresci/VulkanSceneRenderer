@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify live Vulkan Video fallback at RTSP startup and an in-band H.264 profile change."""
+"""Verify Vulkan Video fallback at RTSP startup and in-band H.264 changes."""
 
 import argparse
 from contextlib import ExitStack
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import time
+from uuid import UUID
 
 from live_camera_rtsp_runtime_regression import (
     NO_WINDOW, loopback_port, publish, require, start, start_relay, stop_owned, write_json,
@@ -108,6 +109,47 @@ def read_probe(path):
     return ([row for row in rows if row["kind"] == "packet"], [row for row in rows if row["kind"] == "frame"])
 
 
+def probe_crop_stream(args, source, label):
+    with ExitStack() as stack:
+        port = loopback_port()
+        start_relay(stack, args, port)
+        url = f"rtsp://127.0.0.1:{port}/front"
+        publisher = start(stack, args.output, "publisher", [args.ffmpeg, "-nostdin", "-v", "warning", "-re", "-i", source,
+                          "-map", "0:v:0", "-c:v", "copy", "-rtsp_transport", "tcp", "-f", "rtsp", url])
+        wait_publishers(args, publisher)
+        probes = {mode: start_probe(stack, args, mode, url, mode) for mode in ("software", "vulkan")}
+        for name, probe in {"publisher": publisher, **probes}.items():
+            require(probe.wait(timeout=15) == 0, f"{label} {name} exited with {probe.returncode}; see its log")
+    return {mode: read_probe(args.output / f"{mode}.log") for mode in probes}
+
+
+def verify_crop_window(captured, anchors, offsets, idrs, label):
+    witnesses, pictures = {}, {}
+    end = offsets[-1] + (offsets[1] - offsets[0])
+    for mode, (packets, frames) in captured.items():
+        anchor = anchors[mode]
+        timestamped = [row for row in packets if row["pts"] is not None]
+        receive_times = {row["pts"]: row.get("receivedNs") for row in timestamped}
+        require(len(timestamped) == len(receive_times), f"{mode} tapped a {label} access unit more than once")
+        witnesses[mode] = [(row["pts"] - anchor, row["idr"], row["bytes"], row["payloadHash"]) for row in timestamped
+                           if offsets[0] <= row["pts"] - anchor < end]
+        pictures[mode] = [row for row in frames if row["pts"] is not None and offsets[0] <= row["pts"] - anchor < end]
+        require(sorted(entry[0] for entry in witnesses[mode]) == offsets
+                and [entry[0] for entry in witnesses[mode] if entry[1]] == idrs,
+                f"{mode} did not tap the complete {label} window")
+        actual = [row["pts"] - anchor for row in pictures[mode]]
+        require(actual == offsets,
+                f"{mode} lost or reordered {label} frames; missing RTP offsets {sorted(set(offsets) - set(actual))}, "
+                f"expected {len(offsets)} frames, got {len(actual)}")
+        for frame in pictures[mode]:
+            received = receive_times[frame["pts"]]
+            require(frame.get("receiveIsPacket") is True and received is not None and received > 0
+                    and frame.get("receivedNs") == received,
+                    f"{mode} {label} frame at RTP PTS {frame['pts']} lost its packet receive timestamp")
+    require(witnesses["vulkan"] == witnesses["software"], f"{label} changed or repeated a recorder tap")
+    return pictures
+
+
 def qualify_startup_crop(args, reordered):
     rate = 12
     step = RTP_CLOCK // rate
@@ -130,19 +172,9 @@ def qualify_startup_crop(args, reordered):
             "The startup crop fixture must have exact RTP-clock ticks, one IDR per second, and matching frame reordering")
     write_json(args.output / "independent-source.json", independent)
 
-    with ExitStack() as stack:
-        port = loopback_port()
-        start_relay(stack, args, port)
-        url = f"rtsp://127.0.0.1:{port}/front"
-        publisher = start(stack, args.output, "publisher", [args.ffmpeg, "-nostdin", "-v", "warning", "-re", "-i", cropped,
-                          "-map", "0:v:0", "-c:v", "copy", "-rtsp_transport", "tcp", "-f", "rtsp", url])
-        wait_publishers(args, publisher)
-        probes = {mode: start_probe(stack, args, mode, url, mode) for mode in ("software", "vulkan")}
-        for label, probe in {"publisher": publisher, **probes}.items():
-            require(probe.wait(timeout=15) == 0, f"Startup crop {label} exited with {probe.returncode}; see its log")
-
-    software_packets, software_frames = read_probe(args.output / "software.log")
-    vulkan_packets, vulkan_frames = read_probe(args.output / "vulkan.log")
+    captured = probe_crop_stream(args, cropped, "startup crop")
+    software_packets, _ = captured["software"]
+    vulkan_packets, vulkan_frames = captured["vulkan"]
     first_idr = next((row for row in vulkan_packets if row["idr"] and row["pts"] is not None), None)
     require(first_idr is not None, "The Vulkan subscriber did not tap a timestamped startup IDR")
     software_idr = next((row for row in software_packets if row["idr"] and row["pts"] is not None
@@ -153,25 +185,8 @@ def qualify_startup_crop(args, reordered):
             f"first output PTS was {vulkan_frames[0]['pts'] if vulkan_frames else None}")
 
     offsets = list(range(0, 2 * rate * step, step))
-    witnesses, pictures = {}, {}
-    for mode, anchor, packets, frames in (("software", software_idr["pts"], software_packets, software_frames),
-                                          ("vulkan", first_idr["pts"], vulkan_packets, vulkan_frames)):
-        timestamped = [row for row in packets if row["pts"] is not None]
-        receive_times = {row["pts"]: row.get("receivedNs") for row in timestamped}
-        require(len(timestamped) == len(receive_times), f"{mode} tapped a startup access unit more than once")
-        witnesses[mode] = [(row["pts"] - anchor, row["idr"], row["bytes"], row["payloadHash"]) for row in packets
-                           if row["pts"] is not None and 0 <= row["pts"] - anchor < 2 * rate * step]
-        pictures[mode] = [row for row in frames if row["pts"] is not None and 0 <= row["pts"] - anchor < 2 * rate * step]
-        require(sorted(entry[0] for entry in witnesses[mode]) == offsets
-                and [entry[0] for entry in witnesses[mode] if entry[1]] == [0, RTP_CLOCK]
-                and [row["pts"] - anchor for row in pictures[mode]] == offsets,
-                f"{mode} did not tap and present both opening GOPs in exact RTP order")
-        for frame in pictures[mode]:
-            received = receive_times[frame["pts"]]
-            require(frame.get("receiveIsPacket") is True and received is not None and received > 0
-                    and frame.get("receivedNs") == received,
-                    f"{mode} startup frame at RTP PTS {frame['pts']} lost its packet receive timestamp")
-    require(witnesses["vulkan"] == witnesses["software"], "Startup fallback changed or repeated a recorder tap")
+    pictures = verify_crop_window(captured, {"software": software_idr["pts"], "vulkan": first_idr["pts"]},
+                                  offsets, [0, RTP_CLOCK], "startup crop")
 
     first_output = pictures["vulkan"][0]
     hardware = first_output["hardware"]
@@ -193,7 +208,7 @@ def qualify_startup_crop(args, reordered):
         maximum_delta = max(maximum_delta, color_delta(software["rgb"], attempted["rgb"]))
     require(maximum_delta <= (0 if fallback else 4), "Startup crop RGB differs from software decoding")
     return {"firstIdr": first_idr, "firstFrame": first_output, "startupFallback": fallback,
-            "relativeRtpPts": offsets, "packetsCompared": len(witnesses["vulkan"]),
+            "relativeRtpPts": offsets, "packetsCompared": len(offsets),
             "packetReceiveCorrelations": len(pictures["vulkan"]), "maximumRgbDelta": maximum_delta}
 
 
@@ -201,6 +216,93 @@ def boundary_frame(frames, name, tolerance=4):
     candidates = [frame for frame in frames if color_delta(frame["rgb"], PALETTE["blue"]) <= tolerance]
     require(len(candidates) == 1, f"{name} observed {len(candidates)} blue boundary IDRs instead of one")
     return candidates[0]
+
+
+def make_midstream_crop(args, reordered):
+    size = (320, 240)
+    count = 4 * RATE
+    before, after = (args.output / name for name in ("red.mp4", "green-coded.mp4"))
+    for color, output in (("red", before), ("green", after)):
+        filters = "format=yuv420p"
+        if color == "green":
+            filters += ",drawbox=color=blue:t=fill:enable='eq(n,0)'"
+        command([args.ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"color=c={color}:s={size[0]}x{size[1]}:r={RATE}",
+                 "-vf", filters, "-frames:v", str(count), "-an", "-c:v", "libx264", "-threads", "1",
+                 "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "3.1", "-tune", "zerolatency",
+                 "-preset", "veryfast", "-bf", "2" if reordered else "0", "-g", str(RATE), "-sc_threshold", "0",
+                 "-x264-params", "repeat-headers=1:open-gop=0", "-video_track_timescale", str(RTP_CLOCK), output])
+        info, = json.loads(command([args.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                    "stream=profile,pix_fmt,coded_width,coded_height", "-of", "json", output]))["streams"]
+        require(info["profile"] == "High" and info["pix_fmt"] == "yuv420p"
+                and (info["coded_width"], info["coded_height"]) == size,
+                f"{output.name} changed the H.264 profile or coded frame size")
+    cropped = args.output / "green-cropped.mp4"
+    command([args.ffmpeg, "-nostdin", "-v", "error", "-i", after, "-map", "0:v:0", "-c", "copy", "-bsf:v",
+             "h264_metadata=crop_left=32:crop_top=16", cropped])
+    concat = args.output / "join.ffconcat"
+    concat.write_text("ffconcat version 1.0\nfile red.mp4\nduration 4\nfile green-cropped.mp4\n", encoding="ascii")
+    joined = args.output / "joined.mkv"
+    command([args.ffmpeg, "-nostdin", "-v", "error", "-f", "concat", "-i", concat, "-map", "0:v:0", "-c", "copy", joined])
+    independent = independent_decode(args, joined)
+    frames = independent["frames"]
+    require([row["pts"] for row in frames] == list(range(0, 2 * count * (1000 // RATE), 1000 // RATE))
+            and [i for i, row in enumerate(frames) if row["key_frame"]] == list(range(0, 2 * count, RATE))
+            and all(any(row["pict_type"] == "B" for row in segment) == reordered for segment in (frames[:count], frames[count:])),
+            "Unexpected midstream crop timing, keyframes or frame reordering")
+    for i, row in enumerate(frames):
+        color = "red" if i < count else "blue" if i == count else "green"
+        require(row["pix_fmt"] == "yuv420p" and row["width"] == size[0] and row["height"] == (240 if i < count else 224)
+                and color_delta(row["rgb"], PALETTE[color]) <= 4, f"Unexpected cropped source frame {i}: {row}")
+    write_json(args.output / "independent-source.json", independent)
+    return joined, frames[count - RATE:count + 3 * RATE]
+
+
+def qualify_midstream_crop(args, reordered):
+    source, independent = make_midstream_crop(args, reordered)
+    captured = probe_crop_stream(args, source, "midstream crop")
+    software_packets, software_frames = captured["software"]
+    boundary = boundary_frame(software_frames, "Software midstream crop")
+    software_idr = next((row for row in software_packets if row["idr"] and row["pts"] == boundary["pts"]), None)
+    require(software_idr is not None, "Software did not tap the cropped blue IDR")
+    vulkan_idr = next((row for row in captured["vulkan"][0] if row["idr"] and row["pts"] is not None
+                       and row["payloadHash"] == software_idr["payloadHash"]), None)
+    require(vulkan_idr is not None, "Vulkan did not tap the cropped blue IDR")
+    offsets = list(range(-RTP_CLOCK, 3 * RTP_CLOCK, RTP_CLOCK // RATE))
+    pictures = verify_crop_window(captured, {"software": software_idr["pts"], "vulkan": vulkan_idr["pts"]}, offsets,
+                                  [-RTP_CLOCK, 0, RTP_CLOCK, 2 * RTP_CLOCK], "midstream crop")
+
+    before = pictures["vulkan"][RATE - 1]
+    after = pictures["vulkan"][RATE]
+    previous = before["hardware"]
+    current = after["hardware"]
+    adapter_uuid = previous.get("vulkanDeviceUuid") or ""
+    require(previous["backend"] == "vulkan" and previous["device"] and previous["surfaceLimit"] == 32
+            and len(adapter_uuid) == 36 and str(UUID(adapter_uuid)) == adapter_uuid and UUID(adapter_uuid).int != 0,
+            f"The uncropped stream did not use an identified Vulkan decoder: {previous}")
+    fallback = current["backend"] == "software"
+    if fallback:
+        require(current["surfaceLimit"] == 0 and current.get("vulkanDeviceUuid") == adapter_uuid
+                and current["reason"].startswith("vulkan ")
+                and "The hardware transfer cannot preserve the software decoder's frame crop." in current["reason"],
+                f"The cropped IDR did not retain the Vulkan fallback cause and adapter: {current}")
+    else:
+        require(current == previous, f"The supported crop switched Vulkan adapter or backend: {current}")
+
+    maximum_delta = 0
+    for offset, software, attempted, reference in zip(offsets, pictures["software"], pictures["vulkan"], independent, strict=True):
+        require(software["timeBase"] == attempted["timeBase"] == {"numerator": 1, "denominator": RTP_CLOCK}
+                and (software["width"], software["height"]) == (attempted["width"], attempted["height"])
+                == (reference["width"], reference["height"]) and color_delta(software["rgb"], reference["rgb"]) <= 4
+                and software["hardware"]["backend"] == "software"
+                and attempted["hardware"] == (previous if offset < 0 else current),
+                f"Midstream crop changed the visible frame, clock or decoder at RTP offset {offset}")
+        delta = color_delta(software["rgb"], attempted["rgb"])
+        require(delta <= (0 if fallback and offset >= 0 else 4),
+                f"Midstream crop RGB differs from software decoding at RTP offset {offset}")
+        maximum_delta = max(maximum_delta, delta)
+    return {"source": str(source), "boundaryIdr": vulkan_idr, "beforeFrame": before, "boundaryFrame": after,
+            "cropFallback": fallback, "relativeRtpPts": offsets, "packetsCompared": len(offsets),
+            "packetReceiveCorrelations": len(pictures["vulkan"]), "maximumRgbDelta": maximum_delta}
 
 
 def relative_window(rows, boundary, units_per_second):
@@ -447,6 +549,9 @@ def main():
         args.output.mkdir()
         result["startupCropInOrder"] = qualify_startup_crop(args, False)
     for reordered in ([True, False] if args.include_in_order else [True]):
+        args.output = output / ("midstream-crop" if reordered else "midstream-crop-in-order")
+        args.output.mkdir()
+        result["midstreamCrop" if reordered else "midstreamCropInOrder"] = qualify_midstream_crop(args, reordered)
         label = "reordered" if reordered else "in-order"
         args.output = output / label
         args.output.mkdir()
