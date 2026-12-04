@@ -320,6 +320,8 @@ checks Hidden line, depth-tested Technical, and Technical with depth testing
 off. Both check opaque occlusion and unchanged raw EXRs. The point-opacity run
 compares zero, quarter, and full authored opacity. Add `--raster-msaa 4` and
 use a fresh output directory to repeat it with 4× raster sampling.
+The native highlight run checks point and line selection and metric-stroke
+hover and selection against fixed-camera depth and raw EXR controls.
 
 ```powershell
 $renderer = 'out/build/windows-release/VulkanSceneRenderer.exe'
@@ -327,6 +329,7 @@ $validationLayerDir = 'C:/VulkanSDK/<version>/Bin'
 $env:CONTAINER_RUN_GPU_BIM_FLOOR_PLAN = '1'
 python -B tests/validation/reference_bim_native_primitive_runtime_regression.py --renderer $renderer --output out/reference-bim-native --layer-dir $validationLayerDir
 python -B tests/validation/reference_bim_native_primitive_runtime_regression.py --point-opacity-only --renderer $renderer --output out/reference-bim-opacity --layer-dir $validationLayerDir
+python -B tests/validation/reference_bim_native_primitive_runtime_regression.py --native-highlight-only --renderer $renderer --output out/reference-bim-highlights --layer-dir $validationLayerDir
 python -B tests/validation/bim_technical_transparency_runtime_regression.py --reference-elevation --renderer $renderer --output out/reference-bim-elevation --layer-dir $validationLayerDir
 ```
 
