@@ -791,15 +791,15 @@ std::vector<unsigned char> convertSwapchainBytesToRgba(const unsigned char *src,
   std::vector<unsigned char> rgba(pixelCount * 4u);
   const bool bgra =
       format == VK_FORMAT_B8G8R8A8_SRGB || format == VK_FORMAT_B8G8R8A8_UNORM;
+  // Display RGB is already composited. Attachment alpha is ignored at presentation.
   for (size_t i = 0; i < pixelCount; ++i) {
     const unsigned char c0 = src[i * 4u + 0u];
     const unsigned char c1 = src[i * 4u + 1u];
     const unsigned char c2 = src[i * 4u + 2u];
-    const unsigned char c3 = src[i * 4u + 3u];
     rgba[i * 4u + 0u] = bgra ? c2 : c0;
     rgba[i * 4u + 1u] = c1;
     rgba[i * 4u + 2u] = bgra ? c0 : c2;
-    rgba[i * 4u + 3u] = c3;
+    rgba[i * 4u + 3u] = 255u;
   }
   return rgba;
 }
