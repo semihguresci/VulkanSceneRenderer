@@ -1155,6 +1155,7 @@ struct BimElevationViewRequest {
   CameraViewPreset preset{CameraViewPreset::Front};
   BimElevationTechnicalStyle style{BimElevationTechnicalStyle::ShadedWithLines};
   bool forceOrthographic{true};
+  bool useDepthTestedLines{true};
   bool syncSectionPlaneToView{false};
 };
 
@@ -2151,6 +2152,7 @@ public:
     bimElevationViewRequest_.reset();
     return request;
   }
+  void applyBimElevationDisplayIntent(const BimElevationViewRequest &request);
   [[nodiscard]] std::optional<BimDrawingExportUiState>
   consumeBimDrawingExportRequest() {
     if (!bimDrawingExportUiState_.exportRequested) {
@@ -2732,7 +2734,6 @@ private:
   void openReviewRecoveryCenter(bool refresh = false);
   void drawReviewRecoveryCenter(const GuiPanelBounds &workArea);
 
-  void applyBimElevationDisplayIntent();
   void initializeVulkanBackend(RenderingPassHandle renderPass, uint32_t imageCount);
 
   struct VulkanBackendContext {

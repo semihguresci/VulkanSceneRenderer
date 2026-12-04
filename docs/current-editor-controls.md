@@ -1022,12 +1022,13 @@ for plan** to center it on the sheet and use a physical scale. The
 plan layout or files with unknown units.
 
 Choose **Elevation** after applying a front or side view under
-**BIM Elevation View**. If an authored glTF camera is selected, switch to
-**Viewport camera** before applying that preset. For **Active section**,
-enable and position a section plane in an orthographic view. The section
-drawing follows the cut through the model, including openings, and uses the
-current storey and visibility filters. Both options use **Print scale (1:N)**
-and the camera position to frame the drawing. At 1:50, a 2 m edge
+**BIM Elevation View**. Applying the preset switches a selected glTF camera
+to the viewport camera. Deactivate a render setup that supplies the authored
+camera, or exit an active camera preview, before applying the preset.
+For **Active section**, enable and position a section plane in an orthographic
+view. The section drawing follows the cut through the model, including
+openings, and uses the current storey and visibility filters. Both options use
+**Print scale (1:N)** and the camera position to frame the drawing. At 1:50, a 2 m edge
 measures 40 mm on the SVG sheet at every viewport zoom level.
 
 In **BIM Elevation View**, choose **Technical** and apply the view to draw lines
