@@ -2933,6 +2933,59 @@ def expect_survey_rollback(editor, committed, action, diagnostic, **fields):
         assert rejected[field] == committed[field], (field, rejected, committed)
 
 
+SURVEY_AUTHORED_EYE = [30., 2., 12.]
+
+
+def frame_survey_evidence_from_authored(editor, sample_index, measured, *, matched=None):
+    original = editor.command('capture-viewpoint', name='survey-camera-control')
+    authored = editor.command('site-map-camera', sourceNode=1)
+    assert authored['authoredCamera'] == 1, authored
+    point(authored['camera']['position'], SURVEY_AUTHORED_EYE)
+    assert project_section_point(authored, measured)[0] < 0., authored
+    request = {'surveySampleIndex': sample_index, 'surveyDeviationPair': matched is not None}
+
+    def unchanged_evidence(state):
+        for field in ('generation', 'selected', 'survey', 'surveyObjects', 'installedFingerprints'):
+            assert state[field] == original[field], (field, state[field], original[field])
+
+    invalid = editor.command('locate-survey-sample', **{**request, 'surveySampleIndex': authored['survey']['sampleCount']})
+    assert invalid['failed'] and 'Choose a sample from a visible registered survey.' in invalid['diagnostic'], invalid
+    unchanged_evidence(invalid)
+    after_invalid = editor.command('site-map-camera')
+    assert after_invalid['authoredCamera'] == authored['authoredCamera'] and after_invalid['camera'] == authored['camera']
+
+    locked = editor.command('site-map-camera', setup='lock')
+    assert locked['activeSetup'] == 'Site map camera test' and locked['authoredCamera'] == 1, locked
+    guarded = editor.command('locate-survey-sample', **request)
+    unchanged_evidence(guarded)
+    blocked = editor.command('site-map-camera')
+    assert blocked['activeSetup'] == locked['activeSetup'] and blocked['authoredCamera'] == 1, blocked
+    assert blocked['camera'] == locked['camera'], blocked
+    assert blocked['status'] == 'Deactivate the render setup before navigating the viewport.', blocked
+
+    unlocked = editor.command('site-map-camera', setup='unlock')
+    assert unlocked['activeSetup'] is None and unlocked['authoredCamera'] == 1, unlocked
+    framed = editor.command('locate-survey-sample', **request)
+    assert not framed['failed'], framed
+    unchanged_evidence(framed)
+    after = editor.command('site-map-camera')
+    assert after['authoredCamera'] == -1 and after['status'] != blocked['status'], after
+    require_section_point_visible(after, measured)
+
+    center, radius = measured, 1.0
+    if matched is not None:
+        require_section_point_visible(after, matched)
+        center = [(a + b) * 0.5 for a, b in zip(measured, matched, strict=True)]
+        radius = max(0.25, math.dist(measured, matched))
+    # This fixture looks along -Z. Framing keeps that direction and moves to
+    # the prescribed pivot distance, using the existing orthographic fit.
+    point(after['camera']['position'], (center[0], center[1], center[2] + radius * 2.5 + 0.05))
+    view_projection = after['camera']['unjitteredViewProjColumns']
+    close_number(2.0 / abs(view_projection[1][1]), radius * 2.4, 1e-5)
+    restored = editor.command('restore-viewpoint', name='survey-camera-control')
+    assert restored['viewpointRestored'], restored
+
+
 def exercise_survey(probe, work, expected_revision):
     models = work / 'models'
     measurements = work / 'measurements'
@@ -2948,7 +3001,9 @@ def exercise_survey(probe, work, expected_revision):
     changed_ifc = design.read_bytes().replace(b'EI 60', b'EI 90')
     assert changed_ifc != design.read_bytes() and len(changed_ifc) == design.stat().st_size
     revised.write_bytes(changed_ifc)
-    settings = editor_settings(work)
+    camera_path = work / 'survey-frame-camera.gltf'
+    settings = section_camera_settings(editor_settings(work), camera_path, SURVEY_AUTHORED_EYE)
+    camera_digest = digest(camera_path)
 
     raw_origin = (6_400_000_000_000.125, 5_300_000_000_000.25, 850_000_000.5)
     translation = (2.5, 2, 3)
@@ -3008,8 +3063,8 @@ def exercise_survey(probe, work, expected_revision):
         assert withheld['index'] == omitted and not withheld['inPreview'], withheld
         assert withheld['rawXyz'] == list(raw(omitted_delta)) and withheld['rgb'] == list(omitted_color), withheld
         point(withheld['projectMetres'], project(omitted_delta), tolerance=1e-8)
-        located = editor.command('locate-survey-sample', surveySampleIndex=omitted)
-        assert not located['failed'] and located['survey']['samples'][1] == withheld, located
+        pick_wall_state(editor, (0, 1.25, 8), 90, target_key, 'EI 60')
+        frame_survey_evidence_from_authored(editor, omitted, withheld['projectMetres'])
 
         small = wait_operation(editor, 'import-survey', sourceKey=target_key, path=str(measured),
                                surveyProfile=profile, observedSurveySamples=observed)
@@ -3123,7 +3178,8 @@ def exercise_survey(probe, work, expected_revision):
         finally:
             measured.write_bytes(exact_xyz)
 
-    print('Survey replay verified measured XYZ/RGB retention above the native draw cap, known rigid fit with '
+    assert digest(camera_path) == camera_digest
+    print('Survey replay verified measured XYZ/RGB retention above the native draw cap, guarded sample framing, known rigid fit with '
           'withheld controls, bad and degenerate correspondences, supplied pose and undo/redo, and relative sidecar '
           'reopen with independent stale IFC and XYZ rejection.', flush=True)
 
@@ -3195,13 +3251,16 @@ def exercise_survey_deviation(probe, work, expected_revision):
     watched = [0, len(offset), outlier_index, outlier_index + 1, outlier_index + 2]
     settings = {'toleranceMetres': 0.010, 'coverageRadiusMetres': 0.12,
                 'searchRadiusMetres': 0.5, 'ambiguityMetres': 0.002}
+    camera_path = work / 'survey-pair-camera.gltf'
+    review_settings = section_camera_settings(editor_settings(work), camera_path, SURVEY_AUTHORED_EYE)
+    camera_digest = digest(camera_path)
 
     def draw(state, source_id, count):
         item, = state['surveyObjects']
         assert item['sourceId'] == source_id and item['nativeDraws'] > 0 and item['visible'], item
         assert item['nativePoints'] == count and state['survey']['deviation']['displayedPoints'] == count, state
 
-    with running_editor(probe, work / 'editor', editor_settings(work), expected_revision) as editor:
+    with running_editor(probe, work / 'editor', review_settings, expected_revision) as editor:
         first = wait_operation(editor, 'add', path=str(target_path), name='Design')
         target = source(first, 'Design')
         assert target['placed'] and target['metresPerSourceUnit'] == 0.001, target
@@ -3247,6 +3306,8 @@ def exercise_survey_deviation(probe, work, expected_revision):
         point(measured['measured'], rows[0], tolerance=1e-10)
         point(measured['match']['design'], (*rows[0][:2], 0.0), tolerance=2e-6)
         assert isolated['match']['id'] == shifted['id'], isolated
+        point(isolated['measured'], outlier, tolerance=1e-10)
+        point(isolated['match']['design'], (*outlier[:2], 0.0), tolerance=2e-6)
         assert {tie['match']['id'], tie['competitor']['id']} == {elements['Nearby A']['id'], elements['Nearby B']['id']}, tie
         assert miss['match'] is None and miss['competitor'] is None, miss
         assert result['elapsedMilliseconds'] > 0 and result['estimatedPeakBytes'] > 0, result
@@ -3265,8 +3326,7 @@ def exercise_survey_deviation(probe, work, expected_revision):
         filtered = wait_operation(editor, 'survey-deviation-display', deviationDisplay='tolerance',
                                   deviationOccurrence=shifted['id'])
         draw(filtered, 'survey:deviation-points', len(offset) + 1)
-        framed = editor.command('locate-survey-sample', surveySampleIndex=outlier_index, surveyDeviationPair=True)
-        assert not framed['failed'], framed
+        frame_survey_evidence_from_authored(editor, outlier_index, outlier, matched=isolated['match']['design'])
         covered = wait_operation(editor, 'survey-deviation-display', deviationDisplay='coverage')
         draw(covered, 'survey:coverage-probes', result['probeCount'])
         coverage_image = capture('survey-coverage.png')
@@ -3337,9 +3397,10 @@ def exercise_survey_deviation(probe, work, expected_revision):
         changed_pose[14] += 0.01
         invalidated = wait_operation(editor, 'set-survey-pose', surveyTransform=changed_pose)
         assert invalidated['survey']['deviation'] is None, invalidated
+    assert digest(camera_path) == camera_digest
     print(f'Survey deviation native replay verified landmark fit ({fit["fitRmsMetres"]:.3g} m fit RMS and '
           f'{fit["checkRmsMetres"]:.3g} m held-out RMS), 20 mm shift, known surface, outlier, ambiguous and unknown '
-          f'coverage, color layers, isolation, JSON and pose invalidation. {result["elapsedMilliseconds"]:.1f} ms, '
+          f'coverage, color layers, isolation, guarded pair framing, JSON and pose invalidation. {result["elapsedMilliseconds"]:.1f} ms, '
           f'{result["estimatedPeakBytes"]} estimated working bytes.', flush=True)
 
 
