@@ -5,9 +5,11 @@ Clearance**, choose Group A and Group B using element categories or saved
 selection sets. Set **Analysis** to **Clearance**, enter the minimum gap in
 millimetres, and run the check. The inspector lists the pairs below that
 minimum. Select a result or choose **Go to gap** to frame the pair and draw a
-line between the closest surface points. The clash layer controls the viewport
-markers. Use **Save BCF viewpoint** to export the two element references, the
-focused camera, the witness line, and the measured and required clearance.
+line between the closest surface points. Framing switches from a selected glTF
+camera to the viewport camera. Deactivate a render setup that uses an authored
+camera before framing. The clash layer controls the viewport markers. Use
+**Save BCF viewpoint** to export the two element references, the focused camera,
+the witness line, and the measured and required clearance.
 
 The minimum is expressed in physical units and is independent of the model's
 display import scale. Missing unit calibration prevents a metric check. The
