@@ -1596,7 +1596,7 @@ private:
   void applyReviewInspectionEvidenceRequest(const ui::ReviewInspectionEvidenceRequest&);
   void focusReviewInspectionOccurrence(const util::ReviewMeasurement&, size_t anchorIndex);
   void processIfcFederationUi();
-  void revealSiteMapPoint(glm::dvec3 world);
+  void revealSitePoint(glm::dvec3 world);
   void processPhotoRegistration();
   void drawPhotoRegistration(const ui::GuiPanelBounds& workArea, const ui::GuiPanelBounds& viewport);
   void retirePhotoRegistrationPreviews();

@@ -1696,6 +1696,36 @@ def locate_threshold(editor, profile, source_key, project_z, reverse=False, qual
     return probe
 
 
+def section_camera_settings(settings, path, *positions):
+    from bim_service_routes_runtime_regression import write_camera
+
+    write_camera(path)
+    asset = json.loads(path.read_bytes())
+    for node, position in zip(asset['nodes'][1:], positions):
+        node['translation'] = position
+        node.pop('rotation', None)
+    path.write_text(json.dumps(asset), encoding='utf-8')
+    env, flags = settings
+    return env, [*flags, '--model', str(path), '--import-scale', '1']
+
+
+def project_section_point(state, project):
+    matrix = state['camera']['unjitteredViewProjColumns']
+    clip = [sum(column[row] * value for column, value in zip(matrix, (*project, 1.), strict=True))
+            for row in range(4)]
+    assert clip[3] > 0. and 0. < clip[2] < clip[3], (clip, state)
+    width, height = state['framebufferSize']
+    return ((clip[0] / clip[3] * .5 + .5) * width, (.5 - clip[1] / clip[3] * .5) * height)
+
+
+def require_section_point_visible(state, project):
+    pixel = project_section_point(state, project)
+    width, height = state['framebufferSize']
+    assert state['centralFramebufferExtent'] == [width, height], state
+    left, top, right, bottom = state['centralFramebuffer']
+    assert left <= pixel[0] < right and top <= pixel[1] < bottom, (pixel, state)
+
+
 def exercise_site_section(probe, work, expected_revision):
     work.mkdir(parents=True)
     fixture = FIXTURES / 'site-section-entrance-millimetres.ifc'
@@ -1754,19 +1784,54 @@ def exercise_site_section(probe, work, expected_revision):
         assert saved['version'] == 4 and saved['site']['section'] == moved, saved
         assert saved['selection']['ifcGuid'] == THRESHOLD_GUID, saved
 
-    with running_editor(probe, work / 'editor-section-reopen', settings, expected_revision) as editor:
+    camera_path = work / 'section-cameras.gltf'
+    authored_eye = [0., 2., 35.]
+    visible_eye = [THRESHOLD_X, THRESHOLD_ELEVATION - 25.0, authored_eye[2]]
+    reopen_settings = section_camera_settings(settings, camera_path, authored_eye, visible_eye)
+    camera_digest = digest(camera_path)
+    with running_editor(probe, work / 'editor-section-reopen', reopen_settings, expected_revision) as editor:
         reopened = wait_operation(editor, 'open', path=str(workspace))
         assert reopened['site'] == committed['site'] and reopened['selected']['guid'] == THRESHOLD_GUID, reopened
         reopened_profile = check_section_profile(reopened, moved, moved_z)
         assert reopened_profile['terrain'] == moved_profile['terrain'] and reopened_profile['ifc'] == moved_profile['ifc']
+        project = moved_probe['projectMetres']
+        authored = editor.command('site-map-camera', sourceNode=1)
+        assert authored['authoredCamera'] == 1, authored
+        point(authored['camera']['position'], authored_eye)
+        assert project_section_point(authored, project)[0] > authored['framebufferSize'][0], authored
+        cleared = editor.command('pick')
+        assert not cleared['selected'] and cleared['siteSectionProbe'] is None, cleared
+
+        locked = editor.command('site-map-camera', setup='lock')
+        assert locked['activeSetup'] == 'Site map camera test' and locked['authoredCamera'] == 1, locked
         assert locate_threshold(editor, reopened_profile, source_key, moved_z) == moved_probe
+        blocked = editor.command('site-map-camera')
+        assert blocked['activeSetup'] == locked['activeSetup'] and blocked['authoredCamera'] == 1, blocked
+        assert blocked['camera'] == locked['camera'], blocked
+        assert blocked['status'] == 'Deactivate the render setup before navigating the viewport.', blocked
+
+        unlocked = editor.command('site-map-camera', setup='unlock')
+        assert unlocked['activeSetup'] is None and unlocked['authoredCamera'] == 1, unlocked
+        assert locate_threshold(editor, reopened_profile, source_key, moved_z) == moved_probe
+        revealed = editor.command('site-map-camera')
+        assert revealed['authoredCamera'] == -1 and revealed['camera'] != authored['camera'], revealed
+        assert revealed['status'] != blocked['status'], revealed
+        require_section_point_visible(revealed, project)
+
+        visible = editor.command('site-map-camera', sourceNode=2)
+        assert visible['authoredCamera'] == 2, visible
+        require_section_point_visible(visible, project)
+        assert locate_threshold(editor, reopened_profile, source_key, moved_z) == moved_probe
+        retained = editor.command('site-map-camera')
+        assert retained['authoredCamera'] == 2 and retained['camera'] == visible['camera'], retained
 
         unresolved = wait_operation(editor, 'set-site-frame', **{**frame, 'verticalReference': ''})
         unresolved_profile = check_section_profile(unresolved, moved, moved_z, qualified=False)
         locate_threshold(editor, unresolved_profile, source_key, moved_z, qualified=False)
 
+    assert digest(camera_path) == camera_digest
     print('Verified 16 m entrance section, exact endpoints and NoData gap, 0.1875 m threshold clearance, '
-          'stable resize/LOD measurements, reversed and moved saved line, and unqualified clearance suppression.', flush=True)
+          'stable resize/LOD measurements, reversed and moved saved line, and guarded authored-camera reveal.', flush=True)
 
 
 def section_geology_datasets(editor, width, count=1):
@@ -1905,7 +1970,10 @@ def exercise_section_survey(probe, work, expected_revision):
     workspace = work / 'survey-section.vsrfederation'
     report = work / 'section-observations.csv'
     matched_report = work / 'section-matched-only.csv'
-    settings = editor_settings(work)
+    camera_path = work / 'survey-section-camera.gltf'
+    authored_eye = [0., 2., 35.]
+    settings = section_camera_settings(editor_settings(work), camera_path, authored_eye)
+    camera_digest = digest(camera_path)
     frame = {**SITE_FRAME, 'verticalReference': 'EPSG:5783'}
     z = 15.5
     half_width = 0.75
@@ -1977,8 +2045,29 @@ def exercise_section_survey(probe, work, expected_revision):
         close_number(witness['ifcMatch']['distanceMetres'], 0.02, 2e-6)
         close_number(witness['terrainResidualMetres'], 0.2075)
         revision = {'revision': ready['siteSectionProfile']['revision'], 'surveyRevision': ready['siteSectionSurvey']['revision']}
+        authored = editor.command('site-map-camera', sourceNode=1)
+        assert authored['authoredCamera'] == 1, authored
+        point(authored['camera']['position'], authored_eye)
+        project = witness['projectMetres']
+        assert project_section_point(authored, project)[0] > authored['framebufferSize'][0], authored
+
+        locked = editor.command('site-map-camera', setup='lock')
+        assert locked['activeSetup'] == 'Site map camera test' and locked['authoredCamera'] == 1, locked
+        editor.command('locate-site-section', surveySampleIndex=2, **revision)
+        blocked = editor.command('site-map-camera')
+        assert blocked['activeSetup'] == locked['activeSetup'] and blocked['authoredCamera'] == 1, blocked
+        assert blocked['camera'] == locked['camera'], blocked
+        assert blocked['status'] == 'Deactivate the render setup before navigating the viewport.', blocked
+
+        unlocked = editor.command('site-map-camera', setup='unlock')
+        assert unlocked['activeSetup'] is None and unlocked['authoredCamera'] == 1, unlocked
         framed = editor.command('locate-site-section', surveySampleIndex=2, **revision)
-        assert not framed['failed'], framed
+        assert not framed['failed'] and framed['selected'] == ready['selected'], framed
+        assert framed['siteSectionProbe'] == ready['siteSectionProbe'], framed
+        after = editor.command('site-map-camera')
+        assert after['authoredCamera'] == -1 and after['camera'] != authored['camera'], after
+        assert after['status'] != blocked['status'], after
+        require_section_point_visible(after, project)
         outside = editor.command('locate-site-section', surveySampleIndex=4, **revision)
         assert outside['failed'] and 'outside the current section corridor' in outside['diagnostic'], outside
 
@@ -2063,9 +2152,11 @@ def exercise_section_survey(probe, work, expected_revision):
         _, restored = projected(editor, 'saved corridor and exact survey pose reopened', has_deviation=False)
         assert restored == original, restored
 
+    assert digest(camera_path) == camera_digest
     print('Survey section replay verified both closed corridor edges and endpoints, rejected nearby outside points, '
           'an unobserved station bin and a separate terrain NoData gap, 20 mm IFC distance and 207.5 mm terrain residual, '
-          'qualified datum handling, reversal, 3D framing, CSV provenance and saved corridor reopen.', flush=True)
+          'qualified datum handling, reversal, guarded authored-camera framing, CSV provenance and saved corridor reopen.',
+          flush=True)
 
 
 def wait_site_map_preview(editor, state):
