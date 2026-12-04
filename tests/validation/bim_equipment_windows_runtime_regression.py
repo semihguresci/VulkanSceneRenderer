@@ -1,7 +1,7 @@
 """Author typed equipment bindings and compare the native BIM view with the twin CLI."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -336,10 +336,36 @@ def verify_displayed_readings(editor, expectations):
     return editor.wait(f'equipment rows drawn with {expected}', observed_table, timeout=12)
 
 
-def verify_follow(exe, work, model, bindings, prefix, full):
-    watched = work / 'watched-telemetry.json'
+@contextmanager
+def deny_snapshot_reads(path):
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    open_file = kernel.CreateFileW
+    open_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                          wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    open_file.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    generic_read, share_delete, open_existing, normal = 0x80000000, 4, 3, 0x80
+    # Allow atomic rename of the already locked file, while denying other reads.
+    handle = open_file(str(path), generic_read, share_delete, None, open_existing, normal, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        if not close(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def verify_follow(exe, work, model, bindings, prefix, full, *, lock_recovery=False):
+    lane = 'live-locked' if lock_recovery else 'live'
+    watched = work / ('watched-locked-telemetry.json' if lock_recovery else 'watched-telemetry.json')
     copyfile(prefix, watched)
-    with editor_session(exe, work / 'live', model, work) as editor:
+    with editor_session(exe, work / lane, model, work) as editor:
         equipment(editor)
         open_bindings(editor, bindings)
         open_recording(editor, watched, follow=True)
@@ -347,15 +373,34 @@ def verify_follow(exe, work, model, bindings, prefix, full):
         def pressure(state):
             return next((row['event'] for row in state['readings'] if row['channel'] == PRESSURE), None)
 
-        editor.state('live outage', lambda state: pressure(state) and pressure(state)['payload']['quality'] == 'missing')
+        outage = editor.state('live outage', lambda state: state['following'] and not state['recordingStatus'] and
+                              pressure(state) and pressure(state)['payload']['quality'] == 'missing')
         pending = watched.with_suffix('.tmp')
         copyfile(full, pending)
-        pending.replace(watched)
+        expected = fingerprint(pending)
+        locked_error = None
+        with deny_snapshot_reads(pending) if lock_recovery else nullcontext():
+            pending.replace(watched)
+            published = watched.stat()
+            assert published.st_size == expected['byteSize'], published
+            if lock_recovery:
+                blocked = editor.state('locked recovery snapshot reported an open failure', lambda state:
+                                       'Could not open BIM twin recording' in state['recordingStatus'])
+                locked_error = blocked['recordingStatus']
+                assert blocked['following'] and blocked['time'] == outage['time'], blocked
+                assert [row['event'] for row in blocked['readings']] == [row['event'] for row in outage['readings']], blocked
         recovered = editor.state('live output recovered from atomic snapshot', lambda state: state['following'] and
-                                 pressure(state) and pressure(state)['timestampNanoseconds'] == RECOVERED)
+                                 not state['recordingStatus'] and pressure(state) and
+                                 pressure(state)['timestampNanoseconds'] == RECOVERED)
         event = pressure(recovered)
         assert event['payload']['value'] == 32.5 and event['receivedTimestampNanoseconds'] == RECOVERED + LAG, event
-        return event
+        if not lock_recovery:
+            return event
+        current = watched.stat()
+        assert current.st_mtime_ns == published.st_mtime_ns and fingerprint(watched) == expected, watched
+        return {'outageTimestampNanoseconds': outage['time'], 'followErrorWhileLocked': locked_error,
+                'followErrorAfterUnlock': recovered['recordingStatus'], 'unchangedSnapshot': expected,
+                'snapshotMtimeNanoseconds': published.st_mtime_ns, 'event': event}
 
 
 def exercise(exe, tool, work, model, revision):
@@ -383,9 +428,11 @@ def exercise(exe, tool, work, model, revision):
         for when, readings in expectations.items():
             results.append(verify_at_time(editor, work, tool, full, occurrence, when, readings))
     live = verify_follow(exe, work, model, bindings, prefix, full)
+    locked = verify_follow(exe, work, model, bindings, prefix, full, lock_recovery=True)
     assert fingerprint(model) == original_model and fingerprint(bindings) == original_bindings
     write_json(work / 'results.json', {'passed': True, 'revision': revision, 'model': original_model,
-                                      'bindingFile': original_bindings, 'cursorChecks': results, 'liveRecovery': live})
+                                      'bindingFile': original_bindings, 'cursorChecks': results, 'liveRecovery': live,
+                                      'lockedLiveRecovery': locked})
 
 
 def observe_live_mqtt(editor, occurrence, stage, timestamp, expectations):

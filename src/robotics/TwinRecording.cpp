@@ -511,11 +511,13 @@ TwinRecording loadTwinRecording(const std::filesystem::path& path) {
   const auto filename = util::pathToUtf8(path);
   if (!file) throw std::runtime_error("Could not open BIM twin recording " + filename);
   const auto length = file.tellg();
-  if (length <= 0 || length > static_cast<std::streamoff>(maxRecordingBytes))
+  if (length < 0) throw std::runtime_error("Could not measure BIM twin recording " + filename);
+  if (length == 0 || length > static_cast<std::streamoff>(maxRecordingBytes))
     invalid(filename, "must contain at most 32 MiB of data");
   std::string bytes(static_cast<size_t>(length), '\0');
   file.seekg(0);
-  if (!file.read(bytes.data(), static_cast<std::streamsize>(bytes.size())) || file.peek() != std::char_traits<char>::eof())
+  if (!file.read(bytes.data(), static_cast<std::streamsize>(bytes.size())) ||
+      file.peek() != std::char_traits<char>::eof() || file.bad())
     throw std::runtime_error("Could not read a complete BIM twin recording " + filename);
   return parseTwinRecording(bytes);
 }
