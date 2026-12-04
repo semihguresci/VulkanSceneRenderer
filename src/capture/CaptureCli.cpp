@@ -1,6 +1,7 @@
 #include "Container/capture/LocalCapture.h"
 #include "Container/utility/Platform.h"
 #include "CaptureDiagnostics.h"
+#include "ContainerBuildRevision.h"
 
 #include <charconv>
 #include <csignal>
@@ -94,7 +95,8 @@ int cli(const std::vector<std::string>& arguments) {
   if (diagnosing) {
     if (output.empty()) usage("diagnose requires --output REPORT.json");
     const auto report = fs::absolute(output);
-    const auto status = detail::diagnoseCapture(report, diagnosticRecipe, diagnosticDestination, options);
+    const auto status = detail::diagnoseCapture(report, diagnosticRecipe, diagnosticDestination, options,
+        {.revision = container::util::kBuildRevision, .configuration = CONTAINER_BUILD_CONFIG});
     std::cout << json{{"ok", status == 0}, {"report", container::util::pathToUtf8(report)}}.dump() << '\n';
     return status;
   }

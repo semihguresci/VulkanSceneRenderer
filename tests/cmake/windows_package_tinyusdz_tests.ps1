@@ -112,14 +112,53 @@ New-Item -ItemType Directory -Path $shaderDirectory | Out-Null
     Assert-Preflight $minimalCache 'The renderer executable does not match the Release build identity. Use the rebuilt executable from the selected build or refresh the separately staged runtime.'
     Copy-Item -LiteralPath $buildRenderer -Destination $runtimeRenderer
 
-    # A byte-identical relocated executable reaches the remaining runtime checks.
+    Assert-Preflight $minimalCache 'Missing runtime file: ContainerCapture.exe'
+
+    $buildCaptureCli = Join-Path $workDirectory 'ContainerCapture.exe'
+    $runtimeCaptureCli = Join-Path $runtimeDirectory 'ContainerCapture.exe'
+    Set-Content -LiteralPath $buildCaptureCli -Value 'Release capture CLI bytes for preflight only' -Encoding ASCII
+    Copy-Item -LiteralPath $buildCaptureCli -Destination $runtimeCaptureCli
+    $captureIdentityPath = Join-Path $workDirectory 'release_identity/Release/capture-cli.json'
+    $rebuildCapture = 'Rebuild the Release capture CLI before packaging.'
+    Assert-Preflight $minimalCache "Missing Release capture CLI build identity at '$captureIdentityPath'. $rebuildCapture"
+
+    Set-Content -LiteralPath $captureIdentityPath -Value '{' -Encoding ASCII
+    Assert-Preflight $minimalCache "Invalid capture CLI build identity at '$captureIdentityPath'. $rebuildCapture"
+    Copy-Item -LiteralPath $identityPath -Destination $captureIdentityPath
+    Assert-Preflight $minimalCache "Invalid capture CLI build identity at '$captureIdentityPath'. $rebuildCapture"
+
+    $captureIdentity = [ordered]@{
+        schema = 'container.windows-capture-cli-build-identity'
+        version = 1
+        configuration = 'Release'
+        revision = $head
+        sha256 = (Get-FileHash -LiteralPath $buildCaptureCli -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+
+    foreach ($revision in @($other, "$head-dirty")) {
+        $captureIdentity.revision = $revision
+        $captureIdentity | ConvertTo-Json | Set-Content -LiteralPath $captureIdentityPath -Encoding UTF8
+        Assert-Preflight $minimalCache "Capture CLI build revision '$revision' does not match the clean checkout '$head'. $rebuildCapture"
+    }
+    $captureIdentity.revision = $head
+    $captureIdentity.configuration = 'Debug'
+    $captureIdentity | ConvertTo-Json | Set-Content -LiteralPath $captureIdentityPath -Encoding UTF8
+    Assert-Preflight $minimalCache "The capture CLI build identity records 'Debug' instead of 'Release'. $rebuildCapture"
+
+    $captureIdentity.configuration = 'Release'
+    $captureIdentity | ConvertTo-Json | Set-Content -LiteralPath $captureIdentityPath -Encoding UTF8
+    Set-Content -LiteralPath $runtimeCaptureCli -Value 'Earlier Release capture CLI bytes for preflight only' -Encoding ASCII
+    Assert-Preflight $minimalCache 'The capture CLI executable does not match the Release build identity. Use the rebuilt executable from the selected build or refresh the separately staged runtime.'
+    Copy-Item -LiteralPath $buildCaptureCli -Destination $runtimeCaptureCli
+
+    # Byte-identical relocated executables reach the remaining runtime checks.
     foreach ($shader in @('brdf_lut.comp.spv', 'equirect_to_cubemap.comp.spv',
             'irradiance_convolution.comp.spv', 'prefilter_specular.comp.spv')) {
         Assert-Preflight $minimalCache "Missing runtime file: spv_shaders/$shader"
         # These files are sentinels. The preflight never loads shader binaries.
         New-Item -ItemType File -Path (Join-Path $shaderDirectory $shader) | Out-Null
     }
-    Assert-Preflight $minimalCache 'Missing runtime file: ContainerCapture.exe'
+    Assert-Preflight $minimalCache 'Missing runtime file: BimRoboticsTwin.exe'
 }
 
 "PASS $caseCount Windows packaging preflight cases"
