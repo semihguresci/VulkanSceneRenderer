@@ -154,8 +154,13 @@ class CameraArchivePlayback::Impl {
       changed_.notify_all();
       return;
     }
-    if (!state_.frame || !state_.index || !state_.index->mediaNs || !catalog_->tracks()[track_].mediaEndNs) return;
-    const auto start = state_.status == Status::Ended ? 0 : *state_.index->mediaNs;
+    if (!catalog_->tracks()[track_].mediaEndNs) return;
+    int64_t start{};
+    // A seek to the end clears the preview, but Play still restarts the track.
+    if (state_.status != Status::Ended) {
+      if (!state_.frame || !state_.index || !state_.index->mediaNs) return;
+      start = *state_.index->mediaNs;
+    }
     advanceRevision(true);
     following_ = false;
     clock_ = MediaClock{Clock::now(), start, state_.speed};
