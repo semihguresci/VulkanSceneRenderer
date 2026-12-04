@@ -197,7 +197,8 @@ using fixed cameras and paired viewport and scene-linear captures.
 | Section-plane grid, cap fill, hatching and section markers | Drawn when enabled and geometry is available | Drawn when enabled and geometry is available | Drawn when enabled and geometry is available |
 | Issue and clash markers | Drawn when enabled and geometry is available | Drawn in **Lit** when enabled and geometry is available | Drawn when enabled and geometry is available |
 | BIM elevation in Hidden line style | Depth-tested contours | Missing | Depth-tested contours |
-| Mesh hover and selection | Hover and selection | Missing | Hover and selection |
+| Triangle-mesh selection outlines | Drawn | Drawn for selected BIM and primary glTF geometry in **Lit** | Drawn |
+| Mesh hover outlines | Drawn | Missing | Drawn |
 | Native BIM points and curves | Drawn, including hover and selection | Outside the traced triangle scene | Drawn, including hover and selection |
 | Styled point and curve placeholder overlays | Drawn when enabled | Missing | Drawn when enabled |
 
@@ -217,6 +218,15 @@ samples.
 
 Interactive hard-clash detection is tracked in
 [#155](https://github.com/semihguresci/VulkanSceneRenderer/issues/155).
+
+Both reference engines show the selection outline for BIM and primary glTF
+triangle meshes in the **Lit** viewport, Viewport PNG, and Window PNG. The
+outline follows scene clipping planes and remains visible through foreground
+geometry so you can locate an occluded selection. Mesh hover outlines and
+selection highlights for points and curves are unavailable in these engines.
+The **Standard error** view and raw scene-linear EXR omit selection outlines.
+Selecting or deselecting a mesh preserves accumulated samples when the camera
+and scene geometry stay fixed.
 
 Issue pins, BIM mesh hover outlines, native point and curve highlights, section-cap
 and cut-plane previews, and depth-tested elevation contours in Technical and
@@ -278,6 +288,18 @@ python -B tests/validation/bim_annotation_runtime_regression.py --renderer $rend
 
 $env:CONTAINER_RUN_GPU_BIM_HARD_CLASH = '1'
 python -B tests/validation/bim_hard_clash_runtime_regression.py --renderer $renderer --output out/reference-bim-marker-xray --reference-xray-only
+```
+
+Run the BIM and primary glTF selection checks on a device with Vulkan
+ray-tracing pipelines, ray queries, and validation layers. Each command checks
+both reference engines and needs a fresh output directory.
+
+```powershell
+$renderer = 'out/build/windows-release/VulkanSceneRenderer.exe'
+$env:CONTAINER_RUN_GPU_BIM_SELECTION = '1'
+python -B tests/validation/bim_selection_outline_runtime_regression.py --renderer $renderer --output out/reference-bim-selection --reference-only
+
+python -B tests/validation/selection_outline_runtime_regression.py --renderer $renderer --output out/reference-gltf-selection --reference-only
 ```
 
 ### Standard-error view
