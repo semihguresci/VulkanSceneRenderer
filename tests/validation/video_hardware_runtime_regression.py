@@ -899,6 +899,68 @@ def verify_crop(args, work, source, backend):
     return report
 
 
+def verify_vulkan_startup_crop(args, work, ordinal, environment, device):
+    aligned = make_cropped_track(args, work)
+    coded = aligned.clip.with_name("coded.mp4")
+    crop = aligned.clip.with_name("crop-left32-top16.mp4")
+    command([args.ffmpeg, "-nostdin", "-v", "error", "-i", coded, "-map", "0:v:0", "-c", "copy", "-bsf:v",
+             "h264_metadata=crop_left=32:crop_top=16", crop])
+    stream, frames, timestamps = read_frames(args.ffprobe, crop)
+    require(stream["codec_name"] == "h264" and stream["profile"] == "High" and stream["pix_fmt"] == "yuv420p"
+            and timestamps == aligned.timestamps and frames[0]["key_frame"] == 1,
+            "The startup crop fixture must begin at an H.264 High keyframe with the original presentation times")
+    base = Fraction(stream["time_base"])
+    duration = Fraction(1, aligned.rate) / base
+    require(duration.denominator == 1, "The startup crop frame duration is not exact in the stream time base")
+    original = fingerprint(crop)
+    results = {}
+    for mode, env in (("software", hardware_settings("software", "software")), ("vulkan", environment)):
+        result, = json.loads(command([args.media_probe, "-", crop], env=env))["tracks"]
+        results[mode] = result
+        write_json(work / f"startup-crop-{mode}-probe.json", result)
+
+    software, vulkan = results["software"], results["vulkan"]
+    software_frames, vulkan_frames = software["frames"], vulkan["frames"]
+    fallback = vulkan["decodeHardware"]["backend"] == "software"
+    for mode, result in results.items():
+        expected_backend = "software" if mode == "software" or fallback else "vulkan"
+        result_base = result["timeBase"]
+        require(result["codec"] == "h264"
+                and (result["width"], result["height"], result["pixelFormat"])
+                == (frames[0]["width"], frames[0]["height"], frames[0]["pix_fmt"])
+                and Fraction(result_base["numerator"], result_base["denominator"]) == base
+                and tuple(frame["pts"] * base for frame in result["frames"]) == timestamps,
+                f"{mode} changed the initial format, visible dimensions or presentation times of the startup crop")
+        for label, receipt in [("opening description", result["decodeHardware"]),
+                               *((f"frame {i}", frame["hardware"]) for i, frame in enumerate(result["frames"]))]:
+            hardware = hardware_details(receipt, expected_backend, f"{mode} startup crop {label}",
+                                        fallback=mode == "vulkan" and fallback)
+            if mode != "vulkan":
+                continue
+            verify_vulkan_device_uuid(hardware, ordinal, device, f"startup crop {label}")
+            if fallback:
+                reason = hardware["reason"]
+                require(hardware["surfaceLimit"] == 0 and reason.startswith(f"vulkan on {device['deviceName']}. ")
+                        and "The hardware transfer cannot preserve the software decoder's frame crop." in reason,
+                        f"Vulkan startup crop {label} did not attribute the crop fallback: {hardware}")
+            else:
+                require(hardware["device"] == device["deviceName"],
+                        f"Vulkan startup crop {label} did not use the inventoried device")
+
+    maximum_delta = 0
+    for i, (baseline, attempted, reference) in enumerate(zip(software_frames, vulkan_frames, frames, strict=True)):
+        witness = {"pts": int(reference["pts"]), "width": reference["width"], "height": reference["height"],
+                   "pixelFormat": reference["pix_fmt"], "id": baseline["id"], "rgb": baseline["rgb"]}
+        for mode, frame in (("software", baseline), ("vulkan", attempted)):
+            require(frame["durationPts"] == duration, f"{mode} startup crop frame {i} changed the frame duration")
+            delta = verify_coded_frame(frame, witness, f"{mode} startup crop frame {i}")
+            maximum_delta = max(maximum_delta, delta)
+    require(not fallback or maximum_delta == 0, "Startup crop fallback did not reproduce the software RGB samples exactly")
+    require(fingerprint(crop) == original, "The decoder changed the startup crop fixture")
+    return {"source": str(crop), "fingerprint": original, "startupFallback": fallback,
+            "maximumRgbPatchDelta": maximum_delta, "decoders": results}
+
+
 def make_coded_format_track(args, work):
     # Keep one Matroska track and switch its in-band HEVC parameter sets at an IDR.
     count, rate = 12, 12
@@ -1048,6 +1110,7 @@ def verify_vulkan_format_changes(args, work, ordinal):
                                  "firstChangedFrame": boundary, "seekPts": target, "independentFrames": expected,
                                  "maximumRgbPatchDeltas": deltas, "softwareVulkanRgbPatchDelta": comparison,
                                  "decoders": results}
+    report["cases"]["startupCrop"] = verify_vulkan_startup_crop(args, work, ordinal, environment, device)
     return report
 
 

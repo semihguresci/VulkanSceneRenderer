@@ -239,7 +239,9 @@ software. The RTSP connection stays open and the recorder receives each
 compressed access unit once.
 
 **Stream details** in Camera player and the local video player show the actual
-backend, device and fallback reason. Export receipts and encoded camera segment
+backend, device and fallback reason. If local playback opens a Vulkan device
+and falls back on the first frame, the hardware diagnostics retain that
+adapter's UUID when available. Export receipts and encoded camera segment
 receipts record the selected encoder. Reencoded RTSP segment receipts record
 the source decoder in `sourceDecodeSpans`. Each span starts at a committed
 `firstFrameId` and applies until the next span or the end of the segment.
@@ -293,6 +295,10 @@ when the decoder sees the new profile. The test checks every frame against
 independent FFmpeg output, including frame IDs, exact presentation timestamps,
 pixel format, dimensions and RGB patch colors. An exact seek across each
 boundary checks both the selected frame and its successor.
+
+A separate left-cropped H.264 clip verifies the opening decoder and every
+frame against forced software decoding. When a Vulkan transfer cannot preserve
+the crop, the clip must fall back while keeping the attempted adapter UUID.
 
 On the RTX 2080 SUPER, all 24 frames in the 384 × 224 to 576 × 336 clip
 used Vulkan. In the 4:4:4 clip, ten frames used Vulkan and the remaining

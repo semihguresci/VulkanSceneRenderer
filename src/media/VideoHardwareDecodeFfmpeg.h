@@ -60,7 +60,7 @@ class HardwareDecode {
     context.thread_type = 0;
   }
 
-  void useSoftware(std::string reason) {
+  void useSoftware(std::string reason, std::string vulkanDeviceUuid = {}) {
     backend_ = VideoHardwareBackend::Software;
     framePools_.clear();
     device_ = {};
@@ -68,6 +68,7 @@ class HardwareDecode {
     info_.device.clear();
     info_.reason = std::move(reason);
     info_.surfaceLimit = 0;
+    if (!vulkanDeviceUuid.empty()) info_.vulkanDeviceUuid = std::move(vulkanDeviceUuid);
     callbackFailure_ = nullptr;
     attemptFailures_.clear();
     setupFailed_ = false;
