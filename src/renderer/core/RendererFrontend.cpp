@@ -4317,20 +4317,14 @@ BimPickHit RendererFrontend::pickBimServiceRoute(
   if (!referencePathActive() &&
       frontendDisplayMode(subs_.guiManager.get(), configuredDisplayMode(svc_.config)) ==
           container::ui::GBufferViewMode::Overview) {
-    const auto tile = buildOverviewLitTileViewportScissor(extent);
+    const auto tile = mapOverviewLitTileCursor(extent, cursorX, cursorY);
     if (!tile)
       return {};
-    const auto &scissor = tile->scissor;
-    if (cursorX < scissor.offset.x || cursorX >= double(scissor.offset.x) + scissor.extent.width ||
-        cursorY < scissor.offset.y || cursorY >= double(scissor.offset.y) + scissor.extent.height)
-      return {};
 
-    // Keep the pick coordinates and hit radius in tile pixels. Use the same
-    // fractional viewport as rendering so the camera still spans the tile.
-    const auto &viewport = tile->viewport;
-    extent = scissor.extent;
-    cursorX = (cursorX - viewport.x) * extent.width / viewport.width;
-    cursorY = (cursorY - (viewport.y + viewport.height)) * extent.height / -viewport.height;
+    // Keep the route hit radius in visible tile pixels.
+    extent = tile->tileExtent;
+    cursorX = tile->sceneUv.x * extent.width;
+    cursorY = tile->sceneUv.y * extent.height;
   }
   return subs_.bimManager->pickServiceRoute(
       buffers_.cameraData, extent, cursorX, cursorY, settings,
@@ -5107,7 +5101,8 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
                    {"displayMode", static_cast<uint32_t>(
                                        subs_.guiManager->gBufferViewMode())},
                    {"selectedMeshNodeId", sceneState_.selectedMeshNode == container::scene::SceneGraph::kInvalidNode ? -1 : int64_t(sceneState_.selectedMeshNode)},
-                   {"selectedBimObjectIndex", selectedBimObjectIndex_ == std::numeric_limits<uint32_t>::max() ? -1 : int64_t(selectedBimObjectIndex_)}};
+                   {"selectedBimObjectIndex", selectedBimObjectIndex_ == std::numeric_limits<uint32_t>::max() ? -1 : int64_t(selectedBimObjectIndex_)},
+                   {"hoveredBimObjectIndex", hoveredBimObjectIndex_ == std::numeric_limits<uint32_t>::max() ? -1 : int64_t(hoveredBimObjectIndex_)}};
   if (subs_.bimManager) {
     json["scene"]["auxiliaryObjectCount"] =
         subs_.bimManager->objectData().size();
@@ -7087,6 +7082,28 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
   finishEditGestures();
 
   auto selectEditableLight = [&](EditableLightId id) {selectLightForEditing(id);};
+  const auto displayExtent = svc_.swapChainManager.extent();
+  const glm::dvec2 displayCursor{cursorX, cursorY};
+  const bool overview = !referencePathActive() &&
+      frontendDisplayMode(subs_.guiManager.get(), configuredDisplayMode(svc_.config)) ==
+          container::ui::GBufferViewMode::Overview;
+  if (overview) {
+    // The light glyphs are drawn over the full display after the Overview grid.
+    uint32_t iconPickId = container::gpu::kPickIdNone;
+    if (subs_.guiManager && subs_.guiManager->showLightGizmos() && subs_.lightingManager &&
+        !subs_.lightingManager->editableLights().empty() &&
+        samplePickIdAtCursor(cursorX, cursorY, iconPickId)) {
+      const auto icon = decodeGpuPickId(iconPickId);
+      if (icon.kind == GpuPickTargetKind::Light) {
+        selectEditableLight(icon.editableLightId);
+        return;
+      }
+    }
+    const auto tile = mapOverviewLitTileCursor(displayExtent, cursorX, cursorY);
+    if (!tile) return;
+    cursorX = tile->sceneUv.x * displayExtent.width;
+    cursorY = tile->sceneUv.y * displayExtent.height;
+  }
 
   auto selectSceneNode = [&](uint32_t nodeIndex,
                              std::optional<glm::vec3> anchorPoint =
@@ -7135,18 +7152,20 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
   const auto boxClip = effectiveSceneBoxClip();
   const auto terrainSection = sectionPlaneEnabled ? std::optional{activeSectionPlane} : std::nullopt;
   const auto routeHit = pickBimServiceRoute(
-      cursorX, cursorY, visibleBimServiceRouteSettings(), bimFilter,
+      displayCursor.x, displayCursor.y, visibleBimServiceRouteSettings(), bimFilter,
       sectionPlaneEnabled, activeSectionPlane, boxClip);
   const bool curvesVisible = !subs_.guiManager ||
       subs_.guiManager->bimLayerVisibilityState().curvesVisible;
   const BimPickHit strokeHit = pickVisibleBimCurveStroke(
       subs_.bimManager.get(), curvesVisible, buffers_.cameraData,
-      svc_.swapChainManager.extent(), cursorX, cursorY, bimFilter,
+      displayExtent, cursorX, cursorY, bimFilter,
       sectionPlaneEnabled, activeSectionPlane, boxClip);
   uint32_t gpuPickId = container::gpu::kPickIdNone;
-  const bool hasGpuPick = samplePickIdAtCursor(cursorX, cursorY, gpuPickId);
-  const auto gpuTarget = hasGpuPick ? decodeGpuPickId(gpuPickId) : GpuPickTarget{};
-  if (routeHit.hit && gpuTarget.kind != GpuPickTargetKind::Light) {
+  const bool sampledPick = samplePickIdAtCursor(cursorX, cursorY, gpuPickId);
+  const auto gpuTarget = sampledPick ? decodeGpuPickId(gpuPickId) : GpuPickTarget{};
+  // An ID from a fullscreen light at the mapped coordinate can mask geometry.
+  const bool hasGpuPick = sampledPick && (!overview || gpuTarget.kind != GpuPickTargetKind::Light);
+  if (routeHit.hit && (!hasGpuPick || gpuTarget.kind != GpuPickTargetKind::Light)) {
     selectBimObject(routeHit.objectIndex, routeHit.worldPosition);
     return;
   }
@@ -7173,7 +7192,7 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
     const auto* depthFrame = depthVisibilityFrameSlot(depthVisibility_.latestFrameSlot);
     if (hasGpuPickDepth && depthFrame) {
         gpuPickWorldPoint = unprojectDepthAtCursor(
-            depthFrame->cameraData, depthFrame->extent, cursorX, cursorY,
+            depthFrame->cameraData, displayExtent, cursorX, cursorY,
             gpuPickDepth);
     }
 
@@ -7183,19 +7202,18 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
         bimObjectVisibleByLayer(target.objectIndex)) {
       if (selectIfcTerrainAtCursor(target.objectIndex,
             depthFrame ? depthFrame->cameraData : buffers_.cameraData,
-            depthFrame ? depthFrame->extent : svc_.swapChainManager.extent(),
+            displayExtent,
             cursorX, cursorY, boxClip, terrainSection)) return;
       selectBimObject(target.objectIndex, gpuPickWorldPoint);
       return;
     }
 
     if (target.kind == GpuPickTargetKind::None && hasVisibleIfcTerrain() && subs_.bimManager) {
-      const auto extent = depthFrame ? depthFrame->extent : svc_.swapChainManager.extent();
       const auto &camera = depthFrame ? depthFrame->cameraData : buffers_.cameraData;
-      const auto hit = subs_.bimManager->pickRenderableObject(camera, extent, cursorX, cursorY,
+      const auto hit = subs_.bimManager->pickRenderableObject(camera, displayExtent, cursorX, cursorY,
           sectionPlaneEnabled, activeSectionPlane, true, boxClip, &bimFilter);
       if (hit.hit && (!hasGpuPickDepth || depthHitVisible(hit.depth, gpuPickDepth)) &&
-          selectIfcTerrainAtCursor(hit.objectIndex, camera, extent, cursorX, cursorY, boxClip, terrainSection)) return;
+          selectIfcTerrainAtCursor(hit.objectIndex, camera, displayExtent, cursorX, cursorY, boxClip, terrainSection)) return;
     }
     if (target.kind == GpuPickTargetKind::Scene) {
       const uint32_t nodeIndex =
@@ -7211,12 +7229,12 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
   }
 
   SceneNodePickHit sceneHit = subs_.sceneController->pickRenderableNodeHit(
-      buffers_.cameraData, svc_.swapChainManager.extent(), cursorX, cursorY,
+      buffers_.cameraData, displayExtent, cursorX, cursorY,
       sectionPlaneEnabled, activeSectionPlane, boxClip);
   BimPickHit bimHit =
       (subs_.bimManager && subs_.bimManager->hasScene())
           ? subs_.bimManager->pickRenderableObject(
-                buffers_.cameraData, svc_.swapChainManager.extent(), cursorX,
+                buffers_.cameraData, displayExtent, cursorX,
                 cursorY, sectionPlaneEnabled, activeSectionPlane, true, boxClip, &bimFilter)
           : BimPickHit{};
 
@@ -7245,7 +7263,7 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
   }
 
   if (bimHit.hit && (!sceneHit.hit || bimHit.distance < sceneHit.distance)) {
-    if (selectIfcTerrainAtCursor(bimHit.objectIndex, buffers_.cameraData, svc_.swapChainManager.extent(),
+    if (selectIfcTerrainAtCursor(bimHit.objectIndex, buffers_.cameraData, displayExtent,
           cursorX, cursorY, boxClip, terrainSection)) return;
     selectBimObject(bimHit.objectIndex,
                     bimHit.hasWorldPosition
@@ -7267,6 +7285,22 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
     return;
   }
 
+  const auto extent = svc_.swapChainManager.extent();
+  const glm::dvec2 displayCursor{cursorX, cursorY};
+  const bool overview = !referencePathActive() &&
+      frontendDisplayMode(subs_.guiManager.get(), configuredDisplayMode(svc_.config)) ==
+          container::ui::GBufferViewMode::Overview;
+  if (overview) {
+    const auto tile = mapOverviewLitTileCursor(extent, cursorX, cursorY);
+    if (!tile) {
+      updateGltfInteractivityHover(container::scene::SceneGraph::kInvalidNode);
+      clearHoveredMeshNode();
+      return;
+    }
+    cursorX = tile->sceneUv.x * extent.width;
+    cursorY = tile->sceneUv.y * extent.height;
+  }
+
   const uint64_t objectRevision = subs_.sceneController->rasterObjectDataRevision();
   const uint64_t bimObjectRevision =
       (subs_.bimManager && subs_.bimManager->hasScene())
@@ -7281,10 +7315,6 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
   const auto boxClip = effectiveSceneBoxClip();
   const bool boxClipChanged = !sameSceneBoxClip(hoverPickCache_.boxClip, boxClip);
   const auto routeSettings = visibleBimServiceRouteSettings();
-  const auto extent = svc_.swapChainManager.extent();
-  const bool serviceRoutesInOverview = routeSettings.enabled && !referencePathActive() &&
-      frontendDisplayMode(subs_.guiManager.get(), configuredDisplayMode(svc_.config)) ==
-          container::ui::GBufferViewMode::Overview;
   if (hoverPickCache_.valid && hoverPickCache_.cursorX == cursorX &&
       hoverPickCache_.cursorY == cursorY &&
       hoverPickCache_.framebufferExtent.width == extent.width &&
@@ -7338,7 +7368,7 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
           currentBimLayers.pointCloudVisible &&
       hoverPickCache_.bimCurvesVisible == currentBimLayers.curvesVisible &&
       hoverPickCache_.bimServiceRoutes == routeSettings &&
-      hoverPickCache_.serviceRoutesInOverview == serviceRoutesInOverview &&
+      hoverPickCache_.overviewTilePicking == overview &&
       hoverPickCache_.sectionPlaneEnabled == sectionPlaneEnabled &&
       (!sectionPlaneEnabled ||
        sameVec4(hoverPickCache_.sectionPlane, activeSectionPlane)) &&
@@ -7394,7 +7424,7 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
       .bimPointCloudVisible = currentBimLayers.pointCloudVisible,
       .bimCurvesVisible = currentBimLayers.curvesVisible,
       .bimServiceRoutes = routeSettings,
-      .serviceRoutesInOverview = serviceRoutesInOverview,
+      .overviewTilePicking = overview,
       .sectionPlaneEnabled = sectionPlaneEnabled,
       .sectionPlane = activeSectionPlane,
       .boxClip = boxClip,
@@ -7406,18 +7436,19 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
 
   const BimPickHit strokeHit = pickVisibleBimCurveStroke(
       subs_.bimManager.get(), currentBimLayers.curvesVisible, buffers_.cameraData,
-      svc_.swapChainManager.extent(), cursorX, cursorY, bimFilter,
+      extent, cursorX, cursorY, bimFilter,
       sectionPlaneEnabled, activeSectionPlane, boxClip);
   const auto routeHit = pickBimServiceRoute(
-      cursorX, cursorY, routeSettings, bimFilter, sectionPlaneEnabled,
+      displayCursor.x, displayCursor.y, routeSettings, bimFilter, sectionPlaneEnabled,
       activeSectionPlane, boxClip);
   uint32_t gpuPickId = container::gpu::kPickIdNone;
-  const bool hasGpuPick = samplePickIdAtCursor(cursorX, cursorY, gpuPickId);
+  const bool sampledPick = samplePickIdAtCursor(cursorX, cursorY, gpuPickId);
+  const auto target = sampledPick ? decodeGpuPickId(gpuPickId) : GpuPickTarget{};
+  const bool hasGpuPick = sampledPick && (!overview || target.kind != GpuPickTargetKind::Light);
   hoverPickCache_.refreshWithBoxClipReadback = refreshWithBoxClipReadback && !hasGpuPick;
-  if (routeHit.hit && (!hasGpuPick || decodeGpuPickId(gpuPickId).kind != GpuPickTargetKind::Light)) {
+  if (routeHit.hit && (!hasGpuPick || target.kind != GpuPickTargetKind::Light)) {
     hoveredBimObject = routeHit.objectIndex;
   } else if (hasGpuPick) {
-    const GpuPickTarget target = decodeGpuPickId(gpuPickId);
     float depth = 0.0f;
     const bool hasDepth = strokeHit.hit &&
         (samplePickDepthAtCursor(cursorX, cursorY, depth) ||
@@ -7438,12 +7469,12 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
   } else {
     const SceneNodePickHit sceneHit =
         subs_.sceneController->pickRenderableNodeHit(
-            buffers_.cameraData, svc_.swapChainManager.extent(), cursorX,
+            buffers_.cameraData, extent, cursorX,
             cursorY, sectionPlaneEnabled, activeSectionPlane, boxClip);
     BimPickHit bimHit =
         (subs_.bimManager && subs_.bimManager->hasScene())
             ? subs_.bimManager->pickRenderableObject(
-                  buffers_.cameraData, svc_.swapChainManager.extent(), cursorX,
+                  buffers_.cameraData, extent, cursorX,
                   cursorY, sectionPlaneEnabled, activeSectionPlane, true, boxClip, &bimFilter)
             : BimPickHit{};
     if (bimHit.hit && subs_.bimManager &&

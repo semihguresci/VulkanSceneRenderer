@@ -45,6 +45,23 @@ std::optional<SceneViewportScissor> buildOverviewLitTileViewportScissor(VkExtent
                                          static_cast<uint32_t>(bottomPixel - topPixel)}}};
 }
 
+std::optional<OverviewLitTileCursor> mapOverviewLitTileCursor(
+    VkExtent2D extent, double cursorX, double cursorY) {
+  const auto tile = buildOverviewLitTileViewportScissor(extent);
+  if (!tile) return {};
+  const auto& scissor = tile->scissor;
+  if (!(cursorX >= scissor.offset.x && cursorX < double(scissor.offset.x) + scissor.extent.width &&
+        cursorY >= scissor.offset.y && cursorY < double(scissor.offset.y) + scissor.extent.height)) return {};
+
+  const auto& viewport = tile->viewport;
+  const double x = std::floor(cursorX) + 0.5;
+  const double y = std::floor(cursorY) + 0.5;
+  return OverviewLitTileCursor{
+      .sceneUv = {(x - viewport.x) / viewport.width,
+                  (y - (viewport.y + viewport.height)) / -viewport.height},
+      .tileExtent = scissor.extent};
+}
+
 bool recordOverviewLitTileViewport(VkCommandBuffer commandBuffer, VkExtent2D extent) {
   const auto state = buildOverviewLitTileViewportScissor(extent);
   if (!state)
