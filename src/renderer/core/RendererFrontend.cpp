@@ -4509,6 +4509,10 @@ void RendererFrontend::appendBimServiceRouteTelemetry(nlohmann::json &json,
                             {"discipline", info->discipline == Discipline::Plumbing
                                                ? "plumbing" : "electrical"},
                             {"authoredCenterline", info->authoredCenterline}};
+      if (selectionNavigationAnchor_.valid && selectionNavigationAnchor_.bimObject == metadata->objectIndex) {
+        const auto &point = selectionNavigationAnchor_.point;
+        routes["selected"]["worldPosition"] = {point.x, point.y, point.z};
+      }
     }
   }
 }

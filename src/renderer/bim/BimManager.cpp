@@ -465,6 +465,11 @@ void appendClippedDrawingLine(
   }
 }
 
+glm::vec3 projectServiceRoutePoint(glm::vec3 point) noexcept {
+  point.y = 0.0f;
+  return point;
+}
+
 bool clipServiceRouteToViewport(const glm::vec4 &a, const glm::vec4 &b,
                                 SegmentInterval &interval) {
   // Keep the segment in Vulkan clip space before perspective division.
@@ -2249,8 +2254,8 @@ void BimManager::installServiceRouteData(const geometry::dotbim::Model &model,
           continue;
         }
         if (projected) {
-          a.y = 0.0f;
-          b.y = 0.0f;
+          a = projectServiceRoutePoint(a);
+          b = projectServiceRoutePoint(b);
         }
         if (a == b) {
           continue;
@@ -3421,6 +3426,7 @@ BimPickHit BimManager::pickServiceRoute(
     return {};
   }
   const glm::vec2 cursor{static_cast<float>(cursorX), static_cast<float>(cursorY)};
+  const bool projected = settings.projection == BimServiceRouteProjection::ProjectedPlan;
   float closestPixelDistance = 25.0f;
   size_t pickedDiscipline = 0u;
   BimPickHit result;
@@ -3430,11 +3436,17 @@ BimPickHit BimManager::pickServiceRoute(
       continue;
     }
     const size_t discipline = serviceRouteDisciplineIndex(route.discipline);
-    const auto &draw = settings.projection == BimServiceRouteProjection::ProjectedPlan
-        ? route.projected : route.source;
+    const auto &draw = route.source;
     for (size_t i = draw.firstIndex; i < size_t(draw.firstIndex) + draw.indexCount; i += 2u) {
-      const glm::vec3 a = serviceRoutePoints_[i] + temporalRootTranslation_;
-      const glm::vec3 b = serviceRoutePoints_[i + 1u] + temporalRootTranslation_;
+      const auto &sourceA = serviceRoutePoints_[i];
+      const auto &sourceB = serviceRoutePoints_[i + 1u];
+      const glm::vec3 displayA = projected ? projectServiceRoutePoint(sourceA) : sourceA;
+      const glm::vec3 displayB = projected ? projectServiceRoutePoint(sourceB) : sourceB;
+      if (displayA == displayB) {
+        continue;
+      }
+      const glm::vec3 a = displayA + temporalRootTranslation_;
+      const glm::vec3 b = displayB + temporalRootTranslation_;
       const glm::vec4 clipA = viewProjection * glm::vec4(a, 1.0f);
       const glm::vec4 clipB = viewProjection * glm::vec4(b, 1.0f);
       SegmentInterval visible;
@@ -3464,12 +3476,12 @@ BimPickHit BimManager::pickServiceRoute(
         if (!std::isfinite(pixelDistance) || pixelDistance > closestPixelDistance) {
           return;
         }
-        // Undo perspective interpolation to return a position on the 3D route.
+        // Recover the segment parameter before perspective projection.
         const float u = (fraction * p.w) / glm::mix(q.w, p.w, fraction);
         const float t = glm::mix(interval.begin, interval.end, u);
-        const glm::vec3 point = glm::mix(a, b, t);
-        if (sectionPlaneClips(point, sectionPlaneEnabled, sectionPlane) ||
-            boxClipPlanesClip(point, boxClip)) {
+        const glm::vec3 displayPoint = glm::mix(a, b, t);
+        if (sectionPlaneClips(displayPoint, sectionPlaneEnabled, sectionPlane) ||
+            boxClipPlanesClip(displayPoint, boxClip)) {
           return;
         }
         const float depth = glm::mix(p.z / p.w, q.z / q.w, fraction);
@@ -3478,9 +3490,13 @@ BimPickHit BimManager::pickServiceRoute(
         if (pixelDistance == closestPixelDistance && result.hit && discipline < pickedDiscipline) {
           return;
         }
+        // The displayed stroke determines the hit, but selection anchors use the authored route.
+        glm::vec3 sourcePoint = displayPoint;
+        if (projected)
+          sourcePoint.y = glm::mix(sourceA.y, sourceB.y, t) + temporalRootTranslation_.y;
         result = {.objectIndex = route.sourceObjectIndex,
-                  .distance = glm::length(point - ray.origin), .depth = depth,
-                  .worldPosition = point, .hasWorldPosition = true, .hit = true};
+                  .distance = glm::length(displayPoint - ray.origin), .depth = depth,
+                  .worldPosition = sourcePoint, .hasWorldPosition = true, .hit = true};
         closestPixelDistance = pixelDistance;
         pickedDiscipline = discipline;
       };

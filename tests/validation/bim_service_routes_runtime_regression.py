@@ -17,6 +17,8 @@ from ifc_area_profiles_runtime_regression import StepFixture
 OPT_IN = "CONTAINER_RUN_GPU_BIM_SERVICE_ROUTES"
 SOURCE, PROJECTED = "source-elevation", "projected-plan"
 WATER = ((-2.8, 1.18, 1.45), (2.6, 2.14, -1.35))
+# This integer-pixel station stays outside the overlapping projected upper route.
+WATER_PICK_FRACTION = 23. / 144.
 CABLE = ((-2.25, 3., -1.12), (2.35, 3., 1.20))
 UPPER = ((-1.45, 4.25, 1.15), (.5, 4.55, -.50))
 NO_AXIS = ((3., 1.10, .50), (3.55, 1.10, .50))
@@ -192,6 +194,8 @@ def write_sequence(path, *, full, viewpoint_only=False):
             ("floor-plan-restored", dict(bimBoxClip={**box, "enabled": False}, bimFloorPlan=FLOOR_PLAN)),
             ("source-pick", dict(bimServiceRoutes=both, bimFloorPlan=plan_off)),
             ("projected-pick", dict(bimServiceRoutes={**electrical, "projection": PROJECTED})),
+            ("source-water-pick", dict(bimServiceRoutes=plumbing)),
+            ("projected-water-pick", dict(bimServiceRoutes={**plumbing, "projection": PROJECTED})),
             ("mesh-pick", dict(bimServiceRoutes=both)),
             ("viewpoint-changed", dict(bimServiceRoutes=routes(plumbing=False, projection=PROJECTED))),
             ("viewpoint-disabled", dict(bimServiceRoutes=routes(enabled=False, plumbing=False, projection=PROJECTED))),
@@ -207,8 +211,11 @@ def write_sequence(path, *, full, viewpoint_only=False):
             ("viewpoint-import-override", dict(bimViewpoint=dict(action="import", path=saved_viewpoint),
                                                bimServiceRoutes=routes(plumbing=False, projection=PROJECTED))),
         ])
+    water_station = point_on_segment(WATER, WATER_PICK_FRACTION)
     picks = {"source-pick": front_pixel(point_on_segment(CABLE, .45)),
              "projected-pick": front_pixel((point_on_segment(CABLE, .75)[0], 0., 0.)),
+             "source-water-pick": front_pixel(water_station),
+             "projected-water-pick": front_pixel((water_station[0], 0., water_station[2])),
              "mesh-pick": front_pixel(point_on_segment(NO_AXIS, .5))}
     events, samples = [], {}
     for index, (name, settings) in enumerate(stages):
@@ -438,15 +445,42 @@ def check_capture_set(captures, *, full, viewpoint_only=False):
                                   err_msg="Service route inspection changed the original floor-plan mode")
 
     picked = {}
-    for name, key, centerline in (("source-pick", "cable", True), ("projected-pick", "cable", True),
-                                  ("mesh-pick", "missing", False)):
+    for name, key, discipline, centerline in (
+            ("source-pick", "cable", "electrical", True), ("projected-pick", "cable", "electrical", True),
+            ("source-water-pick", "water", "plumbing", True), ("projected-water-pick", "water", "plumbing", True),
+            ("mesh-pick", "missing", "electrical", False)):
         selected = captures[name][2]["serviceRoutes"].get("selected")
         require(selected and selected["guid"] == GUIDS[key] and selected["sourceId"]
-                and selected["discipline"] == "electrical" and selected["authoredCenterline"] is centerline,
+                and selected["discipline"] == discipline and selected["authoredCenterline"] is centerline,
                 f"{name}: selection did not identify the source occurrence: {selected}")
         picked[name] = selected
-    require(picked["source-pick"] == picked["projected-pick"], "Projection changed the selected route identity")
+
+    def identity(selected):
+        return {key: selected[key] for key in ("objectIndex", "guid", "sourceId", "discipline", "authoredCenterline")}
+
+    require(identity(picked["source-pick"]) == identity(picked["projected-pick"]),
+            "Projection changed the selected cable identity")
+    require(identity(picked["source-water-pick"]) == identity(picked["projected-water-pick"]),
+            "Projection changed the selected water route identity")
+    expected_position = point_on_segment(WATER, WATER_PICK_FRACTION)
+    water_picks = {}
+    for name, projection in (("source-water-pick", SOURCE), ("projected-water-pick", PROJECTED)):
+        state = check_state(name, routes(electrical=False, projection=projection))
+        require((state["plumbingSegments"], state["electricalSegments"]) == (2, 0),
+                f"{name}: wrong route draws during sloped pick: {state}")
+        position = picked[name].get("worldPosition")
+        require(isinstance(position, list) and len(position) == 3
+                and all(type(value) in (int, float) and math.isfinite(value) for value in position),
+                f"{name}: the route pick did not publish a finite world anchor: {picked[name]}")
+        np.testing.assert_allclose(position, expected_position, atol=2e-5, rtol=0.,
+                                   err_msg=f"{name}: the pick lost the authored sloped route position")
+        fraction = (position[0] - WATER[0][0]) / (WATER[1][0] - WATER[0][0])
+        require(abs(fraction - WATER_PICK_FRACTION) < 4e-6,
+                f"{name}: the route pick changed the selected interpolation: {fraction}")
+        water_picks[name] = dict(worldPosition=position, fraction=fraction)
     report["pickedOccurrences"] = picked
+    report["slopedWaterPick"] = dict(expectedWorldPosition=expected_position, fraction=WATER_PICK_FRACTION,
+                                     picks=water_picks)
 
     report["restoredViewpoint"] = check_viewpoint()
     return report

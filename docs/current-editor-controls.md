@@ -1023,7 +1023,9 @@ In Forward and Deferred raster, the service overlay draws over the model in
 **Lit** and in Overview’s **Lit** tile. The reference renderers show it in
 **Beauty**. The overlay follows the BIM storey filter, section plane, and box
 clip. Click a visible route to select its source occurrence. In Overview,
-click within the **Lit** tile. The **Service route** row in the Property
+click within the **Lit** tile. A click in **Projected plan** reports the
+corresponding point at the route's modeled height for site coordinates and
+control checks. The **Service route** row in the Property
 Browser identifies a supported authored centerline or reports when one is
 unavailable. The **Floor plan overlay** and drawing export retain their own
 settings.
