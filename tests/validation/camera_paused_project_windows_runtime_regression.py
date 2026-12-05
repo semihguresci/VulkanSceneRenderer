@@ -1,4 +1,4 @@
-"""Preserve naturally paused local and archive playheads through native Save/Open."""
+"""Verify native paused-video persistence and independent archive gap stepping."""
 
 import argparse
 from fractions import Fraction
@@ -259,6 +259,121 @@ def reopened(author, source, project, report, manifest):
     return result
 
 
+def archive_gap_witness(args, archive):
+    session = json.loads((archive / "session.json").read_bytes())
+    track, = session["tracks"]
+    assert track["clock"]["domain"] == "unmapped", "Use the independent paused-project archive fixture"
+    directory = archive / track["directory"]
+    receipt = json.loads((directory / "segment-000001.json").read_bytes())
+    rows = receipt["frames"]
+    assert len(rows) >= 3 and [row["frameId"] for row in rows] == list(range(1, len(rows) + 1))
+    media = directory / receipt["media"]
+    probe = json.loads(command(args.ffprobe, "-v", "error", "-select_streams", "v:0",
+                               "-show_streams", "-show_frames", "-of", "json", media, cwd=directory))
+    stream, = probe["streams"]
+    base = Fraction(receipt["timeBase"]["numerator"], receipt["timeBase"]["denominator"])
+    assert Fraction(stream["time_base"]) == base
+    assert [int(frame["pts"]) for frame in probe["frames"]] == [row["outputPts"] for row in rows]
+    assert (stream["width"], stream["height"]) == (192, 112)
+    raw = decode_rgb(args.ffmpeg, media)
+    stride = 192 * 112 * 3
+    assert len(raw) == stride * len(rows)
+    ids = []
+    for index in range(len(rows)):
+        def sample(x, y):
+            offset = index * stride + (y * 192 + x) * 3
+            return raw[offset:offset + 3]
+        ids.append(pixel_id(sample))
+    assert ids == list(range(len(rows))), "The archive's independently decoded chart IDs changed"
+
+    def media_ns(pts):
+        ticks = pts - rows[0]["outputPts"]
+        return (ticks * base.numerator * NANOSECONDS + base.denominator - 1) // base.denominator
+
+    before, after = rows[1:3]
+    gap_start = media_ns(before["outputPts"] + before["outputDurationPts"])
+    gap_end = media_ns(after["outputPts"])
+    gap = (gap_start + gap_end) // 2 + 123456
+    assert gap_start < gap < gap_end, "The fixture needs a genuine interior media gap after indexed frame 2"
+    return {"archive": str(archive), "mediaSha256": hashlib.sha256(media.read_bytes()).hexdigest(),
+            "decodedRgbSha256": hashlib.sha256(raw).hexdigest(), "gapStartNs": gap_start,
+            "gapEndNs": gap_end, "requestNs": gap, "allVisibleIds": ids,
+            "previous": {"frameId": 2, "mediaNs": media_ns(before["outputPts"]), "visibleId": 1},
+            "next": {"frameId": 3, "mediaNs": media_ns(after["outputPts"]), "visibleId": 2}}
+
+
+def verify_archive_gap_steps(author, archive, witness, report):
+    workspace = show_player(author)
+    width, height = author.ui()["nativeClientSize"]
+    # At 144 DPI the wide pinned image pushes the time field below the
+    # panel's clip rectangle. Narrow this replay panel so the image and real
+    # playback controls both fit without clicking a clipped input's padding.
+    panel_height = height - 90
+    author.editor.keyboard("camera-layout", position=[width - 760, 40], size=[740, panel_height])
+    workspace.set_sources(True)
+    workspace.enter("##CameraSessionPath", archive)
+
+    def tile(document):
+        return next((row for row in document["cameraPlayer"]["tiles"] if row["source"] == "archive"), None)
+
+    initial = workspace.wait("the independent archive's first indexed frame", lambda document:
+                             tile(document) and tile(document)["visible"] and tile(document)["frameId"] == 1
+                             and not tile(document)["followsSession"] and not tile(document)["playing"], timeout=30)
+    report["build"] = initial["build"]
+    if report.get("expectedRevision"):
+        assert report["build"]["revision"] == report["expectedRevision"], report["build"]
+    first = tile(initial)
+    assert first["decodeHardware"]["backend"] == report["decoder"], first
+    tile_id = first["id"]
+    group = initial["cameraPlayer"]["session"]
+    assert not group["playing"]
+    workspace.set_sources(False)
+    workspace.click(f"Pin:{tile_id}")
+    workspace.wait("the independent gap-step tile is pinned", lambda document:
+                   document["cameraPlayer"]["pinnedTile"] == tile_id)
+    def time_field_visible():
+        position = workspace.ui().get("nativeWidgets", {}).get(f"##CameraTileTimeNs:{tile_id}")
+        return position if position and position[1] < 40 + panel_height - 80 else None
+    author.editor.wait("the unclipped native tile time field", time_field_visible)
+    report["witness"] = witness
+    errors = []
+    for direction, label in (("previous", "Previous frame"), ("next", "Next frame")):
+        workspace.enter(f"##CameraTileTimeNs:{tile_id}", witness["requestNs"])
+        blank = workspace.wait(f"the exact blank gap before {direction}", lambda document:
+                               tile(document)["requestedTimeNs"] == witness["requestNs"]
+                               and tile(document)["frameId"] is None and tile(document)["frameTimeNs"] is None
+                               and not tile(document)["visible"] and not tile(document)["playing"])
+        image = author.editor.capture(f"gap-before-{direction}.png")
+        receipt = image.with_suffix(".png.capture.json")
+        author.editor.wait("blank gap screenshot receipt", receipt.is_file)
+        assert json.loads(receipt.read_bytes())["includesUi"]
+        workspace.click(f"{label}:{tile_id}")
+        # Observe any actual stepped frame first. The old implementation must
+        # leave evidence for both wrong results rather than time out on ID 2.
+        stepped = workspace.wait(f"the actual {direction} result from the gap", lambda document:
+                                 tile(document)["visible"] and tile(document)["frameId"] is not None
+                                 and not tile(document)["playing"] and not tile(document)["followsSession"]
+                                 and tile(document)["presentedSerial"] > tile(blank)["presentedSerial"])
+        actual = tile(stepped)
+        pixels = workspace.capture(f"gap-step-{direction}", {direction: (actual, set(witness["allVisibleIds"]))})
+        expected = witness[direction]
+        report[direction] = {"blank": tile(blank), "blankImage": str(image), "expected": expected,
+                             "actual": actual, "pixels": pixels}
+        if (actual["frameId"] != expected["frameId"] or actual["frameTimeNs"] != expected["mediaNs"]
+                or actual["requestedTimeNs"] != expected["mediaNs"]
+                or pixels["tiles"][direction]["visibleId"] != expected["visibleId"]):
+            errors.append(f"{direction}: expected indexed frame {expected}, got frameId={actual['frameId']}, "
+                          f"mediaNs={actual['frameTimeNs']}, requestNs={actual['requestedTimeNs']}, "
+                          f"visibleId={pixels['tiles'][direction]['visibleId']}")
+        assert actual["sessionTimeNs"] is None and actual["assetId"] == first["assetId"]
+        for state in (blank, stepped):
+            session = state["cameraPlayer"]["session"]
+            assert session["cursorNs"] == group["cursorNs"] and not session["playing"]
+    write_json(author.editor.work / "gap-step-evidence.json", report)
+    assert not errors, "\n".join(errors)
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("build-dir", "fixtures", "ffmpeg", "ffprobe", "output-dir"):
@@ -268,8 +383,14 @@ def main():
     parser.add_argument("--decoder", choices=("software", "vulkan"), default="software")
     parser.add_argument("--source", choices=("file", "archive", "both"), default="both")
     parser.add_argument("--fixture-only", action="store_true", help="Prepare and independently inspect media without launching the editor")
+    parser.add_argument("--gap-step-only", action="store_true", help="Check native Previous/Next from a blank independent archive gap")
+    parser.add_argument("--archive", type=Path, help="Reuse an independent paused-project archive for --gap-step-only")
     args = parser.parse_args()
-    for name in ("build_dir", "fixtures", "ffmpeg", "ffprobe", "probe_exe"):
+    if args.archive and not args.gap_step_only:
+        parser.error("--archive requires --gap-step-only")
+    if args.gap_step_only and args.fixture_only:
+        parser.error("--gap-step-only cannot be combined with --fixture-only")
+    for name in ("build_dir", "fixtures", "ffmpeg", "ffprobe", "probe_exe", "archive"):
         if getattr(args, name) is not None:
             setattr(args, name, getattr(args, name).resolve(strict=True))
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -277,7 +398,11 @@ def main():
     print(f"Native paused camera project evidence {work}", flush=True)
     report = {"passed": False, "decoder": args.decoder, "sources": {}}
     try:
-        manifest, inputs, fixture = make_fixture(args, work)
+        if args.archive:
+            manifest = json.loads((args.fixtures / "manifest.json").read_bytes())
+            inputs, fixture = {"archive": args.archive}, {}
+        else:
+            manifest, inputs, fixture = make_fixture(args, work)
         report["fixture"] = fixture
         if args.fixture_only:
             report["passed"] = True
@@ -292,6 +417,16 @@ def main():
         flags = ["--hidden", "--validation", "--width", "1720", "--height", "1080", "--msaa", "1",
                  "--no-taa", "--no-bloom", "--no-ddgi", "--render-technique", "deferred-raster",
                  "--model", str(REPO / "models/validation/cornell_box_local_light.gltf")]
+        if args.gap_step_only:
+            witness = archive_gap_witness(args, inputs["archive"])
+            case = report["sources"]["archiveGapSteps"] = {"decoder": args.decoder,
+                                                           "expectedRevision": args.expected_revision}
+            run_editor(probe, work, "gap-steps", env,
+                       [*flags, "--editor-layout", str(work / "gap-layout.ini"),
+                        "--review-recovery-dir", str(work / "gap-recovery")],
+                       lambda author: verify_archive_gap_steps(author, inputs["archive"], witness, case))
+            report["passed"] = True
+            return 0
         for source in (inputs if args.source == "both" else (args.source,)):
             case = report["sources"][source] = {"decoder": args.decoder, "expectedRevision": args.expected_revision}
             project = work / f"paused-{source}.vsrproject"

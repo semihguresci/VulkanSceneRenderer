@@ -136,9 +136,23 @@ class CameraArchivePlayback::Impl {
   void step(bool previous) {
     const std::lock_guard lock(mutex_);
     if (!available()) return;
-    const auto from = desired_ ? desired_ : state_.index;
+    auto from = desired_ ? desired_ : state_.index;
     const auto count = catalog_->tracks()[track_].frameCount;
     if (count == 0) return;
+    if (!following_ && (clock_ || pausedMediaNs_ || state_.availability == Availability::Gap)) {
+      const auto cursor = clock_ ? std::optional{clock_->time()} :
+          pausedMediaNs_ ? pausedMediaNs_ : state_.requestedMediaNs;
+      if (cursor) {
+        const auto sample = catalog_->atMedia(track_, *cursor);
+        if (const auto prior = sample.mediaGapPreviousFrameIndex) {
+          const auto index = previous ? *prior : *prior + 1;
+          if (const auto selected = catalog_->frame(track_, index)) selectFrame(*selected);
+          return;
+        }
+        if (sample.frame && (!from || state_.availability == Availability::Gap))
+          from = sample.frame;
+      }
+    }
     auto index = from ? from->frameIndex : 0;
     if (!from && previous && state_.status == Status::Ended) index = count - 1;
     if (from && previous && index > 0) --index;
