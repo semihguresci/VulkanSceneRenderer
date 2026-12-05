@@ -233,6 +233,7 @@ void drawMapPick(const IfcSiteMapPickUi& pick) {
     ImGui::TextWrapped("%s  %.9g m", pick.elevationQualified ? "Height" : "Working height",
         *pick.elevationMetres);
   }
+  if (!pick.terrainLayerName.empty()) ImGui::TextWrapped("Terrain source  %s", pick.terrainLayerName.c_str());
   if (!pick.imageryStatus.empty()) ImGui::TextWrapped("Imagery  %s", pick.imageryStatus.c_str());
   if (!pick.imageryName.empty()) ImGui::TextWrapped("%s", pick.imageryName.c_str());
   if (pick.imagePixel) ImGui::TextWrapped("Source pixel  col %u, row %u", (*pick.imagePixel)[0], (*pick.imagePixel)[1]);

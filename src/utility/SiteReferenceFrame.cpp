@@ -330,6 +330,11 @@ void ValidateSiteWorkspace(const SiteWorkspace& workspace) {
           !SafeText(selection->featureKey, 2048))
         Invalid("a selected map feature needs its registered vector layer and identifier");
     }
+    if (!selection->terrainLayerKey.empty()) {
+      const auto layer = layers.find(selection->terrainLayerKey);
+      if (layer == layers.end() || !layer->second->terrain)
+        Invalid("a linked terrain map selection needs its registered terrain layer");
+    }
   }
   if (const auto& section = workspace.section) {
     if (!std::isfinite(section->surveyHalfWidthMetres) || section->surveyHalfWidthMetres < 0.0)

@@ -597,6 +597,22 @@ TEST_F(IfcFederationWorkspaceTests, ReopensSavedCaptureViewAfterRelocation) {
   SaveIfcFederationWorkspace(reopenedPath, reopened);
   EXPECT_NE(ReadText(reopenedPath).find("\"version\":7"), std::string::npos);
   EXPECT_EQ(LoadIfcFederationWorkspace(reopenedPath), reopened);
+
+  const auto raster = moved / "models" / "terrain.tif";
+  writeFileAtomically(raster, "terrain revision witness");
+  SiteLayer terrain{.key = "terrain", .kind = SiteLayerKind::Terrain, .path = raster,
+      .fingerprint = FingerprintFileContent(raster), .horizontalReference = frame.horizontalReference,
+      .verticalReference = frame.verticalReference,
+      .terrain = SiteTerrainSettings{.window = {0, 0, 2, 2}, .metresPerElevationUnit = 1,
+          .raster = SiteTerrainRasterMetadata{.width = 2, .height = 2, .tileWidth = 2, .tileHeight = 2,
+              .projectedFromSample = {64131, 1, 0, 63317, 0, -1}}}};
+  terrain.projectFromSource = BuildSiteLayerTransform(frame, terrain);
+  reopened.site->layers.push_back(terrain);
+  reopened.site->mapSelection = SiteMapSelection{.eastNorthMetres = {64131, 63317}, .terrainLayerKey = terrain.key};
+  reopened.captureView = captured.captureView;
+  SaveIfcFederationWorkspace(reopenedPath, reopened);
+  EXPECT_NE(ReadText(reopenedPath).find("\"version\":12"), std::string::npos);
+  EXPECT_EQ(LoadIfcFederationWorkspace(reopenedPath), reopened);
 }
 
 TEST_F(IfcFederationWorkspaceTests, ReopensTerrainCropWithIndependentElevationUnits) {
@@ -665,6 +681,32 @@ TEST_F(IfcFederationWorkspaceTests, ReopensTerrainCropWithIndependentElevationUn
     EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
   }
   EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+
+  captured.site->mapSelection = SiteMapSelection{.eastNorthMetres = {450035.5, 5409987.0}, .terrainLayerKey = "ground"};
+  SaveIfcFederationWorkspace(manifest_, captured);
+  const auto terrainMap = ReadText(manifest_);
+  EXPECT_NE(terrainMap.find("\"version\": 12"), std::string::npos);
+  EXPECT_EQ(terrainMap.find("\"captureView\""), std::string::npos);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+
+  auto missingLayer = captured;
+  missingLayer.site->mapSelection->terrainLayerKey = "missing";
+  EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, missingLayer), std::invalid_argument);
+  EXPECT_EQ(ReadText(manifest_), terrainMap);
+
+  auto emptyLink = terrainMap;
+  const auto selection = emptyLink.find("\"mapSelection\"");
+  ASSERT_NE(selection, std::string::npos);
+  const auto terrainKey = emptyLink.find("\"terrainLayerKey\": \"ground\"", selection);
+  ASSERT_NE(terrainKey, std::string::npos);
+  emptyLink.replace(terrainKey, std::string_view("\"terrainLayerKey\": \"ground\"").size(), "\"terrainLayerKey\": \"\"");
+  writeFileAtomically(manifest_, emptyLink);
+  EXPECT_THROW((void)LoadIfcFederationWorkspace(manifest_), std::invalid_argument);
+
+  captured.site->mapSelection->terrainLayerKey.clear();
+  SaveIfcFederationWorkspace(manifest_, captured);
+  EXPECT_NE(ReadText(manifest_).find("\"version\": 5"), std::string::npos);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
 }
 
 TEST_F(IfcFederationWorkspaceTests, ReopensOrderedSiteMapsAndTypedFeatureSelection) {
@@ -699,6 +741,9 @@ TEST_F(IfcFederationWorkspaceTests, ReopensOrderedSiteMapsAndTypedFeatureSelecti
 
   auto invalid = captured;
   invalid.site->mapSelection->layerKey = "orthophoto";
+  EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
+  invalid = captured;
+  invalid.site->mapSelection->terrainLayerKey = "geology";
   EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
   invalid = captured;
   invalid.site->layers[0].map->opacity = 1.5;

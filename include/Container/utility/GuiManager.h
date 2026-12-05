@@ -1038,6 +1038,7 @@ struct IfcSiteMapPickUi {
   std::optional<double> elevationMetres;
   bool elevationQualified{};
   std::string terrainStatus, imageryStatus;
+  std::string terrainLayerName;
   std::string imageryName, featureName, featureLayer;
   bool regionalGeology{};
   std::optional<std::array<uint32_t, 2>> imagePixel;

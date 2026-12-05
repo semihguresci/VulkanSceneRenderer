@@ -204,7 +204,9 @@ Site Map, is brought into view. The camera keeps its current zoom when it can
 pan to the point at the current depth. A point without a terrain elevation uses
 the site origin height for its hollow viewport marker.
 A terrain pick in the viewport places the map point at the picked easting and
-northing. The point readout shows imagery coverage and elevation separately,
+northing and reports the picked terrain layer's height. Saved workspaces retain
+that layer with the map point. A direct map click samples ground terrain first.
+The point readout shows the terrain source, imagery coverage, and elevation,
 with the source pixel and feature attributes when available. Terrain draping
 uses orthophotos and ordinary vector overlays. Layers marked **Regional geology
 context** appear in the

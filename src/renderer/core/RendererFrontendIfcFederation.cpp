@@ -246,6 +246,19 @@ size_t SiteLayerPosition(const util::SiteWorkspace& site, std::string_view key) 
   return static_cast<size_t>(found - site.layers.begin());
 }
 
+void ClearMissingMapPickLayers(util::SiteWorkspace& site) {
+  if (!site.mapSelection) return;
+  const auto missing = [&](const std::string& key) {
+    return !key.empty() && std::ranges::find(site.layers, key, &util::SiteLayer::key) == site.layers.end();
+  };
+  auto& pick = *site.mapSelection;
+  if (missing(pick.layerKey)) {
+    pick.layerKey.clear();
+    pick.featureKey.clear();
+  }
+  if (missing(pick.terrainLayerKey)) pick.terrainLayerKey.clear();
+}
+
 size_t AvailableTerrainSamples(const util::SiteWorkspace& site, size_t replacing) {
   size_t retained = 0;
   for (size_t index = 0; index < site.layers.size(); ++index) {
@@ -1231,11 +1244,8 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
       if (std::ranges::any_of(site.checks, [&](const auto& check) { return check.layerKey == request.sourceKey; }))
         throw std::runtime_error("Remove the control checks for this site layer first.");
       const bool redraw = (layer.terrain && document.terrainRasters[index]) || layer.map.has_value();
-      if (site.mapSelection && site.mapSelection->layerKey == layer.key) {
-        site.mapSelection->layerKey.clear();
-        site.mapSelection->featureKey.clear();
-      }
       site.layers.erase(site.layers.begin() + index);
+      ClearMissingMapPickLayers(site);
       document.siteLayerDiagnostics.erase(document.siteLayerDiagnostics.begin() + index);
       document.terrainRasters.erase(document.terrainRasters.begin() + index);
       document.mapLayers.erase(document.mapLayers.begin() + index);
@@ -1722,20 +1732,35 @@ ui::IfcSiteMapPickUi ReadSiteMapSelection(const FederationDocument& document, co
                          imageryVisible ? "Outside imagery coverage" : "No visible orthophoto";
 
   bool insideTerrain = false;
-  for (const auto role : {util::SiteTerrainRole::Ground, util::SiteTerrainRole::Surface}) {
-    for (size_t index = 0; index < site.layers.size() && !result.projectMetres; ++index) {
-      const auto& layer = site.layers[index];
-      const auto& raster = document.terrainRasters[index];
-      if (!raster || !layer.terrain || !layer.terrain->visible || layer.terrain->role != role) continue;
-      const auto grid = raster->grid();
-      const double e = en[0] / layer.metresPerUnit, n = en[1] / layer.metresPerUnit;
-      if (const auto sample = geometry::SampleTerrainElevation(grid, e, n)) {
-        const auto project = glm::make_mat4(layer.projectFromSource.data()) * glm::dvec4{e, n, *sample, 1.0};
-        result.projectMetres = SitePointFrom(glm::dvec3(project));
-        result.elevationMetres = util::SiteCoordinates(site.frame, *result.projectMetres)[2];
-        result.elevationQualified = HasQualifiedTerrainHeight(site.frame, layer);
-      } else {
-        insideTerrain |= InsideTerrainCrop(grid, e, n);
+  const auto sampleTerrain = [&](size_t index) {
+    const auto& layer = site.layers[index];
+    const auto& raster = document.terrainRasters[index];
+    if (!raster || !layer.terrain || !layer.terrain->visible) return false;
+    const auto grid = raster->grid();
+    const double e = en[0] / layer.metresPerUnit, n = en[1] / layer.metresPerUnit;
+    if (const auto sample = geometry::SampleTerrainElevation(grid, e, n)) {
+      const auto project = glm::make_mat4(layer.projectFromSource.data()) * glm::dvec4{e, n, *sample, 1.0};
+      result.projectMetres = SitePointFrom(glm::dvec3(project));
+      result.elevationMetres = util::SiteCoordinates(site.frame, *result.projectMetres)[2];
+      result.elevationQualified = HasQualifiedTerrainHeight(site.frame, layer);
+      result.terrainLayerName = layer.name;
+    } else {
+      insideTerrain |= InsideTerrainCrop(grid, e, n);
+    }
+    return true;
+  };
+  if (!selected.terrainLayerKey.empty()) {
+    const auto index = SiteLayerPosition(site, selected.terrainLayerKey);
+    result.terrainLayerName = site.layers[index].name;
+    if (!sampleTerrain(index)) {
+      result.terrainStatus = "Picked terrain layer unavailable";
+      return result;
+    }
+  } else {
+    for (const auto role : {util::SiteTerrainRole::Ground, util::SiteTerrainRole::Surface}) {
+      for (size_t index = 0; index < site.layers.size() && !result.projectMetres; ++index) {
+        const auto& layer = site.layers[index];
+        if (layer.terrain && layer.terrain->role == role) sampleTerrain(index);
       }
     }
   }
@@ -2113,7 +2138,8 @@ void RendererFrontend::clearIfcTerrainPick() {
   if (ifcFederation_) ifcFederation_->terrainPick.reset();
 }
 
-void RendererFrontend::locateIfcSiteMapFromViewport(glm::dvec3 project, uint32_t objectIndex) {
+void RendererFrontend::locateIfcSiteMapFromViewport(glm::dvec3 project, uint32_t objectIndex,
+                                                   std::string_view terrainLayerKey) {
   if (!ifcFederation_ || !ifcFederation_->active.workspace.site) return;
   auto& document = ifcFederation_->active;
   auto& site = *document.workspace.site;
@@ -2127,6 +2153,7 @@ void RendererFrontend::locateIfcSiteMapFromViewport(glm::dvec3 project, uint32_t
   const auto en = util::SiteCoordinates(site.frame, SitePointFrom(project));
   // The map follows an existing 3D pick. Keep its exact location for readouts.
   site.mapSelection = SelectMapLocation(document, {en[0], en[1]}, 0.0);
+  site.mapSelection->terrainLayerKey = terrainLayerKey;
 }
 
 bool RendererFrontend::selectIfcTerrainAtCursor(uint32_t objectIndex, const container::gpu::CameraData& camera,
@@ -2160,7 +2187,7 @@ bool RendererFrontend::selectIfcTerrainAtCursor(uint32_t objectIndex, const cont
   ifcFederation_->terrainPick = ui::IfcTerrainPickUiState{.key = layer.key, .name = layer.name,
       .projectMetres = project, .siteMetres = util::SiteCoordinates(site.frame, project),
       .rawElevation = hit->elevation, .heightVerified = HasQualifiedTerrainHeight(site.frame, layer)};
-  locateIfcSiteMapFromViewport(hit->projectPosition, UINT32_MAX);
+  locateIfcSiteMapFromViewport(hit->projectPosition, UINT32_MAX, key);
   return true;
 }
 
@@ -2634,11 +2661,7 @@ void RendererFrontend::processIfcFederationUi() {
           if (util::NormalizeSiteReference(site.frame.horizontalReference) ==
               util::NormalizeSiteReference(before.frame.horizontalReference)) {
             site.mapSelection = before.mapSelection;
-            if (site.mapSelection && !site.mapSelection->layerKey.empty() &&
-                std::ranges::find(site.layers, site.mapSelection->layerKey, &util::SiteLayer::key) == site.layers.end()) {
-              site.mapSelection->layerKey.clear();
-              site.mapSelection->featureKey.clear();
-            }
+            ClearMissingMapPickLayers(site);
           }
         }
         const bool entering = ifcFederationWorkspaceKey().empty();
