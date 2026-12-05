@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -13,7 +14,7 @@
 namespace container::capture::detail {
 
 class Recipe;
-class BatchWriter;
+class BatchLock;
 
 [[nodiscard]] std::filesystem::path samplePath(const std::filesystem::path& root, std::string_view id);
 [[nodiscard]] std::filesystem::path logPath(const std::filesystem::path& root, std::string_view id);
@@ -38,7 +39,7 @@ class BatchState {
   [[nodiscard]] std::filesystem::path prepareLog(std::string_view id);
   void publishSample(const std::filesystem::path& staging, std::string_view id, const nlohmann::json& receipt);
   void commitSample(const nlohmann::json& receipt);
-  void finish(std::string_view state, nlohmann::json diagnostic = nullptr);
+  void finish(std::string_view state, nlohmann::json diagnostic = nullptr, std::stop_token stop = {});
   [[nodiscard]] bool cancelRequested() const;
 
  private:
@@ -50,7 +51,7 @@ class BatchState {
   nlohmann::json manifest_;
   std::map<std::string, std::pair<std::size_t, std::size_t>, std::less<>> ranges_;
   nlohmann::json progress_;
-  std::unique_ptr<BatchWriter> writer_;
+  std::unique_ptr<BatchLock> writer_;
 };
 
 } // namespace container::capture::detail

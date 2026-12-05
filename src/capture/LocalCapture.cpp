@@ -620,7 +620,7 @@ int runBatch(const fs::path& recipePath, const fs::path& output, const Options& 
         log.clear();
         notify(batch, total, progress);
       }
-      batch.finish("complete");
+      batch.finish("complete", nullptr, stop);
     } catch (const std::exception& error) {
       const auto failure = std::current_exception();
       if (batch.progress()["state"] == "running") {
@@ -637,7 +637,7 @@ int runBatch(const fs::path& recipePath, const fs::path& output, const Options& 
       std::rethrow_exception(failure);
     }
     notify(batch, total, progress);
-    return 0;
+    return batch.progress()["state"] == "cancelled" ? 130 : 0;
   });
 }
 

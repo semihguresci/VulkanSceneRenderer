@@ -7,10 +7,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -156,6 +158,25 @@ def worker_main(mode, gate, args):
     sys.path.insert(0, str(TOOLS))
     import run_sensor_capture_batch as batch
     import run_sensor_capture_recipe as recipe_runner
+
+    if mode == "must-not-render":
+        with patch.object(recipe_runner.subprocess, "run", side_effect=AssertionError("Resume rendered a committed sample")):
+            return batch.main(args)
+    if mode in ("final-marker", "final-signal"):
+        from sensor_capture_batch_state import request_cancel
+        report = batch.report_progress
+
+        def cancel_final(committed):
+            report(committed)
+            if committed.progress["state"] == "running" and committed.progress["completed"] == committed.manifest["sampleCount"]:
+                if mode == "final-marker":
+                    assert request_cancel(committed.root), "The final committed checkpoint refused cancellation"
+                else:
+                    signal.raise_signal(signal.SIGINT)
+
+        with patch.object(recipe_runner.subprocess, "run", side_effect=fake_renderer(None)), \
+                patch.object(batch, "report_progress", side_effect=cancel_final):
+            return batch.main(args)
 
     if mode == "native-gate":
         stage_sample = batch.stage_sample
@@ -333,6 +354,88 @@ def verify_disk_and_crash(work, recipe, renderer, ordered_ids, baseline):
         assert verify_result(output, ordered_ids, renderer) == verify_result(baseline, ordered_ids, renderer), output
 
 
+def verify_final_cancellation(work, renderer, original_recipe):
+    recipe = shutil.copytree(original_recipe.parent, work / "final-recipe") / original_recipe.name
+    document = read_json(recipe)
+    document["sources"] = [source for source in document["sources"] if source["id"] == "part"]
+    document["sources"][0]["sampleCount"] = 1
+    group = document["sources"][0]["group"]
+    document["splits"] = {group: document["splits"][group]}
+    write_json(recipe, document)
+    for mode in ("final-marker", "final-signal"):
+        output = work / mode
+        invoke(work, mode, *batch_args("run", recipe, renderer, output), worker=mode, code=130)
+        status = inspect(work, f"{mode}-status", output)
+        assert (status["progress"]["state"], status["progress"]["completed"],
+                status["progress"]["current"], status["cancelRequested"]) == ("cancelled", 1, None, False), status
+        assert status["samples"][0]["state"] == "complete", status
+        before = verify_result(output, ("part:0",), renderer)
+        sample = output / sample_relative("part:0")
+        times = {path.name: path.stat().st_mtime_ns for path in sample.iterdir()}
+        checkpoint = (output / "progress.json").read_bytes()
+        assert not list(output.glob(".cancel-*")), output
+        invoke(work, f"{mode}-late-cancel", "cancel", output, code=1, error="not running")
+        assert (output / "progress.json").read_bytes() == checkpoint
+        invoke(work, f"{mode}-resume", *batch_args("resume", recipe, renderer, output), worker="must-not-render")
+        assert verify_result(output, ("part:0",), renderer) == before
+        assert {path.name: path.stat().st_mtime_ns for path in sample.iterdir()} == times
+        status = inspect(work, f"{mode}-resumed", output)
+        assert (status["progress"]["state"], status["progress"]["completed"]) == ("complete", 1), status
+        checkpoint = (output / "progress.json").read_bytes()
+        invoke(work, f"{mode}-complete-late-cancel", "cancel", output, code=1, error="not running")
+        assert (output / "progress.json").read_bytes() == checkpoint
+    verify_cancel_control_race(work / "final-marker", recipe, renderer)
+
+
+def verify_cancel_control_race(output, recipe_path, renderer):
+    # Pause a request after it observed a running token but before it acquires
+    # the short native-compatible control lock. Completion/restart must win.
+    sys.path.insert(0, str(TOOLS))
+    import run_sensor_capture_batch as runner
+    import sensor_capture_batch_state as state
+    from sensor_capture_recipe import load_recipe
+
+    manifest = runner.batch_manifest(load_recipe(recipe_path), runner.RendererInputs(renderer))
+    lock = state._control_lock
+    for restart in (False, True):
+        entered, release = threading.Event(), threading.Event()
+        outcome, failures = [], []
+
+        @contextmanager
+        def gated(root):
+            if threading.current_thread() is request:
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("Cancellation control gate was not released")
+            with lock(root):
+                yield
+
+        def cancel():
+            try:
+                outcome.append(state.request_cancel(output))
+            except BaseException as error:
+                failures.append(error)
+
+        request = threading.Thread(target=cancel)
+        with state.open_batch(output, manifest) as batch, patch.object(state, "_control_lock", side_effect=gated):
+            batch.start()
+            token = batch.progress["runToken"]
+            request.start()
+            try:
+                assert entered.wait(10), "Cancellation never reached the control transition"
+                batch.finish("complete")
+                if restart:
+                    batch.start()
+                    assert batch.progress["runToken"] != token
+            finally:
+                release.set()
+                request.join(10)
+            assert not request.is_alive() and not failures, failures
+            assert outcome == [False] and not list(output.glob(".cancel-*")), (restart, outcome)
+            if restart:
+                batch.finish("complete")
+
+
 def verify_cpu(work):
     recipe, sample_recipe = stage_recipe(work / "recipe", multiple_sources=True)
     renderer = work / "renderer" / "fixture.exe"
@@ -354,6 +457,7 @@ def verify_cpu(work):
     ordered_ids = ("adjacent:0", "part:0", "part:1", "separate:0")
     baseline = verify_cancel_and_resume(work, recipe, renderer, ordered_ids)
     verify_disk_and_crash(work, recipe, renderer, ordered_ids, baseline)
+    verify_final_cancellation(work, renderer, recipe)
 
 
 def verify_gpu(work, renderer):
