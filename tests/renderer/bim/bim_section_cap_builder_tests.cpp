@@ -7,6 +7,8 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -114,6 +116,127 @@ bool normalMatchesPlane(const glm::vec3& normal, const glm::vec4& plane) {
   const glm::vec4 normalizedPlane =
       container::renderer::normalizedSectionCapPlane(plane);
   return glm::dot(normal, glm::vec3{normalizedPlane}) > 0.999f;
+}
+
+constexpr uint32_t kTubeObject = 66u;
+constexpr uint32_t kTubeMaterial = 17u;
+constexpr glm::vec4 kHorizontalCut{0.0f, 1.0f, 0.0f, 0.0f};
+constexpr float kCapTolerance = 1.0e-5f;
+constexpr std::array<std::array<float, 2>, 2> kTubeHatchSpans{{
+    {-2.0f, -1.0f}, {1.0f, 2.0f},
+}};
+
+BimSectionCapBuildOptions squareTubeCutOptions() {
+  return {.sectionPlane = kHorizontalCut,
+          .hatchSpacing = 0.5f,
+          .hatchAngleRadians = 0.0f,
+          .capOffset = 0.0f,
+          .sectionMarkersEnabled = false};
+}
+
+std::vector<BimSectionCapTriangle> squareTubeTriangles() {
+  constexpr std::array<glm::vec2, 4> corners{{
+      {-1.0f, -1.0f}, {1.0f, -1.0f}, {1.0f, 1.0f}, {-1.0f, 1.0f},
+  }};
+  const auto point = [&](size_t corner, float halfWidth, float y) {
+    return glm::vec3{halfWidth * corners[corner].x, y,
+                     halfWidth * corners[corner].y};
+  };
+  std::vector<BimSectionCapTriangle> triangles;
+  const auto addQuad = [&](glm::vec3 a, glm::vec3 b, glm::vec3 c, glm::vec3 d) {
+    triangles.push_back({kTubeObject, kTubeMaterial, a, b, c});
+    triangles.push_back({kTubeObject, kTubeMaterial, a, c, d});
+  };
+  for (size_t i = 0; i < corners.size(); ++i) {
+    const size_t j = (i + 1) % corners.size();
+    const auto outerLow = point(i, 2.0f, -1.0f);
+    const auto nextOuterLow = point(j, 2.0f, -1.0f);
+    const auto outerHigh = point(i, 2.0f, 1.0f);
+    const auto nextOuterHigh = point(j, 2.0f, 1.0f);
+    const auto innerLow = point(i, 1.0f, -1.0f);
+    const auto nextInnerLow = point(j, 1.0f, -1.0f);
+    const auto innerHigh = point(i, 1.0f, 1.0f);
+    const auto nextInnerHigh = point(j, 1.0f, 1.0f);
+    addQuad(outerLow, outerHigh, nextOuterHigh, nextOuterLow);
+    addQuad(innerLow, nextInnerLow, nextInnerHigh, innerHigh);
+    addQuad(outerHigh, innerHigh, nextInnerHigh, nextOuterHigh);
+    addQuad(outerLow, nextOuterLow, nextInnerLow, innerLow);
+  }
+  return triangles;
+}
+
+using CapTrianglePositions = std::array<glm::vec3, 3>;
+
+std::vector<CapTrianglePositions> capFillTriangles(
+    const BimSectionCapGeneratedMesh& cap, const glm::vec4& plane) {
+  std::vector<CapTrianglePositions> triangles;
+  for (const auto& command : cap.fillDrawCommands) {
+    for (uint32_t i = 0; i < command.indexCount; i += 3u) {
+      const auto offset = command.firstIndex + i;
+      const auto& a = cap.vertices[cap.indices[offset]];
+      if (normalMatchesPlane(a.normal, plane)) {
+        triangles.push_back({a.position, cap.vertices[cap.indices[offset + 1u]].position,
+                             cap.vertices[cap.indices[offset + 2u]].position});
+      }
+    }
+  }
+  return triangles;
+}
+
+float capFillArea(std::span<const CapTrianglePositions> triangles) {
+  float area = 0.0f;
+  for (const auto& [a, b, c] : triangles) {
+    area += 0.5f * glm::length(glm::cross(b - a, c - a));
+  }
+  return area;
+}
+
+bool horizontalFillContains(std::span<const CapTrianglePositions> triangles,
+                            const glm::vec3& point) {
+  for (const auto& [a, b, c] : triangles) {
+    const float area = glm::cross(b - a, c - a).y;
+    if (std::abs(area) <= kCapTolerance) continue;
+    const float ab = glm::cross(b - a, point - a).y / area;
+    const float bc = glm::cross(c - b, point - b).y / area;
+    const float ca = glm::cross(a - c, point - c).y / area;
+    if (ab >= -kCapTolerance && bc >= -kCapTolerance && ca >= -kCapTolerance)
+      return true;
+  }
+  return false;
+}
+
+void expectHorizontalHatchSpans(const BimSectionCapGeneratedMesh& cap, float x,
+                                std::span<const std::array<float, 2>> expected) {
+  std::vector<std::array<float, 2>> segments;
+  for (const auto& command : cap.hatchDrawCommands) {
+    for (uint32_t i = 0; i < command.indexCount; i += 2u) {
+      const auto offset = command.firstIndex + i;
+      const auto& a = cap.vertices[cap.indices[offset]];
+      const auto& b = cap.vertices[cap.indices[offset + 1u]];
+      if (normalMatchesPlane(a.normal, kHorizontalCut) &&
+          std::abs(a.position.x - x) <= kCapTolerance &&
+          std::abs(b.position.x - x) <= kCapTolerance) {
+        segments.push_back({std::min(a.position.z, b.position.z),
+                            std::max(a.position.z, b.position.z)});
+      }
+    }
+  }
+
+  // Compare visible coverage regardless of how the builder splits a span.
+  std::ranges::sort(segments);
+  std::vector<std::array<float, 2>> spans;
+  for (const auto& segment : segments) {
+    if (spans.empty() || segment[0] > spans.back()[1] + kCapTolerance) {
+      spans.push_back(segment);
+    } else {
+      spans.back()[1] = std::max(spans.back()[1], segment[1]);
+    }
+  }
+  ASSERT_EQ(spans.size(), expected.size());
+  for (size_t i = 0; i < spans.size(); ++i) {
+    EXPECT_NEAR(spans[i][0], expected[i][0], kCapTolerance);
+    EXPECT_NEAR(spans[i][1], expected[i][1], kCapTolerance);
+  }
 }
 
 }  // namespace
@@ -453,6 +576,66 @@ TEST(BimSectionCapBuilderTests,
         sawSectionCap || normalMatchesPlane(vertex.normal, planes.front());
   }
   EXPECT_TRUE(sawSectionCap);
+}
+
+TEST(BimSectionCapBuilderTests,
+     HollowSectionLeavesOpeningUnfilledAndUnhatched) {
+  const auto triangles = squareTubeTriangles();
+  const auto cap = BuildBimSectionCapMesh(triangles, squareTubeCutOptions());
+
+  ASSERT_TRUE(cap.valid());
+  const auto fill = capFillTriangles(cap, kHorizontalCut);
+  EXPECT_NEAR(capFillArea(fill), 12.0f, kCapTolerance);  // 4x4 minus 2x2.
+  EXPECT_FALSE(horizontalFillContains(fill, {0.2f, 0.0f, 0.3f}));
+  EXPECT_TRUE(horizontalFillContains(fill, {1.5f, 0.0f, 0.3f}));
+  expectHorizontalHatchSpans(cap, 0.0f, kTubeHatchSpans);
+}
+
+TEST(BimSectionCapBuilderTests, HollowSectionKeepsDisconnectedIslandInOpening) {
+  auto triangles = squareTubeTriangles();
+  for (auto triangle : cubeTriangles(kTubeObject, kTubeMaterial)) {
+    // The closed cube fixture is wound inward. Reverse it and fit a solid
+    // one-unit square within the two-unit opening of the tube.
+    std::swap(triangle.p1, triangle.p2);
+    constexpr glm::vec3 shrink{0.5f, 1.0f, 0.5f};
+    triangle.p0 *= shrink;
+    triangle.p1 *= shrink;
+    triangle.p2 *= shrink;
+    triangles.push_back(triangle);
+  }
+  const auto cap = BuildBimSectionCapMesh(triangles, squareTubeCutOptions());
+
+  ASSERT_TRUE(cap.valid());
+  const auto fill = capFillTriangles(cap, kHorizontalCut);
+  EXPECT_NEAR(capFillArea(fill), 13.0f, kCapTolerance);  // Tube plus the island.
+  EXPECT_TRUE(horizontalFillContains(fill, {0.2f, 0.0f, 0.3f}));
+  EXPECT_FALSE(horizontalFillContains(fill, {0.75f, 0.0f, 0.3f}));
+  constexpr std::array<std::array<float, 2>, 3> spans{{
+      {-2.0f, -1.0f}, {-0.5f, 0.5f}, {1.0f, 2.0f},
+  }};
+  expectHorizontalHatchSpans(cap, 0.0f, spans);
+}
+
+TEST(BimSectionCapBuilderTests, HollowSectionPreservesOpeningAcrossOrthogonalClip) {
+  const auto triangles = squareTubeTriangles();
+  auto options = squareTubeCutOptions();
+  constexpr glm::vec4 sideCut{1.0f, 0.0f, 0.0f, 0.0f};
+  ASSERT_TRUE(appendBimSectionCapClipPlane(options, kHorizontalCut));
+  ASSERT_TRUE(appendBimSectionCapClipPlane(options, sideCut));
+  const auto cap = BuildBimSectionCapMesh(triangles, options);
+
+  ASSERT_TRUE(cap.valid());
+  const auto horizontal = capFillTriangles(cap, kHorizontalCut);
+  const auto vertical = capFillTriangles(cap, sideCut);
+  EXPECT_NEAR(capFillArea(horizontal), 6.0f, kCapTolerance);  // Half of the tube.
+  EXPECT_NEAR(capFillArea(vertical), 2.0f, kCapTolerance);  // Two one-unit strips.
+  EXPECT_FALSE(horizontalFillContains(horizontal, {0.2f, 0.0f, 0.3f}));
+  EXPECT_TRUE(horizontalFillContains(horizontal, {1.5f, 0.0f, 0.3f}));
+  expectHorizontalHatchSpans(cap, 0.5f, kTubeHatchSpans);
+  for (const auto& vertex : cap.vertices) {
+    EXPECT_GE(vertex.position.x, -kCapTolerance);
+    EXPECT_GE(vertex.position.y, -kCapTolerance);
+  }
 }
 
 TEST(BimSectionCapBuilderTests,

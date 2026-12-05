@@ -1469,6 +1469,14 @@ set_tests_properties(bim_section_cap_visibility_gpu_regression PROPERTIES
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300
     LABELS "bim;requires-vulkan;requires-display;visual-regression")
 
+add_test(NAME bim_section_cap_openings_gpu_regression
+    COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/bim_section_cap_openings_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+            --output "${TEST_RESULTS_DIR}/bim-section-cap-openings")
+set_tests_properties(bim_section_cap_openings_gpu_regression PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 300
+    LABELS "bim;requires-vulkan;requires-display;visual-regression")
+
 add_test(NAME bim_technical_transparency_gpu_regression
     COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/bim_technical_transparency_runtime_regression.py"
             --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
@@ -2885,7 +2893,7 @@ add_custom_test(bcf_viewpoint_tests
 
 add_custom_test(rendering_convention_tests
     ${TEST_VALIDATION_DIR}/rendering_convention_tests.cpp  ""  ${TEST_RESULTS_DIR}
-    Dep_Math Dep_VulkanCore Dep_SceneIO
+    Dep_Math Dep_VulkanCore Dep_SceneIO VulkanSceneRenderer_bim_ui_support
 )
 target_sources(rendering_convention_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/renderer/bim/BimSectionCapBuilder.cpp
@@ -3651,7 +3659,7 @@ target_compile_definitions(technique_debug_model_tests PRIVATE
 
 add_custom_test(bim_section_cap_tests
     ${TEST_RENDERER_BIM_DIR}/bim_section_cap_tests.cpp  ""  ${TEST_RESULTS_DIR}
-    Dep_Math
+    Dep_Math Dep_VulkanCore Dep_SceneIO VulkanSceneRenderer_bim_ui_support
 )
 target_sources(bim_section_cap_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/renderer/bim/BimSectionCapBuilder.cpp
@@ -3659,7 +3667,7 @@ target_sources(bim_section_cap_tests PRIVATE
 
 add_custom_test(bim_section_cap_builder_tests
     ${TEST_RENDERER_BIM_DIR}/bim_section_cap_builder_tests.cpp  ""  ${TEST_RESULTS_DIR}
-    Dep_Math
+    Dep_Math Dep_VulkanCore Dep_SceneIO VulkanSceneRenderer_bim_ui_support
 )
 target_sources(bim_section_cap_builder_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/renderer/bim/BimSectionCapBuilder.cpp

@@ -1,5 +1,6 @@
 #include "Container/renderer/bim/BimSectionCapBuilder.h"
 #include "BimSectionIntersection.h"
+#include "Container/renderer/bim/MeasurementPlanarArea.h"
 
 #include <glm/common.hpp>
 #include <glm/geometric.hpp>
@@ -7,8 +8,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <map>
+#include <utility>
 
 namespace container::renderer {
 
@@ -149,6 +152,7 @@ bool appendBimSectionCapClipPlane(BimSectionCapBuildOptions& options,
     if (polygon.empty()) {
       return clipped;
     }
+    clipped.reserve(polygon.size() + 1u);
 
     auto appendPoint = [&](const glm::vec3& point) {
       if (clipped.empty() ||
@@ -158,25 +162,30 @@ bool appendBimSectionCapClipPlane(BimSectionCapBuildOptions& options,
       }
     };
 
+    const auto distance = [&](const glm::vec3& point) {
+      const float value = signedDistanceToPlane(plane, point);
+      return std::abs(value) <= kDistanceEpsilon ? 0.0f : value;
+    };
     glm::vec3 previous = polygon.back();
-    float previousDistance = signedDistanceToPlane(plane, previous);
-    bool previousInside = previousDistance >= -kDistanceEpsilon;
+    float previousDistance = distance(previous);
     for (const glm::vec3& current : polygon) {
-      const float currentDistance = signedDistanceToPlane(plane, current);
-      const bool currentInside = currentDistance >= -kDistanceEpsilon;
+      const float currentDistance = distance(current);
+      const bool previousInside = previousDistance >= 0.0f;
+      const bool currentInside = currentDistance >= 0.0f;
       if (previousInside != currentInside) {
-        const float denominator = previousDistance - currentDistance;
-        if (std::abs(denominator) > kDistanceEpsilon) {
-          const float t = previousDistance / denominator;
-          appendPoint(previous + (current - previous) * t);
-        }
+        // Interpolate from the inside endpoint on both sides of a shared edge.
+        const auto& inside = previousInside ? previous : current;
+        const auto& outside = previousInside ? current : previous;
+        const float insideDistance = previousInside ? previousDistance : currentDistance;
+        const float outsideDistance = previousInside ? currentDistance : previousDistance;
+        appendPoint(inside + (outside - inside) *
+                                 (insideDistance / (insideDistance - outsideDistance)));
       }
       if (currentInside) {
         appendPoint(current);
       }
       previous = current;
       previousDistance = currentDistance;
-      previousInside = currentInside;
     }
     if (clipped.size() > 1u &&
         glm::dot(clipped.front() - clipped.back(),
@@ -190,12 +199,13 @@ bool appendBimSectionCapClipPlane(BimSectionCapBuildOptions& options,
        ++capPlaneIndex) {
     const glm::vec4 plane = clipPlanes[capPlaneIndex];
     const glm::vec3 normal{plane};
-    const glm::vec3 basisSeed =
-        std::abs(normal.y) < 0.9f ? glm::vec3{0.0f, 1.0f, 0.0f}
-                                  : glm::vec3{1.0f, 0.0f, 0.0f};
-    const glm::vec3 axisU = glm::normalize(glm::cross(basisSeed, normal));
-    const glm::vec3 axisV = glm::normalize(glm::cross(normal, axisU));
-    const glm::vec3 planeOrigin = -plane.w * normal;
+    const glm::dvec3 planeNormal{normal};
+    const glm::dvec3 basisSeed = std::abs(planeNormal.y) < 0.9
+        ? glm::dvec3{0.0, 1.0, 0.0} : glm::dvec3{1.0, 0.0, 0.0};
+    const glm::dvec3 u = glm::normalize(glm::cross(basisSeed, planeNormal));
+    const glm::dvec3 v = glm::normalize(glm::cross(planeNormal, u));
+    const glm::dvec3 origin =
+        planeNormal * (-static_cast<double>(plane.w) / glm::dot(planeNormal, planeNormal));
 
     std::vector<Segment> segments;
     segments.reserve(triangles.size());
@@ -231,9 +241,8 @@ bool appendBimSectionCapClipPlane(BimSectionCapBuildOptions& options,
           .push_back(segment);
     }
 
-    auto addVertex = [&](uint32_t objectIndex, const glm::vec3& position,
+    auto addVertex = [&](const glm::vec3& position,
                          const glm::vec3& color) -> uint32_t {
-      (void)objectIndex;
       container::geometry::Vertex vertex{};
       vertex.position = position + normal * options.capOffset;
       vertex.normal = normal;
@@ -245,19 +254,20 @@ bool appendBimSectionCapClipPlane(BimSectionCapBuildOptions& options,
     };
 
     auto toPlane2 = [&](const glm::vec3& point) {
-      const glm::vec3 relative = point - planeOrigin;
-      return glm::vec2{glm::dot(relative, axisU), glm::dot(relative, axisV)};
+      const glm::dvec3 relative = glm::dvec3{point} - origin;
+      return glm::dvec2{glm::dot(relative, u), glm::dot(relative, v)};
     };
-    auto toPlane3 = [&](const glm::vec2& point) {
-      return planeOrigin + axisU * point.x + axisV * point.y;
+    auto toPlane3 = [&](const glm::dvec2& point) {
+      return glm::vec3{origin + u * point.x + v * point.y};
     };
 
+    using FillTriangle = std::array<glm::vec3, 3>;
     bool hasMarkerExtents = false;
-    glm::vec2 markerMin{std::numeric_limits<float>::max()};
-    glm::vec2 markerMax{std::numeric_limits<float>::lowest()};
-    auto expandMarkerExtents = [&](const std::vector<glm::vec3>& polygon) {
-      for (const glm::vec3& point : polygon) {
-        const glm::vec2 planePoint = toPlane2(point);
+    glm::dvec2 markerMin{std::numeric_limits<double>::max()};
+    glm::dvec2 markerMax{std::numeric_limits<double>::lowest()};
+    auto expandMarkerExtents = [&](const FillTriangle& triangle) {
+      for (const glm::vec3& point : triangle) {
+        const glm::dvec2 planePoint = toPlane2(point);
         markerMin = glm::min(markerMin, planePoint);
         markerMax = glm::max(markerMax, planePoint);
         hasMarkerExtents = true;
@@ -269,10 +279,10 @@ bool appendBimSectionCapClipPlane(BimSectionCapBuildOptions& options,
           !std::isfinite(markerMax.x) || !std::isfinite(markerMax.y)) {
         return;
       }
-      const glm::vec2 extent = markerMax - markerMin;
-      const float markerPadding =
-          std::max({0.25f, extent.x * 0.2f, extent.y * 0.2f});
-      const float markerV = markerMax.y + markerPadding;
+      const glm::dvec2 extent = markerMax - markerMin;
+      const double markerPadding =
+          std::max({0.25, extent.x * 0.2, extent.y * 0.2});
+      const double markerV = markerMax.y + markerPadding;
       mesh.sectionMarkerLines.push_back(BimSectionMarkerLine{
           .a = toPlane3({markerMin.x - markerPadding, markerV}),
           .b = toPlane3({markerMax.x + markerPadding, markerV}),
@@ -288,88 +298,92 @@ bool appendBimSectionCapClipPlane(BimSectionCapBuildOptions& options,
       });
     };
 
-    auto appendHatchesForPolygon =
-        [&](uint32_t objectIndex, const std::vector<glm::vec3>& polygon,
-            const BimSectionCapDrawStyle& style, float angle) {
-          if (polygon.size() < 3u) {
+    auto appendHatchesForTriangles =
+        [&](std::span<const FillTriangle> triangles,
+            const BimSectionCapDrawStyle& style, double angle) {
+          const glm::dvec2 direction{std::cos(angle), std::sin(angle)};
+          const glm::dvec2 lineNormal{-direction.y, direction.x};
+          struct HatchTriangle {
+            std::array<glm::dvec2, 3> points;
+            double minOffset;
+            double maxOffset;
+          };
+          std::vector<HatchTriangle> projected;
+          projected.reserve(triangles.size());
+          double minOffset = std::numeric_limits<double>::infinity();
+          double maxOffset = -minOffset;
+          for (const FillTriangle& triangle : triangles) {
+            HatchTriangle hatch{};
+            for (size_t i = 0; i < triangle.size(); ++i) {
+              const auto point = toPlane2(triangle[i]);
+              hatch.points[i] = {glm::dot(direction, point), glm::dot(lineNormal, point)};
+            }
+            const auto [low, high] = std::ranges::minmax_element(
+                hatch.points, {}, [](const glm::dvec2& point) { return point.y; });
+            hatch.minOffset = low->y;
+            hatch.maxOffset = high->y;
+            minOffset = std::min(minOffset, hatch.minOffset);
+            maxOffset = std::max(maxOffset, hatch.maxOffset);
+            projected.push_back(hatch);
+          }
+
+          const double spacing = style.hatchSpacing;
+          const double firstLine = std::ceil(minOffset / spacing);
+          const double lastLine = std::floor(maxOffset / spacing);
+          constexpr double lineLimit = 0x1p63;
+          if (!std::isfinite(firstLine) || !std::isfinite(lastLine) ||
+              firstLine < -lineLimit || lastLine >= lineLimit || firstLine > lastLine) {
             return;
           }
-          std::vector<glm::vec2> p;
-          p.reserve(polygon.size());
-          for (const glm::vec3& point : polygon) {
-            p.push_back(toPlane2(point));
-          }
-          const float spacing = style.hatchSpacing;
-          const glm::vec2 direction{std::cos(angle), std::sin(angle)};
-          const glm::vec2 lineNormal{-direction.y, direction.x};
-          std::vector<float> offsets;
-          offsets.reserve(p.size());
-          for (const glm::vec2& point : p) {
-            offsets.push_back(glm::dot(lineNormal, point));
-          }
-          const auto [minIt, maxIt] =
-              std::ranges::minmax_element(offsets);
-          const float minOffset = *minIt;
-          const float maxOffset = *maxIt;
-          const int64_t firstLine =
-              static_cast<int64_t>(std::ceil(minOffset / spacing));
-          const int64_t lastLine =
-              static_cast<int64_t>(std::floor(maxOffset / spacing));
-          for (int64_t line = firstLine; line <= lastLine; ++line) {
-            const float offset = static_cast<float>(line) * spacing;
-            std::vector<glm::vec2> intersections;
-            intersections.reserve(p.size());
-            for (uint32_t edge = 0; edge < p.size(); ++edge) {
-              const uint32_t next = (edge + 1u) %
-                                    static_cast<uint32_t>(p.size());
-              const float d0 = offsets[edge] - offset;
-              const float d1 = offsets[next] - offset;
-              if (std::abs(d0) <= kDistanceEpsilon &&
-                  std::abs(d1) <= kDistanceEpsilon) {
+
+          std::vector<std::pair<double, double>> intervals;
+          intervals.reserve(projected.size());
+          for (int64_t line = static_cast<int64_t>(firstLine);
+               line <= static_cast<int64_t>(lastLine); ++line) {
+            const double offset = static_cast<double>(line) * spacing;
+            intervals.clear();
+            for (const HatchTriangle& triangle : projected) {
+              if (offset < triangle.minOffset || offset > triangle.maxOffset) {
                 continue;
               }
-              if ((d0 < -kDistanceEpsilon && d1 < -kDistanceEpsilon) ||
-                  (d0 > kDistanceEpsilon && d1 > kDistanceEpsilon)) {
-                continue;
+              double begin = std::numeric_limits<double>::infinity();
+              double end = -begin;
+              for (size_t i = 0; i < triangle.points.size(); ++i) {
+                const auto& a = triangle.points[i];
+                const auto& b = triangle.points[(i + 1u) % triangle.points.size()];
+                const auto& low = a.y < b.y ? a : b;
+                const auto& high = a.y < b.y ? b : a;
+                if (low.y == high.y || offset < low.y || offset > high.y) {
+                  continue;
+                }
+                const double hit = std::lerp(low.x, high.x, (offset - low.y) / (high.y - low.y));
+                begin = std::min(begin, hit);
+                end = std::max(end, hit);
               }
-              const float denominator = d0 - d1;
-              if (std::abs(denominator) <= kDistanceEpsilon) {
-                continue;
+              if (begin < end) {
+                intervals.emplace_back(begin, end);
               }
-              const float t = std::clamp(d0 / denominator, 0.0f, 1.0f);
-              const glm::vec2 point = p[edge] + (p[next] - p[edge]) * t;
-              bool duplicate = false;
-              for (const glm::vec2& existing : intersections) {
-                if (glm::dot(existing - point, existing - point) <=
-                    kPointMergeEpsilon2) {
-                  duplicate = true;
+            }
+            // Join intervals across triangulation edges while leaving voids open.
+            std::ranges::sort(intervals);
+            for (size_t i = 0u; i < intervals.size();) {
+              auto [begin, end] = intervals[i++];
+              while (i < intervals.size()) {
+                const auto [nextBegin, nextEnd] = intervals[i];
+                const double rounding = 8.0 * std::numeric_limits<double>::epsilon() *
+                                        std::max(std::abs(end), std::abs(nextBegin));
+                if (nextBegin - end > rounding) {
                   break;
                 }
+                end = std::max(end, nextEnd);
+                ++i;
               }
-              if (!duplicate) {
-                intersections.push_back(point);
+              const glm::vec3 h0 = toPlane3(direction * begin + lineNormal * offset);
+              const glm::vec3 h1 = toPlane3(direction * end + lineNormal * offset);
+              if (glm::dot(h0 - h1, h0 - h1) > kMinSegmentLength2) {
+                mesh.indices.push_back(addVertex(h0, style.hatchColor));
+                mesh.indices.push_back(addVertex(h1, style.hatchColor));
               }
-            }
-            if (intersections.size() < 2u) {
-              continue;
-            }
-            std::ranges::sort(intersections, [&](const glm::vec2& lhs,
-                                                 const glm::vec2& rhs) {
-              return glm::dot(direction, lhs) < glm::dot(direction, rhs);
-            });
-            for (size_t intersectionIndex = 0u;
-                 intersectionIndex + 1u < intersections.size();
-                 intersectionIndex += 2u) {
-              const glm::vec3 h0 = toPlane3(intersections[intersectionIndex]);
-              const glm::vec3 h1 =
-                  toPlane3(intersections[intersectionIndex + 1u]);
-              if (glm::dot(h0 - h1, h0 - h1) <= kMinSegmentLength2) {
-                continue;
-              }
-              const uint32_t i0 = addVertex(objectIndex, h0, style.hatchColor);
-              const uint32_t i1 = addVertex(objectIndex, h1, style.hatchColor);
-              mesh.indices.push_back(i0);
-              mesh.indices.push_back(i1);
             }
           }
         };
@@ -484,228 +498,137 @@ bool appendBimSectionCapClipPlane(BimSectionCapBuildOptions& options,
           return loops;
         };
 
-    auto polygonArea2 = [&](const std::vector<glm::vec3>& polygon) {
-      if (polygon.size() < 3u) {
-        return 0.0f;
-      }
-      float area = 0.0f;
-      for (size_t i = 0; i < polygon.size(); ++i) {
-        const glm::vec2 a = toPlane2(polygon[i]);
-        const glm::vec2 b = toPlane2(polygon[(i + 1u) % polygon.size()]);
-        area += a.x * b.y - b.x * a.y;
-      }
-      return area;
+    struct Contour {
+      std::vector<glm::dvec3> points;
+      glm::dvec2 min{std::numeric_limits<double>::infinity()};
+      glm::dvec2 max{-std::numeric_limits<double>::infinity()};
+      double area{};
+      size_t parent{std::numeric_limits<size_t>::max()};
+      bool hole{false};
     };
 
-    auto pointInTriangle2 = [&](const glm::vec2& point, const glm::vec2& a,
-                                const glm::vec2& b, const glm::vec2& c) {
-      const auto sign = [](const glm::vec2& p0, const glm::vec2& p1,
-                           const glm::vec2& p2) {
-        return (p0.x - p2.x) * (p1.y - p2.y) -
-               (p1.x - p2.x) * (p0.y - p2.y);
-      };
-      const float d0 = sign(point, a, b);
-      const float d1 = sign(point, b, c);
-      const float d2 = sign(point, c, a);
-      const bool hasNegative = d0 < -kDistanceEpsilon ||
-                               d1 < -kDistanceEpsilon ||
-                               d2 < -kDistanceEpsilon;
-      const bool hasPositive = d0 > kDistanceEpsilon ||
-                               d1 > kDistanceEpsilon ||
-                               d2 > kDistanceEpsilon;
-      return !(hasNegative && hasPositive);
-    };
-
-    auto pointInPolygon2 = [&](const glm::vec2& point,
-                               const std::vector<glm::vec3>& polygon) {
+    auto containsPoint = [&](const Contour& contour, const glm::dvec2& point) {
       bool inside = false;
-      for (size_t i = 0, j = polygon.size() - 1u; i < polygon.size(); j = i++) {
-        const glm::vec2 a = toPlane2(polygon[i]);
-        const glm::vec2 b = toPlane2(polygon[j]);
-        const float denominator = b.y - a.y;
-        if (std::abs(denominator) <= kDistanceEpsilon) {
-          continue;
+      auto previous = glm::dvec2{contour.points.back()};
+      for (const auto& vertex : contour.points) {
+        const auto current = glm::dvec2{vertex};
+        const auto edge = current - previous;
+        const auto delta = point - previous;
+        const double edgeLength = glm::length(edge);
+        const double cross = edge.x * delta.y - edge.y * delta.x;
+        const double along = glm::dot(delta, edge);
+        const double tolerance = kDistanceEpsilon * edgeLength;
+        if (edgeLength > 0.0 && std::abs(cross) <= tolerance &&
+            along >= -tolerance && along <= edgeLength * edgeLength + tolerance) {
+          return true;
         }
-        const bool intersects =
-            ((a.y > point.y) != (b.y > point.y)) &&
-            (point.x < (b.x - a.x) * (point.y - a.y) / denominator + a.x);
-        if (intersects) {
+        if ((current.y > point.y) != (previous.y > point.y) &&
+            point.x < std::lerp(previous.x, current.x, (point.y - previous.y) / edge.y)) {
           inside = !inside;
         }
+        previous = current;
       }
       return inside;
-    };
-
-    auto triangulatePolygon = [&](std::vector<glm::vec3> polygon) {
-      std::vector<std::array<glm::vec3, 3>> trianglesOut;
-      if (polygon.size() < 3u ||
-          std::abs(polygonArea2(polygon)) <= kDistanceEpsilon) {
-        return trianglesOut;
-      }
-
-      if (polygonArea2(polygon) < 0.0f) {
-        std::ranges::reverse(polygon);
-      }
-
-      std::vector<uint32_t> remaining;
-      remaining.reserve(polygon.size());
-      for (uint32_t index = 0; index < polygon.size(); ++index) {
-        remaining.push_back(index);
-      }
-
-      const auto cross2 = [&](uint32_t ia, uint32_t ib, uint32_t ic) {
-        const glm::vec2 a = toPlane2(polygon[ia]);
-        const glm::vec2 b = toPlane2(polygon[ib]);
-        const glm::vec2 c = toPlane2(polygon[ic]);
-        return (b.x - a.x) * (c.y - a.y) -
-               (b.y - a.y) * (c.x - a.x);
-      };
-
-      size_t guard = polygon.size() * polygon.size();
-      while (remaining.size() > 3u && guard-- > 0u) {
-        bool clippedEar = false;
-        for (size_t i = 0; i < remaining.size(); ++i) {
-          const uint32_t ia =
-              remaining[(i + remaining.size() - 1u) % remaining.size()];
-          const uint32_t ib = remaining[i];
-          const uint32_t ic = remaining[(i + 1u) % remaining.size()];
-          if (cross2(ia, ib, ic) <= kDistanceEpsilon) {
-            continue;
-          }
-
-          const glm::vec2 a = toPlane2(polygon[ia]);
-          const glm::vec2 b = toPlane2(polygon[ib]);
-          const glm::vec2 c = toPlane2(polygon[ic]);
-          bool containsOtherPoint = false;
-          for (uint32_t candidate : remaining) {
-            if (candidate == ia || candidate == ib || candidate == ic) {
-              continue;
-            }
-            if (pointInTriangle2(toPlane2(polygon[candidate]), a, b, c)) {
-              containsOtherPoint = true;
-              break;
-            }
-          }
-          if (containsOtherPoint) {
-            continue;
-          }
-
-          trianglesOut.push_back({polygon[ia], polygon[ib], polygon[ic]});
-          remaining.erase(remaining.begin() +
-                          static_cast<std::ptrdiff_t>(i));
-          clippedEar = true;
-          break;
-        }
-
-        if (!clippedEar) {
-          trianglesOut.clear();
-          break;
-        }
-      }
-
-      if (remaining.size() == 3u) {
-        trianglesOut.push_back({polygon[remaining[0]], polygon[remaining[1]],
-                                polygon[remaining[2]]});
-      } else if (trianglesOut.empty()) {
-        for (size_t i = 1; i + 1u < polygon.size(); ++i) {
-          trianglesOut.push_back({polygon[0], polygon[i], polygon[i + 1u]});
-        }
-      }
-      return trianglesOut;
     };
 
     for (const auto& [surfaceKey, objectSegments] : segmentsBySurface) {
       const uint32_t objectIndex = surfaceKey.objectIndex;
       const BimSectionCapDrawStyle drawStyle =
           resolveStyle(objectIndex, surfaceKey.materialIndex);
-      std::vector<std::vector<glm::vec3>> polygons =
-          reconstructSegmentLoops(objectSegments);
-      if (polygons.empty()) {
-        continue;
+      std::vector<Contour> contours;
+      for (const auto& loop : reconstructSegmentLoops(objectSegments)) {
+        Contour contour;
+        contour.points.reserve(loop.size());
+        for (const auto& vertex : loop) {
+          const glm::dvec2 point = toPlane2(vertex);
+          contour.points.emplace_back(point, 0.0);
+          contour.min = glm::min(contour.min, point);
+          contour.max = glm::max(contour.max, point);
+        }
+        const glm::dvec2 first{contour.points.front()};
+        for (size_t i = 1u; i + 1u < contour.points.size(); ++i) {
+          const auto a = glm::dvec2{contour.points[i]} - first;
+          const auto b = glm::dvec2{contour.points[i + 1u]} - first;
+          contour.area += a.x * b.y - a.y * b.x;
+        }
+        contour.area = std::abs(contour.area);
+        if (std::isfinite(contour.area) && contour.area > 0.0) {
+          contours.push_back(std::move(contour));
+        }
       }
 
-      std::vector<std::vector<glm::vec3>> clippedPolygons;
-      clippedPolygons.reserve(polygons.size());
-      for (std::vector<glm::vec3> polygon : polygons) {
-        for (uint32_t clipIndex = 0; clipIndex < clipPlaneCount; ++clipIndex) {
-          if (clipIndex == capPlaneIndex) {
-            continue;
-          }
-          polygon = clipPolygonToPlane(polygon, clipPlanes[clipIndex]);
-          if (polygon.size() < 3u) {
+      // Determine nesting before clipping, which can open a hole at the cut edge.
+      std::ranges::stable_sort(contours, std::greater{}, &Contour::area);
+      for (size_t i = 1u; i < contours.size(); ++i) {
+        auto& loop = contours[i];
+        for (size_t j = i; j-- > 0u;) {
+          const auto& parent = contours[j];
+          if (parent.area > loop.area &&
+              glm::all(glm::lessThanEqual(parent.min, loop.min)) &&
+              glm::all(glm::greaterThanEqual(parent.max, loop.max)) &&
+              containsPoint(parent, glm::dvec2{loop.points.front()})) {
+            loop.parent = j;
+            loop.hole = !parent.hole;
             break;
           }
-        }
-        if (polygon.size() >= 3u &&
-            std::abs(polygonArea2(polygon)) > kDistanceEpsilon) {
-          clippedPolygons.push_back(std::move(polygon));
         }
       }
 
       const uint32_t fillFirstIndex = static_cast<uint32_t>(std::min<size_t>(
           mesh.indices.size(), std::numeric_limits<uint32_t>::max()));
-      std::vector<std::vector<glm::vec3>> hatchPolygons;
-      hatchPolygons.reserve(clippedPolygons.size());
-      for (size_t polygonIndex = 0; polygonIndex < clippedPolygons.size();
-           ++polygonIndex) {
-        const std::vector<glm::vec3>& polygon = clippedPolygons[polygonIndex];
-        glm::vec2 centroid{0.0f};
-        for (const glm::vec3& point : polygon) {
-          centroid += toPlane2(point);
-        }
-        centroid /= static_cast<float>(polygon.size());
-
-        bool nestedHole = false;
-        const float polygonArea = std::abs(polygonArea2(polygon));
-        for (size_t otherIndex = 0; otherIndex < clippedPolygons.size();
-             ++otherIndex) {
-          if (otherIndex == polygonIndex) {
-            continue;
-          }
-          const std::vector<glm::vec3>& other = clippedPolygons[otherIndex];
-          if (std::abs(polygonArea2(other)) <= polygonArea) {
-            continue;
-          }
-          if (pointInPolygon2(centroid, other)) {
-            nestedHole = true;
-            break;
-          }
-        }
-        if (nestedHole) {
+      std::vector<std::vector<FillTriangle>> hatchRegions;
+      for (size_t i = 0u; i < contours.size(); ++i) {
+        if (contours[i].hole) {
           continue;
         }
-        hatchPolygons.push_back(polygon);
-
-        const std::vector<std::array<glm::vec3, 3>> polygonTriangles =
-            triangulatePolygon(polygon);
-        for (const std::array<glm::vec3, 3>& triangle : polygonTriangles) {
-          if (glm::dot(triangle[0] - triangle[1],
-                       triangle[0] - triangle[1]) <=
-                  kMinSegmentLength2 ||
-              glm::dot(triangle[0] - triangle[2],
-                       triangle[0] - triangle[2]) <= kMinSegmentLength2 ||
-              glm::dot(triangle[1] - triangle[2],
-                       triangle[1] - triangle[2]) <=
-                  kMinSegmentLength2) {
-            continue;
+        std::vector<std::span<const glm::dvec3>> rings{contours[i].points};
+        for (size_t j = i + 1u; j < contours.size(); ++j) {
+          if (contours[j].parent == i) {
+            rings.emplace_back(contours[j].points);
           }
-          const uint32_t i0 =
-              addVertex(objectIndex, triangle[0], drawStyle.fillColor);
-          const uint32_t i1 =
-              addVertex(objectIndex, triangle[1], drawStyle.fillColor);
-          const uint32_t i2 =
-              addVertex(objectIndex, triangle[2], drawStyle.fillColor);
-          mesh.indices.push_back(i0);
-          mesh.indices.push_back(i1);
-          mesh.indices.push_back(i2);
+        }
+
+        const auto area = CalculateMeasurementPlanarArea(rings, MeasurementAreaPlane::XY);
+        if (area.error != PlanarAreaError::None) {
+          continue;
+        }
+        auto& retained = hatchRegions.emplace_back();
+        std::vector<glm::vec3> polygon;
+        for (const auto& triangle : area.fillTriangles) {
+          polygon.assign({toPlane3(glm::dvec2{triangle[0]}),
+                          toPlane3(glm::dvec2{triangle[1]}),
+                          toPlane3(glm::dvec2{triangle[2]})});
+          for (uint32_t clipIndex = 0u;
+               clipIndex < clipPlaneCount && polygon.size() >= 3u; ++clipIndex) {
+            if (clipIndex != capPlaneIndex) {
+              polygon = clipPolygonToPlane(polygon, clipPlanes[clipIndex]);
+            }
+          }
+          // Clipping a triangle against halfplanes leaves a convex polygon.
+          for (size_t j = 1u; j + 1u < polygon.size(); ++j) {
+            const FillTriangle clipped{polygon.front(), polygon[j], polygon[j + 1u]};
+            const glm::vec3 a = clipped[1] - clipped[0];
+            const glm::vec3 b = clipped[2] - clipped[0];
+            const glm::vec3 c = clipped[2] - clipped[1];
+            if (glm::dot(a, a) <= kMinSegmentLength2 ||
+                glm::dot(b, b) <= kMinSegmentLength2 ||
+                glm::dot(c, c) <= kMinSegmentLength2 ||
+                glm::dot(glm::cross(a, b), normal) <= 0.0f) {
+              continue;
+            }
+
+            for (const auto& point : clipped) {
+              mesh.indices.push_back(addVertex(point, drawStyle.fillColor));
+            }
+            expandMarkerExtents(clipped);
+            retained.push_back(clipped);
+          }
         }
       }
+
       const uint32_t fillIndexCount =
           static_cast<uint32_t>(mesh.indices.size() - fillFirstIndex);
       if (fillIndexCount > 0u) {
-        for (const std::vector<glm::vec3>& polygon : hatchPolygons) {
-          expandMarkerExtents(polygon);
-        }
         mesh.fillDrawCommands.push_back(DrawCommand{
             .objectIndex = objectIndex,
             .firstIndex = fillFirstIndex,
@@ -717,13 +640,11 @@ bool appendBimSectionCapClipPlane(BimSectionCapBuildOptions& options,
 
       const uint32_t hatchFirstIndex = static_cast<uint32_t>(std::min<size_t>(
           mesh.indices.size(), std::numeric_limits<uint32_t>::max()));
-      for (const std::vector<glm::vec3>& polygon : hatchPolygons) {
-        appendHatchesForPolygon(objectIndex, polygon, drawStyle,
-                                drawStyle.hatchAngleRadians);
+      for (const auto& region : hatchRegions) {
+        appendHatchesForTriangles(region, drawStyle, drawStyle.hatchAngleRadians);
         if (options.crossHatch) {
-          appendHatchesForPolygon(objectIndex, polygon, drawStyle,
-                                  drawStyle.hatchAngleRadians +
-                                      1.57079632679f);
+          appendHatchesForTriangles(region, drawStyle,
+                                    drawStyle.hatchAngleRadians + 1.57079632679);
         }
       }
       const uint32_t hatchIndexCount =
