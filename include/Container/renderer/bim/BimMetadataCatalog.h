@@ -61,6 +61,7 @@ public:
   [[nodiscard]] uint32_t
   semanticIdForCategory(BimMetadataSemanticCategory category,
                         std::string_view label) const;
+  [[nodiscard]] uint32_t storeyIdentityId(std::string_view storeyId) const;
   [[nodiscard]] uint32_t
   semanticIdForMetadata(const BimElementMetadataView &metadata,
                         BimSemanticColorMode mode) const;
@@ -71,6 +72,7 @@ private:
   using LabelIds = std::unordered_map<std::string, uint32_t,
                                       BimIdentityStringHash,
                                       BimIdentityStringEqual>;
+  using IdentityRanges = std::unordered_map<uint32_t, BimStoreyRange>;
   uint32_t registerUniqueLabel(LabelIds &ids,
                                std::vector<std::string> &values,
                                std::string_view label);
@@ -84,9 +86,11 @@ private:
   std::vector<std::string> loadBearingValues_{};
   std::vector<std::string> statuses_{};
   std::vector<BimStoreyRange> storeyRanges_{};
+  std::vector<IdentityRanges> storeyIdentityRangesByLabel_{};
 
   LabelIds typeIds_{};
   LabelIds storeyIds_{};
+  LabelIds storeyIdentityIds_{};
   LabelIds materialIds_{};
   LabelIds disciplineIds_{};
   LabelIds phaseIds_{};

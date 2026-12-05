@@ -78,6 +78,7 @@ constexpr uint32_t kBimVisibilityFilterStatus = 1u << 7u;
 constexpr uint32_t kBimVisibilityFilterDrawBudget = 1u << 8u;
 constexpr uint32_t kBimVisibilityFilterIsolateSelection = 1u << 9u;
 constexpr uint32_t kBimVisibilityFilterHideSelection = 1u << 10u;
+constexpr uint32_t kBimVisibilityFilterStoreyIdentity = 1u << 11u;
 constexpr uint32_t kBimResidencyComputeViewportFrustum = 1u << 4u;
 constexpr uint32_t kBimResidencyInViewportFrustum = 1u << 1u;
 constexpr uint32_t kBimResidencyVisibleAfterHiZ = 1u << 2u;
@@ -1520,16 +1521,22 @@ constexpr double kFloorPlanQuantizationScale = 1000.0;
 
 struct FloorPlanGeometry {
   using LineMembership = std::unordered_set<size_t>;
+  struct StoreyIdentity {
+    std::string_view label;
+    LineMembership lines;
+  };
 
   std::vector<glm::vec3> positions;
   std::vector<FloorPlanEdgeKey> lines;
   std::map<std::string_view, LineMembership, std::less<>> storeyLines;
+  std::map<std::string_view, StoreyIdentity, std::less<>> storeyIdLines;
 };
 
 class FloorPlanGeometryBuilder {
  public:
   void addSegment(const FloorPlanPointKey &a, const FloorPlanPointKey &b,
-                  FloorPlanGeometry::LineMembership *storeyLines) {
+                  FloorPlanGeometry::LineMembership *storeyLines,
+                  FloorPlanGeometry::LineMembership *storeyIdLines) {
     uint32_t ia = addPoint(a);
     uint32_t ib = addPoint(b);
     if (ia == ib) {
@@ -1545,6 +1552,9 @@ class FloorPlanGeometryBuilder {
     }
     if (storeyLines) {
       storeyLines->insert(line->second);
+    }
+    if (storeyIdLines) {
+      storeyIdLines->insert(line->second);
     }
   }
 
@@ -1692,6 +1702,18 @@ buildFloorPlanOverlays(const container::geometry::dotbim::Model &model,
         ? nullptr : &ground.geometry.storeyLines[projection.storeyLabel];
     auto *elevatedStorey = projection.storeyLabel.empty()
         ? nullptr : &elevated.geometry.storeyLines[projection.storeyLabel];
+    const auto exactStorey = [&](FloorPlanGeometry &geometry)
+        -> FloorPlanGeometry::LineMembership * {
+      if (element.storeyId.empty()) {
+        return nullptr;
+      }
+      return &geometry.storeyIdLines
+                  .try_emplace(element.storeyId,
+                               FloorPlanGeometry::StoreyIdentity{.label = projection.storeyLabel})
+                  .first->second.lines;
+    };
+    auto *groundStoreyId = exactStorey(ground.geometry);
+    auto *elevatedStoreyId = exactStorey(elevated.geometry);
     const auto addHorizontalEdge = [&](const glm::vec3 &a, const glm::vec3 &b) {
       if (std::abs(a.y - b.y) > edgeVerticalTolerance) {
         return;
@@ -1704,10 +1726,10 @@ buildFloorPlanOverlays(const container::geometry::dotbim::Model &model,
                                quantizeFloorPlanCoordinate(a.z)};
       FloorPlanPointKey pointB{quantizeFloorPlanCoordinate(b.x), 0,
                                quantizeFloorPlanCoordinate(b.z)};
-      ground.addSegment(pointA, pointB, groundStorey);
+      ground.addSegment(pointA, pointB, groundStorey, groundStoreyId);
       pointA.y = elevation;
       pointB.y = elevation;
-      elevated.addSegment(pointA, pointB, elevatedStorey);
+      elevated.addSegment(pointA, pointB, elevatedStorey, elevatedStoreyId);
     };
     for (size_t index = begin; index + 2u < projection.endIndex; index += 3u) {
       const bool checkpoint = (index - begin) % 3072u == 0u;
@@ -1821,11 +1843,7 @@ void appendFloorPlanOverlays(
 
   const auto appendStoreys = [&](const FloorPlanGeometry &geometry,
                                 BimFloorPlanOverlayData &overlay) {
-    for (const auto &[storey, membership] : geometry.storeyLines) {
-      container::util::checkModelImportCancellation(stop);
-      if (membership.empty()) {
-        continue;
-      }
+    const auto appendMembership = [&](const FloorPlanGeometry::LineMembership &membership) {
       const auto [first, last] = std::minmax_element(membership.begin(), membership.end());
       size_t firstIndex = overlay.firstIndex + 2u * *first;
       // A contiguous selection can address the aggregate indices directly.
@@ -1846,9 +1864,28 @@ void appendFloorPlanOverlays(
           indices.push_back(b);
         }
       }
-      overlay.storeyDrawCommands[std::string(storey)].push_back(
-          {.firstIndex = static_cast<uint32_t>(firstIndex),
-           .indexCount = static_cast<uint32_t>(2u * membership.size())});
+      return DrawCommand{.firstIndex = static_cast<uint32_t>(firstIndex),
+                         .indexCount = static_cast<uint32_t>(2u * membership.size())};
+    };
+    for (const auto &[storey, membership] : geometry.storeyLines) {
+      container::util::checkModelImportCancellation(stop);
+      if (!membership.empty()) {
+        overlay.storeyDrawCommands[std::string(storey)].push_back(appendMembership(membership));
+      }
+    }
+    for (const auto &[storeyId, group] : geometry.storeyIdLines) {
+      container::util::checkModelImportCancellation(stop);
+      if (group.lines.empty()) {
+        continue;
+      }
+      const auto nameGroup = geometry.storeyLines.find(group.label);
+      if (nameGroup != geometry.storeyLines.end() && nameGroup->second == group.lines) {
+        // Share the selected index slice when the name and ID select the same edges.
+        overlay.storeyIdDrawCommands.emplace(std::string(storeyId), overlay.commands(group.label));
+      } else {
+        overlay.storeyIdDrawCommands[std::string(storeyId)].push_back(
+            appendMembership(group.lines));
+      }
     }
   };
   appendStoreys(ground, groundOverlay);
@@ -3009,9 +3046,9 @@ BimManager::modelGeoreferenceMetadata() const {
 
 std::vector<BimDrawingExportLine> BimManager::floorPlanDrawingExportLines(
     bool sourceElevation, glm::vec3 color, float lineWidthMm,
-    std::string_view storey) const {
-  const auto &commands = sourceElevation ? floorPlanSourceElevationDrawCommands(storey)
-                                         : floorPlanGroundDrawCommands(storey);
+    std::string_view storey, std::string_view storeyId) const {
+  const auto &commands = sourceElevation ? floorPlanSourceElevationDrawCommands(storey, storeyId)
+                                         : floorPlanGroundDrawCommands(storey, storeyId);
   if (commands.empty() || commands.front().firstIndex >= indices_.size()) {
     return {};
   }
@@ -5147,11 +5184,15 @@ void BimManager::installDrawData(const container::geometry::dotbim::Model &model
         objectDrawCommands_.push_back(floorPlanDrawCommand);
         objectDrawCommandCounts_.push_back(1u);
         overlay.drawCommands.push_back(floorPlanDrawCommand);
-        for (auto &[storey, commands] : overlay.storeyDrawCommands) {
-          for (auto &command : commands) {
-            command.objectIndex = overlay.objectIndex;
+        const auto installStoreyCommands = [&](auto &byStorey) {
+          for (auto &[storey, commands] : byStorey) {
+            for (auto &command : commands) {
+              command.objectIndex = overlay.objectIndex;
+            }
           }
-        }
+        };
+        installStoreyCommands(overlay.storeyDrawCommands);
+        installStoreyCommands(overlay.storeyIdDrawCommands);
       };
   appendFloorPlanOverlay(floorPlanGround_);
   appendFloorPlanOverlay(floorPlanSourceElevation_);
@@ -5787,9 +5828,14 @@ void BimManager::updateVisibilityFilterSettings(const BimDrawFilter &filter, uin
   setLabelFilter(filter.typeFilterEnabled, filter.type,
                  BimMetadataSemanticCategory::Type, kBimVisibilityFilterType,
                  settings.typeId);
-  setLabelFilter(filter.storeyFilterEnabled, filter.storey,
-                 BimMetadataSemanticCategory::Storey,
-                 kBimVisibilityFilterStorey, settings.storeyId);
+  if (filter.storeyFilterEnabled && !filter.storeyId.empty()) {
+    settings.flags |= kBimVisibilityFilterStorey | kBimVisibilityFilterStoreyIdentity;
+    settings.storeyId = metadataCatalog_->storeyIdentityId(filter.storeyId);
+  } else {
+    setLabelFilter(filter.storeyFilterEnabled, filter.storey,
+                   BimMetadataSemanticCategory::Storey,
+                   kBimVisibilityFilterStorey, settings.storeyId);
+  }
   setLabelFilter(filter.materialFilterEnabled, filter.material,
                  BimMetadataSemanticCategory::Material,
                  kBimVisibilityFilterMaterial, settings.materialId);

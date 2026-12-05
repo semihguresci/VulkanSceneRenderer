@@ -52,6 +52,60 @@ TEST(BimMetadataCatalogTests, RegistersUniqueLabelsAndStoreyRanges) {
   EXPECT_EQ(catalog.storeyRanges()[1].objectCount, 2u);
 }
 
+TEST(BimMetadataCatalogTests, PublishesExactChoicesForRepeatedStoreyLabels) {
+  BimMetadataCatalog catalog;
+  BimElementMetadata lower{}, upper{}, labelOnly{}, unique{};
+  lower.storeyName = upper.storeyName = labelOnly.storeyName = "Level 1";
+  lower.storeyId = "architecture#14";
+  upper.storeyId = "structure#14";
+  unique.storeyName = "Mezzanine";
+  unique.storeyId = "architecture#18";
+  catalog.registerStorey(upper, bounds(12.0f, 14.5f));
+  catalog.registerStorey(lower, bounds(0.0f, 2.5f));
+  catalog.registerStorey(labelOnly, bounds(4.0f, 5.0f));
+  catalog.registerStorey(unique, bounds(20.0f, 25.0f));
+  catalog.sortStoreyRanges();
+
+  ASSERT_EQ(catalog.storeys().size(), 2u);
+  const auto &ranges = catalog.storeyRanges();
+  ASSERT_EQ(ranges.size(), 4u);
+  EXPECT_EQ(ranges[0].label, "Level 1");
+  EXPECT_TRUE(ranges[0].storeyId.empty());
+  EXPECT_EQ(ranges[0].objectCount, 3u);
+  EXPECT_FLOAT_EQ(ranges[0].minElevation, 0.0f);
+  EXPECT_FLOAT_EQ(ranges[0].maxElevation, 14.5f);
+  EXPECT_EQ(ranges[1].storeyId, lower.storeyId);
+  EXPECT_EQ(ranges[1].objectCount, 1u);
+  EXPECT_FLOAT_EQ(ranges[1].maxElevation, 2.5f);
+  EXPECT_EQ(ranges[2].storeyId, upper.storeyId);
+  EXPECT_EQ(ranges[2].objectCount, 1u);
+  EXPECT_FLOAT_EQ(ranges[2].minElevation, 12.0f);
+  EXPECT_EQ(ranges[3].label, "Mezzanine");
+  EXPECT_TRUE(ranges[3].storeyId.empty());
+
+  const auto lowerGpu = catalog.visibilityGpuMetadata(lower);
+  const auto upperGpu = catalog.visibilityGpuMetadata(upper);
+  EXPECT_EQ(lowerGpu.semanticIds.y, upperGpu.semanticIds.y);
+  EXPECT_EQ(lowerGpu.identity.w, catalog.storeyIdentityId(lower.storeyId));
+  EXPECT_EQ(upperGpu.identity.w, catalog.storeyIdentityId(upper.storeyId));
+  EXPECT_NE(lowerGpu.identity.w, 0u);
+  EXPECT_NE(upperGpu.identity.w, 0u);
+  EXPECT_NE(lowerGpu.identity.w, upperGpu.identity.w);
+  EXPECT_NE(catalog.storeyIdentityId(unique.storeyId), 0u);
+  EXPECT_EQ(catalog.visibilityGpuMetadata(labelOnly).identity.w, 0u);
+  EXPECT_EQ(catalog.storeyIdentityId("unknown"), 0u);
+
+  catalog.registerStorey(upper, bounds(13.0f, 16.0f));
+  catalog.sortStoreyRanges();
+  ASSERT_EQ(catalog.storeyRanges().size(), 4u);
+  EXPECT_EQ(catalog.storeyRanges()[0].objectCount, 4u);
+  EXPECT_EQ(catalog.storeyRanges()[2].objectCount, 2u);
+  EXPECT_FLOAT_EQ(catalog.storeyRanges()[2].maxElevation, 16.0f);
+  catalog.clearLabels();
+  EXPECT_EQ(catalog.storeyIdentityId(upper.storeyId), 0u);
+  EXPECT_TRUE(catalog.storeyRanges().empty());
+}
+
 TEST(BimMetadataCatalogTests, ProducesSemanticAndVisibilityIds) {
   BimMetadataCatalog catalog;
   BimElementMetadata metadata{};

@@ -422,6 +422,7 @@ void writeFilter(std::ostringstream& stream, const BimFilterState& filter) {
   writeAttribute(stream, "Type", filter.type);
   writeAttribute(stream, "StoreyEnabled", filter.storeyFilterEnabled);
   writeAttribute(stream, "Storey", filter.storey);
+  writeOptionalAttribute(stream, "StoreyId", filter.storeyId);
   writeAttribute(stream, "MaterialEnabled", filter.materialFilterEnabled);
   writeAttribute(stream, "Material", filter.material);
   writeAttribute(stream, "DisciplineEnabled", filter.disciplineFilterEnabled);
@@ -714,6 +715,7 @@ void readFilter(std::string_view tag, BimFilterState& filter) {
   filter.type = stringAttribute(tag, "Type");
   filter.storeyFilterEnabled = boolAttribute(tag, "StoreyEnabled", false);
   filter.storey = stringAttribute(tag, "Storey");
+  filter.storeyId = stringAttribute(tag, "StoreyId");
   filter.materialFilterEnabled = boolAttribute(tag, "MaterialEnabled", false);
   filter.material = stringAttribute(tag, "Material");
   filter.disciplineFilterEnabled =

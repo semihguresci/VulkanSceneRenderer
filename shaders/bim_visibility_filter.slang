@@ -2,7 +2,7 @@ struct BimVisibilityObjectMetadata
 {
     uint4 semanticIds;   // x type, y storey, z material, w discipline
     uint4 propertyIds;   // x phase, y fire rating, z load-bearing, w status
-    uint4 identity;      // x product identity, y object index, z geometry kind, w flags
+    uint4 identity;      // x product identity, y object index, z geometry kind, w storey identity
 };
 
 struct BimVisibilityFilterPushConstants
@@ -36,6 +36,7 @@ static const uint BIM_VIS_FILTER_STATUS = 1u << 7u;
 static const uint BIM_VIS_FILTER_DRAW_BUDGET = 1u << 8u;
 static const uint BIM_VIS_FILTER_ISOLATE_SELECTION = 1u << 9u;
 static const uint BIM_VIS_FILTER_HIDE_SELECTION = 1u << 10u;
+static const uint BIM_VIS_FILTER_STOREY_IDENTITY = 1u << 11u;
 
 [[vk::push_constant]]
 ConstantBuffer<BimVisibilityFilterPushConstants> pc;
@@ -76,7 +77,14 @@ void computeMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
     if (filterEnabled(BIM_VIS_FILTER_STOREY))
     {
-        visible = visible && metadata.semanticIds.y == pc.storeyId;
+        if (filterEnabled(BIM_VIS_FILTER_STOREY_IDENTITY))
+        {
+            visible = visible && pc.storeyId != 0u && metadata.identity.w == pc.storeyId;
+        }
+        else
+        {
+            visible = visible && metadata.semanticIds.y == pc.storeyId;
+        }
     }
     if (filterEnabled(BIM_VIS_FILTER_MATERIAL))
     {

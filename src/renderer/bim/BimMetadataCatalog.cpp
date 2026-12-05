@@ -58,9 +58,11 @@ void BimMetadataCatalog::clearLabels() {
   loadBearingValues_.clear();
   statuses_.clear();
   storeyRanges_.clear();
+  storeyIdentityRangesByLabel_.clear();
 
   typeIds_.clear();
   storeyIds_.clear();
+  storeyIdentityIds_.clear();
   materialIds_.clear();
   disciplineIds_.clear();
   phaseIds_.clear();
@@ -75,6 +77,7 @@ void BimMetadataCatalog::reserve(size_t objectCount) {
   const size_t uniqueLabelHint = std::min(objectCount, maxInitialUniqueLabels);
   typeIds_.reserve(uniqueLabelHint);
   storeyIds_.reserve(uniqueLabelHint);
+  storeyIdentityIds_.reserve(uniqueLabelHint);
   materialIds_.reserve(uniqueLabelHint);
   disciplineIds_.reserve(uniqueLabelHint);
   phaseIds_.reserve(uniqueLabelHint);
@@ -170,27 +173,42 @@ void BimMetadataCatalog::registerStorey(const BimElementMetadataView &metadata,
   if (label.empty()) {
     return;
   }
-  registerUniqueLabel(storeyIds_, storeys_, label);
+  const uint32_t labelId = registerUniqueLabel(storeyIds_, storeys_, label);
+  const auto includeBounds = [&](BimStoreyRange &range) {
+    if (range.objectCount == 0) {
+      range.minElevation = bounds.min.y;
+      range.maxElevation = bounds.max.y;
+    } else {
+      range.minElevation = std::min(range.minElevation, bounds.min.y);
+      range.maxElevation = std::max(range.maxElevation, bounds.max.y);
+    }
+    ++range.objectCount;
+  };
+  if (!metadata.storeyId.empty()) {
+    auto identity = storeyIdentityIds_.find(metadata.storeyId);
+    if (identity == storeyIdentityIds_.end())
+      identity = storeyIdentityIds_.try_emplace(
+          std::string(metadata.storeyId), static_cast<uint32_t>(storeyIdentityIds_.size())).first;
+    storeyIdentityRangesByLabel_.resize(storeys_.size());
+    auto &ranges = storeyIdentityRangesByLabel_[labelId];
+    auto [range, inserted] = ranges.try_emplace(identity->second);
+    if (inserted) {
+      range->second.label = label;
+      range->second.storeyId = metadata.storeyId;
+    }
+    if (bounds.valid)
+      includeBounds(range->second);
+  }
   if (!bounds.valid) {
     return;
   }
 
-  const auto existingRange = storeyRangeIndices_.find(label);
+  auto existingRange = storeyRangeIndices_.find(label);
   if (existingRange == storeyRangeIndices_.end()) {
-    storeyRangeIndices_.try_emplace(std::string(label), storeyRanges_.size());
-    storeyRanges_.push_back(BimStoreyRange{
-        .label = std::string(label),
-        .minElevation = bounds.min.y,
-        .maxElevation = bounds.max.y,
-        .objectCount = 1u,
-    });
-    return;
+    existingRange = storeyRangeIndices_.try_emplace(std::string(label), storeyRanges_.size()).first;
+    storeyRanges_.push_back(BimStoreyRange{.label = std::string(label)});
   }
-
-  BimStoreyRange &range = storeyRanges_[existingRange->second];
-  range.minElevation = std::min(range.minElevation, bounds.min.y);
-  range.maxElevation = std::max(range.maxElevation, bounds.max.y);
-  ++range.objectCount;
+  includeBounds(storeyRanges_[existingRange->second]);
 }
 
 void BimMetadataCatalog::registerMaterial(const BimElementMetadataView &metadata) {
@@ -219,13 +237,36 @@ void BimMetadataCatalog::registerStatus(std::string_view label) {
 }
 
 void BimMetadataCatalog::sortStoreyRanges() {
+  std::erase_if(storeyRanges_, [](const BimStoreyRange &range) {
+    return !range.storeyId.empty();
+  });
+  for (const auto &ranges : storeyIdentityRangesByLabel_) {
+    if (ranges.size() < 2)
+      continue;
+    for (const auto &entry : ranges) {
+      const auto &range = entry.second;
+      if (range.objectCount != 0)
+        storeyRanges_.push_back(range);
+    }
+  }
   std::ranges::sort(storeyRanges_,
                     [](const BimStoreyRange &lhs, const BimStoreyRange &rhs) {
                       if (lhs.minElevation == rhs.minElevation) {
-                        return lhs.label < rhs.label;
+                        if (lhs.label != rhs.label)
+                          return lhs.label < rhs.label;
+                        return lhs.storeyId < rhs.storeyId;
                       }
                       return lhs.minElevation < rhs.minElevation;
                     });
+  for (size_t index = 0; index < storeyRanges_.size(); ++index) {
+    const auto &range = storeyRanges_[index];
+    if (range.storeyId.empty())
+      storeyRangeIndices_.at(range.label) = index;
+  }
+}
+
+uint32_t BimMetadataCatalog::storeyIdentityId(std::string_view storeyId) const {
+  return semanticIdFromLabel(storeyId, storeyIdentityIds_);
 }
 
 uint32_t
@@ -303,7 +344,7 @@ BimVisibilityGpuObjectMetadata BimMetadataCatalog::visibilityGpuMetadata(
       metadata.productIdentityId,
       metadata.objectIndex,
       static_cast<uint32_t>(metadata.geometryKind),
-      0u,
+      storeyIdentityId(metadata.storeyId),
   };
   return gpuMetadata;
 }

@@ -167,6 +167,12 @@ struct BimStoreyRange {
   float minElevation{0.0f};
   float maxElevation{0.0f};
   size_t objectCount{0};
+  std::string storeyId{};
+};
+
+struct BimStoreySelectionView {
+  std::string_view label{};
+  std::string_view id{};
 };
 
 struct BimModelUnitMetadata {
@@ -331,12 +337,13 @@ struct BimDrawFilter {
   // Immutable occurrence-indexed visibility. A zero byte hides that occurrence
   // in addition to the regular editor filters.
   std::shared_ptr<const std::vector<uint8_t>> componentVisibility;
+  std::string storeyId{};
 
   bool operator==(const BimDrawFilter &) const = default;
 
   [[nodiscard]] bool active() const {
     return (typeFilterEnabled && !type.empty()) ||
-           (storeyFilterEnabled && !storey.empty()) ||
+           (storeyFilterEnabled && (!storey.empty() || !storeyId.empty())) ||
            (materialFilterEnabled && !material.empty()) ||
            (disciplineFilterEnabled && !discipline.empty()) ||
            (phaseFilterEnabled && !phase.empty()) ||
@@ -993,19 +1000,22 @@ public:
     return nativeCurveStrokeDrawLists_;
   }
   [[nodiscard]] const std::vector<DrawCommand> &
-  floorPlanGroundDrawCommands(std::string_view storey = {}) const {
-    return floorPlanGround_.commands(storey);
+  floorPlanGroundDrawCommands(std::string_view storey = {},
+                              std::string_view storeyId = {}) const {
+    return floorPlanGround_.commands(storey, storeyId);
   }
   [[nodiscard]] const std::vector<DrawCommand> &
-  floorPlanSourceElevationDrawCommands(std::string_view storey = {}) const {
-    return floorPlanSourceElevation_.commands(storey);
+  floorPlanSourceElevationDrawCommands(std::string_view storey = {},
+                                       std::string_view storeyId = {}) const {
+    return floorPlanSourceElevation_.commands(storey, storeyId);
   }
   [[nodiscard]] const std::vector<DrawCommand> &floorPlanDrawCommands() const {
     return floorPlanGroundDrawCommands();
   }
   [[nodiscard]] std::vector<BimDrawingExportLine>
   floorPlanDrawingExportLines(bool sourceElevation, glm::vec3 color,
-                              float lineWidthMm, std::string_view storey = {}) const;
+                               float lineWidthMm, std::string_view storey = {},
+                               std::string_view storeyId = {}) const;
   [[nodiscard]] std::vector<BimDrawingExportLine> elevationDrawingExportLines(
       glm::vec3 towardViewer, const BimDrawFilter &filter, bool curvesVisible,
       std::optional<glm::vec4> sectionPlane = {},

@@ -171,6 +171,7 @@ struct BimCoordinateReadout;
 enum class BimDrawingExportMode;
 enum class BimDisciplinePreset : uint32_t;
 struct BimDrawFilter;
+struct BimStoreySelectionView;
 struct IfcCameraCoverageLayer;
 struct BimPickHit;
 struct BimCoordinationOverlayClashPair;
@@ -457,7 +458,7 @@ private:
       double cursorX, double cursorY, const BimServiceRouteOverlaySettings &settings,
       const BimDrawFilter &filter, bool sectionEnabled, glm::vec4 sectionPlane,
       const container::gpu::SceneClipState &boxClip) const;
-  [[nodiscard]] std::string_view effectiveBimStoreyFilter() const;
+  [[nodiscard]] BimStoreySelectionView effectiveBimStoreyFilter() const;
   [[nodiscard]] bool effectiveSectionPlaneEquation(glm::vec4 &plane) const;
   [[nodiscard]] container::gpu::SceneClipState effectiveSceneBoxClip() const;
   void appendBimFloorPlanTelemetry(
@@ -682,6 +683,7 @@ private:
   std::shared_ptr<const container::ui::BimFloorPlanOverlayState> captureBimFloorPlan_;
   std::optional<BimServiceRouteOverlaySettings> captureBimServiceRoutes_;
   std::optional<std::string> captureBimStoreyFilter_;
+  std::string captureBimStoreyIdFilter_;
   std::shared_ptr<const container::temporal::CaptureBimAnnotations> captureBimAnnotations_;
   std::string captureSceneHistory_{};
   uint64_t gltfSceneGraphIdentity_{};
@@ -1059,6 +1061,7 @@ private:
     std::string bimFilterType{};
     bool bimStoreyFilterEnabled{false};
     std::string bimFilterStorey{};
+    std::string bimFilterStoreyId{};
     bool bimMaterialFilterEnabled{false};
     std::string bimFilterMaterial{};
     bool bimDisciplineFilterEnabled{false};
@@ -1349,6 +1352,7 @@ private:
     std::string bimFilterType{};
     bool bimStoreyFilterEnabled{false};
     std::string bimFilterStorey{};
+    std::string bimFilterStoreyId{};
     bool bimMaterialFilterEnabled{false};
     std::string bimFilterMaterial{};
     bool bimDisciplineFilterEnabled{false};
