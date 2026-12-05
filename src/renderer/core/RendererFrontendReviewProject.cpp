@@ -1030,6 +1030,13 @@ void RendererFrontend::focusReviewInspectionOccurrence(const util::ReviewMeasure
   }
 }
 
+bool RendererFrontend::isReviewInspectionCameraEvidenceCurrent(const util::ReviewInspectionEvidence& link) const {
+  if (!reviewInspection_ || !subs_.guiManager) return false;
+  const auto found = reviewInspection_->evidence.find(link.measurementId);
+  return found != reviewInspection_->evidence.end() && found->second == link &&
+         subs_.guiManager->measurementAnnotation(link.measurementId);
+}
+
 void RendererFrontend::applyReviewInspectionEvidenceRequest(const ui::ReviewInspectionEvidenceRequest& request) {
   using Action = ui::ReviewInspectionEvidenceAction;
   if (modelLoadPending()) throw std::runtime_error("Finish the current model operation first.");
