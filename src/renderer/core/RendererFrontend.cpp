@@ -155,6 +155,7 @@
 
 #include <tinyexr.h>
 #include <glm/matrix.hpp>
+#include <imgui.h>
 
 namespace container::renderer {
 
@@ -190,6 +191,7 @@ struct RendererFrontend::MeasurementCursorState {
   bool surfaceSelection{};
   bool thicknessProbe{};
   bool componentAlignmentPick{};
+  bool overview{};
   std::optional<SourcePick> sourcePick;
 
   [[nodiscard]] bool matches(const MeasurementCursorState& right) const;
@@ -219,6 +221,7 @@ struct RendererFrontend::SurfaceSelectionState {
     container::ui::SurfaceSelectionControls controls;
     glm::ivec2 framebufferExtent{};
     glm::dvec4 viewport{};
+    std::optional<VkViewport> overviewTile;
     std::vector<glm::dvec2> path;
     std::optional<MeasurementRegionBoxDrag> box;
   };
@@ -1484,6 +1487,30 @@ frontendDisplayMode(const container::ui::GuiManager *guiManager,
   return guiManager ? guiManager->gBufferViewMode() : fallbackDisplayMode;
 }
 
+bool measurementUsesOverview(const ui::GuiManager& gui, bool referencePathActive) {
+  return !referencePathActive && gui.gBufferViewMode() == ui::GBufferViewMode::Overview;
+}
+
+glm::dvec2 measurementTileOrigin(const VkViewport& tile) {
+  return {tile.x, tile.y + tile.height};
+}
+
+glm::dvec2 measurementTileSize(const VkViewport& tile) {
+  return {tile.width, -tile.height};
+}
+
+glm::dmat4 measurementTileProjection(const glm::dmat4& projection, const VkViewport& tile,
+                                      glm::dvec2 displayExtent) {
+  const glm::dvec2 scale = measurementTileSize(tile) / displayExtent;
+  const glm::dvec2 center = measurementTileOrigin(tile) / displayExtent + 0.5 * scale;
+  glm::dmat4 transform(1.0);
+  transform[0][0] = scale.x;
+  transform[1][1] = scale.y;
+  transform[3][0] = 2.0 * center.x - 1.0;
+  transform[3][1] = 1.0 - 2.0 * center.y;
+  return transform * projection;
+}
+
 bool displayModeRecordsShadowAtlas(container::ui::GBufferViewMode mode) {
   return static_cast<uint32_t>(mode) >= 100u ||
          mode == container::ui::GBufferViewMode::Lit ||
@@ -1798,7 +1825,8 @@ bool RendererFrontend::MeasurementCursorState::matches(const MeasurementCursorSt
       sceneObjectRevision == right.sceneObjectRevision && bimObjectRevision == right.bimObjectRevision &&
       kind == right.kind && radius == right.radius &&
       sectionPlaneEnabled == right.sectionPlaneEnabled && surfaceSelection == right.surfaceSelection &&
-      thicknessProbe == right.thicknessProbe && componentAlignmentPick == right.componentAlignmentPick;
+      thicknessProbe == right.thicknessProbe && componentAlignmentPick == right.componentAlignmentPick &&
+      overview == right.overview;
 }
 
 RendererFrontend::RendererFrontend(RendererFrontendCreateInfo info)
@@ -5878,20 +5906,33 @@ bool RendererFrontend::beginMeasurementRegion(glm::dvec2 pointer) {
   const auto extent = svc_.swapChainManager.extent();
   const glm::ivec2 framebuffer(extent.width, extent.height);
   if (framebuffer.x <= 0 || framebuffer.y <= 0) return false;
-  const auto viewport = measurementRegionExtent_ == framebuffer ? measurementRegionViewport_ :
+  auto viewport = measurementRegionExtent_ == framebuffer ? measurementRegionViewport_ :
       glm::dvec4(0.0, 0.0, framebuffer.x, framebuffer.y);
+  std::optional<VkViewport> overviewTile;
+  if (measurementUsesOverview(*subs_.guiManager, referencePathActive())) {
+    const auto tile = buildOverviewLitTileViewportScissor(extent);
+    if (!tile) return false;
+    overviewTile = tile->viewport;
+    const glm::dvec2 origin = measurementTileOrigin(*overviewTile);
+    const glm::dvec2 end = origin + measurementTileSize(*overviewTile);
+    viewport = glm::dvec4(glm::max(glm::dvec2(viewport), origin),
+                         glm::min(glm::dvec2(viewport.z, viewport.w), end));
+  }
   if (!std::isfinite(pointer.x) || !std::isfinite(pointer.y) ||
       pointer.x < viewport.x || pointer.y < viewport.y || pointer.x > viewport.z || pointer.y > viewport.w)
     return false;
 
   SurfaceSelectionState::RegionDrag drag{.controls = controls, .framebufferExtent = framebuffer,
-                                          .viewport = viewport};
+                                          .viewport = viewport, .overviewTile = overviewTile};
   if (controls.regionMode == MeasurementRegionMode::Box) {
     int windowWidth = 0, windowHeight = 0;
     if (svc_.nativeWindow) glfwGetWindowSize(svc_.nativeWindow, &windowWidth, &windowHeight);
     const double framebufferScale = windowWidth > 0 && windowHeight > 0
         ? std::max(double(framebuffer.x) / windowWidth, double(framebuffer.y) / windowHeight) : 1.0;
-    drag.box = BeginMeasurementRegionBoxDrag(controls.regionBox, glm::dmat4(buffers_.cameraData.viewProj),
+    const glm::dmat4 sourceProjection(buffers_.cameraData.viewProj);
+    const auto projection = overviewTile
+        ? measurementTileProjection(sourceProjection, *overviewTile, glm::dvec2(framebuffer)) : sourceProjection;
+    drag.box = BeginMeasurementRegionBoxDrag(controls.regionBox, projection,
         glm::dvec2(framebuffer), pointer, 11.0 * framebufferScale);
     if (!drag.box) return false;
   } else {
@@ -5910,11 +5951,14 @@ void RendererFrontend::updateMeasurementRegion(glm::dvec2 pointer) {
   auto& drag = *surfaceSelection_->regionDrag;
   const auto extent = svc_.swapChainManager.extent();
   if (drag.framebufferExtent != glm::ivec2(extent.width, extent.height) ||
-      drag.controls.regionMode != subs_.guiManager->surfaceSelectionControls().regionMode) {
+      drag.controls.regionMode != subs_.guiManager->surfaceSelectionControls().regionMode ||
+      drag.overviewTile.has_value() != measurementUsesOverview(*subs_.guiManager, referencePathActive())) {
     cancelMeasurementRegion();
     return;
   }
   if (drag.box) {
+    if (drag.overviewTile)
+      pointer = glm::clamp(pointer, glm::dvec2(drag.viewport), glm::dvec2(drag.viewport.z, drag.viewport.w));
     if (const auto box = UpdateMeasurementRegionBoxDrag(*drag.box, pointer))
       subs_.guiManager->setMeasurementRegionBox(*box);
     return;
@@ -5938,6 +5982,14 @@ void RendererFrontend::commitMeasurementRegion() {
   if (!surfaceSelection_ || !subs_.guiManager) return;
   synchronizeSurfaceSelection();
   if (!surfaceSelection_->regionDrag) return;
+  const auto& activeDrag = *surfaceSelection_->regionDrag;
+  const auto extent = svc_.swapChainManager.extent();
+  if (activeDrag.framebufferExtent != glm::ivec2(extent.width, extent.height) ||
+      activeDrag.controls.regionMode != subs_.guiManager->surfaceSelectionControls().regionMode ||
+      activeDrag.overviewTile.has_value() != measurementUsesOverview(*subs_.guiManager, referencePathActive())) {
+    cancelMeasurementRegion();
+    return;
+  }
   auto drag = std::move(*surfaceSelection_->regionDrag);
   surfaceSelection_->regionDrag.reset();
   if (drag.box) return;
@@ -5955,6 +6007,12 @@ void RendererFrontend::commitMeasurementRegion() {
         const auto offset = point - first;
         return std::abs(edge.x * offset.y - edge.y * offset.x) > 0.0;
       })) return;
+
+  if (const auto& tile = drag.overviewTile) {
+    const auto origin = measurementTileOrigin(*tile);
+    const auto scale = glm::dvec2(drag.framebufferExtent) / measurementTileSize(*tile);
+    for (auto& point : polygon) point = (point - origin) * scale;
+  }
 
   std::array<glm::dvec4, 7> keep{};
   std::array<glm::dvec4, 6> excluded{};
@@ -6850,8 +6908,8 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
   if (!subs_.guiManager || !subs_.sceneController || explodedAssemblyActive()) return;
   auto& gui = *subs_.guiManager;
   const auto extent = svc_.swapChainManager.extent();
-  glm::dvec2 framebufferSize(extent.width, extent.height);
-  glm::dvec2 framebufferCursor(cursorX, cursorY);
+  const glm::dvec2 framebufferSize(extent.width, extent.height);
+  const glm::dvec2 framebufferCursor(cursorX, cursorY);
   if (!std::isfinite(cursorX) || !std::isfinite(cursorY) || cursorX < 0.0 || cursorY < 0.0 ||
       cursorX >= framebufferSize.x || cursorY >= framebufferSize.y) {
     clearMeasurementCandidate();
@@ -6862,7 +6920,19 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
   if (svc_.nativeWindow) glfwGetWindowSize(svc_.nativeWindow, &windowWidth, &windowHeight);
   const auto windowSize = windowWidth > 0 && windowHeight > 0
       ? glm::dvec2(windowWidth, windowHeight) : framebufferSize;
-  const glm::dvec2 cursor = framebufferCursor * windowSize / framebufferSize;
+  const bool overview = measurementUsesOverview(gui, referencePathActive());
+  auto snapSize = windowSize;
+  glm::dvec2 cursor = framebufferCursor * windowSize / framebufferSize;
+  if (overview) {
+    const auto sample = mapOverviewLitTileCursor(extent, cursorX, cursorY);
+    if (!sample) {
+      clearMeasurementCandidate();
+      return;
+    }
+    const auto tile = buildOverviewLitTileViewportScissor(extent);
+    snapSize = measurementTileSize(tile->viewport) * windowSize / framebufferSize;
+    cursor = sample->sceneUv * snapSize;
+  }
   const auto bimFilter = currentBimDrawFilter();
   glm::vec4 sectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
   const bool sectionEnabled = effectiveSectionPlaneEquation(sectionPlane);
@@ -6886,6 +6956,7 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
       .bimObjectRevision = subs_.bimManager ? subs_.bimManager->objectDataRevision() : 0u,
       .kind = kind, .radius = radius, .sectionPlaneEnabled = sectionEnabled,
       .surfaceSelection = surfaceSelection, .thicknessProbe = thicknessProbe, .componentAlignmentPick = alignmentPick,
+      .overview = overview,
   };
   const auto commitCandidate = [&] {
     if (alignmentPick) {
@@ -6928,8 +6999,10 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
   const auto pickAt = [&](glm::dvec2 logicalPoint, bool checkPresentedOccurrence)
       -> std::optional<VisibleSurface> {
     if (logicalPoint.x < 0.0 || logicalPoint.y < 0.0 ||
-        logicalPoint.x >= windowSize.x || logicalPoint.y >= windowSize.y) return std::nullopt;
-    const glm::dvec2 pixel = logicalPoint * framebufferSize / windowSize;
+        logicalPoint.x >= snapSize.x || logicalPoint.y >= snapSize.y) return std::nullopt;
+    // Keep snap distances in presented logical pixels and cast through the
+    // corresponding scene pixel. Projected features must use continuous rays.
+    const glm::dvec2 pixel = logicalPoint * framebufferSize / snapSize;
     std::optional<uint32_t> sceneObject, bimObject;
     bool pickScene = true, pickBim = true;
     // A direct click without a matching preview can use the completed raster
@@ -6975,11 +7048,11 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
   const auto isFeatureVisible = [&](glm::dvec3 point) {
     if ((sectionEnabled && glm::dot(glm::vec3(sectionPlane), glm::vec3(point)) + sectionPlane.w < 0.0f) ||
         boxClipPlanesClip(glm::vec3(point), boxClip)) return false;
-    const auto projected = ProjectMeasurementPoint(viewProjection, windowSize, point);
+    const auto projected = ProjectMeasurementPoint(viewProjection, snapSize, point);
     if (!projected) return false;
     const auto blocker = pickAt(projected->screenPixels, false);
     if (!blocker) return true;
-    const auto ray = MakeMeasurementPickRay(inverseViewProjection, windowSize, projected->screenPixels);
+    const auto ray = MakeMeasurementPickRay(inverseViewProjection, snapSize, projected->screenPixels);
     if (!ray) return false;
     const double distance = glm::dot(point - ray->origin, ray->direction);
     const double allowance = 1e-6 * std::max(1.0, std::abs(distance));
@@ -7000,7 +7073,7 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
 
   std::optional<MeasurementSnapPoint> point;
   const auto resolveSurfaceSnap = [&](const VisibleSurface& target) {
-    return ResolveMeasurementSnap(target.surface, kind, viewProjection, windowSize,
+    return ResolveMeasurementSnap(target.surface, kind, viewProjection, snapSize,
         cursor, radius, isFeatureVisible);
   };
   if (hit && !boundsMode) point = resolveSurfaceSnap(*hit);
@@ -7031,7 +7104,7 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
       const auto metadata = bim.metadataForObject(hit->index);
       if (boundsMode && metadata && metadata->bounds.valid) {
         point = ResolveMeasurementBoundsSnap(kind, glm::dvec3(metadata->bounds.min),
-            glm::dvec3(metadata->bounds.max), viewProjection, windowSize, cursor, radius);
+            glm::dvec3(metadata->bounds.max), viewProjection, snapSize, cursor, radius);
       }
       result.occurrenceLabel = "BIM occurrence " + std::to_string(hit->index);
       if (metadata && !metadata->displayName.empty())
@@ -7049,7 +7122,7 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
         const auto bounds = subs_.sceneController->nodeWorldBounds(hit->index);
         if (bounds.valid) {
           point = ResolveMeasurementBoundsSnap(kind, glm::dvec3(bounds.min), glm::dvec3(bounds.max),
-              viewProjection, windowSize, cursor, radius);
+              viewProjection, snapSize, cursor, radius);
         }
       }
       result.occurrenceLabel = "Scene node " + std::to_string(hit->index);
@@ -12512,6 +12585,28 @@ void RendererFrontend::presentSceneControls() {
   measurementRegionExtent_ = glm::ivec2(framebuffer.width, framebuffer.height);
   measurementRegionViewport_ = subs_.guiManager->measurementRegionFramebufferBounds(
       workspace.center, glm::dvec2(measurementRegionExtent_));
+  const bool overviewMeasurements = measurementUsesOverview(*subs_.guiManager, referencePathActive());
+  if (measurementCursorState_ && measurementCursorState_->overview != overviewMeasurements)
+    clearMeasurementCandidate();
+  auto measurementBounds = workspace.center;
+  auto presentedMeasurementProjection = measurementViewProjection;
+  if (overviewMeasurements) {
+    const auto tile = buildOverviewLitTileViewportScissor(framebuffer);
+    if (tile) {
+      const auto* viewport = ImGui::GetMainViewport();
+      const glm::dvec2 extent(measurementRegionExtent_);
+      const glm::dvec2 scale = glm::dvec2(viewport->Size.x, viewport->Size.y) / extent;
+      const glm::vec2 origin = glm::vec2(measurementTileOrigin(tile->viewport) * scale) +
+                               glm::vec2(viewport->Pos.x, viewport->Pos.y);
+      const glm::vec2 end = origin + glm::vec2(measurementTileSize(tile->viewport) * scale);
+      measurementBounds.position = glm::max(workspace.center.position, origin);
+      measurementBounds.size = glm::max(glm::vec2(0),
+          glm::min(workspace.center.position + workspace.center.size, end) - measurementBounds.position);
+      presentedMeasurementProjection = measurementTileProjection(measurementViewProjection, tile->viewport, extent);
+    } else {
+      measurementBounds.size = {};
+    }
+  }
   const bool measurementsAllowed = !explodedAssemblyActive() && !cameraPlacementViewActive();
   if (measurementsAllowed && !componentAlignmentPicking() && subs_.guiManager->measurementSelectsSurfaces())
     refreshSurfaceSelectionPresentation();
@@ -12523,15 +12618,15 @@ void RendererFrontend::presentSceneControls() {
   processSurfaceMeasurementAnnotation();
   if (measurementsAllowed && !componentAlignmentPicking() && surfaceSelection_ && subs_.guiManager->measurementSelectsSurfaces()) {
     const auto& selection = *surfaceSelection_;
-    subs_.guiManager->drawSurfaceSelectionOverlay(workspace.center, measurementViewProjection, measurementTool,
+    subs_.guiManager->drawSurfaceSelectionOverlay(measurementBounds, presentedMeasurementProjection, measurementTool,
         selection.triangles, selection.boundaryEdges, selection.nonManifoldEdges, selection.hover,
         selection.volumeOffendingEdges);
   } else if (measurementsAllowed && !componentAlignmentPicking()) {
-    subs_.guiManager->drawMeasurementOverlay(workspace.center, measurementViewProjection, measurementTool);
+    subs_.guiManager->drawMeasurementOverlay(measurementBounds, presentedMeasurementProjection, measurementTool);
   }
   if (measurementsAllowed) {
-    subs_.guiManager->drawComponentAlignmentOverlay(workspace.center, measurementViewProjection);
-    subs_.guiManager->drawMeasurementAnnotationsOverlay(workspace.center, measurementViewProjection);
+    subs_.guiManager->drawComponentAlignmentOverlay(measurementBounds, presentedMeasurementProjection);
+    subs_.guiManager->drawMeasurementAnnotationsOverlay(measurementBounds, presentedMeasurementProjection);
   }
   subs_.guiManager->drawIfcSiteSectionOverlay(workspace.center, measurementViewProjection);
   subs_.guiManager->drawIfcSiteMapOverlay(workspace.center, measurementViewProjection);
@@ -12542,7 +12637,7 @@ void RendererFrontend::presentSceneControls() {
   const auto clippedSource = surfaceSelection_ ? PreviewTriangles(surfaceSelection_->clippedSourceTriangles) : PreviewTriangles{};
   const auto clippedSolid = surfaceSelection_ ? PreviewTriangles(surfaceSelection_->clippedSolidBoundary) : PreviewTriangles{};
   if (measurementsAllowed)
-    subs_.guiManager->drawMeasurementRegionOverlay(workspace.center, measurementViewProjection,
+    subs_.guiManager->drawMeasurementRegionOverlay(measurementBounds, presentedMeasurementProjection,
         measurementTool, regionPath, glm::dvec2(measurementRegionExtent_), clippedSource, clippedSolid);
   drawBimTwinReplay(workspace.replay);
   drawLiveRobotSensors(workspace.sensor);

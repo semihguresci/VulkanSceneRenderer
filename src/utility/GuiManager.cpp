@@ -9984,7 +9984,7 @@ void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
   } else if (points.size() == 2 && canFinishMeasurement()) {
     const auto first = project(points.front().point);
     const auto last = project(points.back().point);
-    if (first && last) {
+    if (first && last && ImRect(min, max).Contains(midpoint(*first, *last))) {
       const auto scale = measurementDraftScale();
       const auto distance = renderer::MeasureViewportDistance(points.front().point.worldPosition,
               points.back().point.worldPosition, scale.metersPerRendererUnit.value_or(1.0));
