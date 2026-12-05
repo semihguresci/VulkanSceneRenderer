@@ -1387,6 +1387,22 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
   return prepared;
 }
 
+bool CanRetainTerrainPick(const FederationDocument& before, const FederationDocument& after,
+                          std::string_view layerKey) {
+  if (!before.workspace.site || !after.workspace.site || before.workspace.site->frame != after.workspace.site->frame)
+    return false;
+  const auto& oldLayers = before.workspace.site->layers;
+  const auto& newLayers = after.workspace.site->layers;
+  const auto oldLayer = std::ranges::find(oldLayers, layerKey, &util::SiteLayer::key);
+  const auto newLayer = std::ranges::find(newLayers, layerKey, &util::SiteLayer::key);
+  if (oldLayer == oldLayers.end() || newLayer == newLayers.end() || *oldLayer != *newLayer ||
+      !newLayer->terrain || !newLayer->terrain->visible) return false;
+  const auto oldIndex = static_cast<size_t>(oldLayer - oldLayers.begin());
+  const auto newIndex = static_cast<size_t>(newLayer - newLayers.begin());
+  const auto& raster = before.terrainRasters[oldIndex];
+  return raster && raster == after.terrainRasters[newIndex];
+}
+
 std::optional<util::IfcFederationSelection> CaptureSelection(
     const FederationDocument& document, const BimManager* manager, uint32_t objectIndex) {
   const auto metadata = manager ? manager->metadataForObject(objectIndex) : std::nullopt;
@@ -2651,8 +2667,17 @@ void RendererFrontend::processIfcFederationUi() {
         const bool opening = session.preparing == Command::Open || ifcFederationWorkspaceKey().empty();
         const auto captureView = opening
             ? std::exchange(candidate.document.workspace.captureView, std::nullopt) : currentCaptureView();
-        if (candidate.replaceGeometry && !opening)
+        std::optional<ui::IfcTerrainPickUiState> terrainPick;
+        if (candidate.replaceGeometry && !opening) {
           candidate.document.workspace.selection = CaptureSelection(session.active, subs_.bimManager.get(), selectedBimObjectIndex_);
+          // Terrain picks are live state. Retain the hit while its source and coordinates still match.
+          if (session.terrainPick && subs_.bimManager &&
+              CanRetainTerrainPick(session.active, candidate.document, session.terrainPick->key)) {
+            const auto selected = subs_.bimManager->metadataForObject(selectedBimObjectIndex_);
+            if (selected && IfcTerrainLayerKey(selected->sourceId) == session.terrainPick->key)
+              terrainPick = session.terrainPick;
+          }
+        }
         // A viewport click can arrive while an overlay is being rebuilt.
         // Keep that location in the new snapshot and drop a removed feature's identity.
         if (!opening && candidate.document.workspace.site && session.active.workspace.site) {
@@ -2717,7 +2742,15 @@ void RendererFrontend::processIfcFederationUi() {
         }
         ++session.generation;
         if (candidate.replaceGeometry && subs_.bimManager) {
-          if (const auto object = ResolveSelection(session.active, *subs_.bimManager)) selectBimObject(*object);
+          if (terrainPick) {
+            const auto objects = subs_.bimManager->objectIndicesForSourceId(IfcTerrainSourceId(terrainPick->key));
+            if (!objects.empty()) {
+              selectBimObject(objects.front(), glm::vec3(SitePointTo(terrainPick->projectMetres)));
+              session.terrainPick = std::move(terrainPick);
+            }
+          } else if (const auto object = ResolveSelection(session.active, *subs_.bimManager)) {
+            selectBimObject(*object);
+          }
         }
         switch (session.preparing) {
         case Command::Reload: session.diagnostic = "Reloaded IFC source."; break;

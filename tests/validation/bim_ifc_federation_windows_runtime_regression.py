@@ -472,6 +472,12 @@ OBSERVATION = r'''
       terrainPick = {{"key", pick.key}, {"name", pick.name}, {"projectMetres", pick.projectMetres},
           {"siteMetres", pick.siteMetres}, {"rawElevation", pick.rawElevation}, {"heightVerified", pick.heightVerified}};
     }
+    Json bimNavigationAnchor = nullptr;
+    if (selectionNavigationAnchor_.valid && selectionNavigationAnchor_.bimObject != UINT32_MAX) {
+      const auto& anchor = selectionNavigationAnchor_;
+      bimNavigationAnchor = {{"object", anchor.bimObject},
+          {"projectMetres", Json::array({anchor.point.x, anchor.point.y, anchor.point.z})}};
+    }
     std::vector<std::string> earthworksSources;
     for (const auto& row : state.earthworksTerrainLayers) earthworksSources.push_back(row.key);
     Json earthworks{{"busy", state.earthworksBusy}, {"revision", state.earthworksRevision},
@@ -699,6 +705,7 @@ OBSERVATION = r'''
         {"site", site}, {"siteResiduals", residuals}, {"siteLayerDiagnostics", state.siteLayerDiagnostics},
         {"terrainLayers", terrainLayers}, {"terrainObjects", terrainObjects},
         {"terrainSelected", terrainSelected}, {"terrainPick", terrainPick},
+        {"bimNavigationAnchor", bimNavigationAnchor},
         {"earthworks", earthworks},
         {"siteSectionProfile", sectionProfile}, {"siteSectionProbe", sectionProbe}, {"siteSectionSurvey", sectionSurvey},
         {"siteSectionGeology", geology},
@@ -3190,6 +3197,22 @@ def exercise_site_map_terrain_provenance(probe, work, expected_revision):
         assert not pick['elevationQualified'] and pick['terrainLayerName'] == ground_name, pick
         assert 'terrainLayerKey' not in pick['selection'], pick
 
+    def check_preserved_surface(state, original, operation):
+        selected = state['terrainSelected']
+        assert selected and selected['key'] == surface_key and selected['visible'], (
+            f'{operation} dropped the selected terrain while its source stayed visible.', state['terrainObjects'])
+        assert state['terrainPick'] == original['terrainPick'], (operation, state['terrainPick'])
+        anchor, original_anchor = state['bimNavigationAnchor'], original['bimNavigationAnchor']
+        assert anchor and anchor['object'] == selected['index'], (operation, selected, anchor)
+        assert original_anchor and original_anchor['object'] == original['terrainSelected']['index'], original_anchor
+        assert anchor['projectMetres'] == original_anchor['projectMetres'], (operation, anchor, original_anchor)
+        point(anchor['projectMetres'], expected_project, tolerance=3e-4)
+        check_linked_surface(state['siteMap']['pick'], original['terrainPick']['siteMetres'][:2])
+
+    def check_viewport_cleared(state):
+        assert state['terrainSelected'] is None and state['terrainPick'] is None, state
+        assert state['bimNavigationAnchor'] is None, state
+
     with running_editor(probe, work / 'editor-map-terrain-provenance', settings, expected_revision) as editor:
         wait_operation(editor, 'set-site-frame', **SITE_FRAME)
         wait_operation(editor, 'add-site-layer', **registration, name=ground_name, path=str(ground),
@@ -3218,28 +3241,54 @@ def exercise_site_map_terrain_provenance(probe, work, expected_revision):
 
         overlaid = wait_operation(editor, 'add-site-layer', **{**registration, 'horizontalReference': 'EPSG:25832'},
                                   name='Survey control', path=str(MAP_FIXTURES / 'survey-control.geojson'), map={'kind': 'vector'})
-        check_linked_surface(overlaid['siteMap']['pick'], east_north)
+        overlay, = overlaid['siteMap']['layers']
+        check_preserved_surface(overlaid, picked, 'Registering a vector overlay')
+        styled = wait_operation(editor, 'set-site-map-layer', sourceKey=overlay['key'],
+                                siteMapLayer={**overlay['settings'], 'opacity': 0.35})
+        assert styled['siteMap']['layers'][0]['settings']['opacity'] == 0.35, styled
+        check_preserved_surface(styled, picked, 'Changing overlay opacity')
         check_ground_at(east_north, locate_site_map(editor, east_north))
-        linked_again = terrain_pick_at(editor, expected_project)['siteMap']['pick']
+        picked_again = terrain_pick_at(editor, expected_project)
+        linked_again = picked_again['siteMap']['pick']
         check_linked_surface(linked_again, east_north)
         wait_operation(editor, 'save', path=str(workspace))
         saved = json.loads(workspace.read_bytes())
         assert saved['site']['mapSelection'] == linked_again['selection'], saved
+        without_overlay = wait_operation(editor, 'remove-site-layer', sourceKey=overlay['key'])
+        assert not without_overlay['siteMap']['layers'], without_overlay
+        check_preserved_surface(without_overlay, picked_again, 'Removing the vector overlay')
 
     with running_editor(probe, work / 'editor-map-terrain-reopen', settings, expected_revision) as editor:
         reopened = wait_operation(editor, 'open', path=str(workspace))
         assert reopened['siteMap']['pick']['selection'] == linked_again['selection'], reopened
         check_linked_surface(reopened['siteMap']['pick'], east_north)
 
-        hidden = wait_operation(editor, 'terrain-visibility', sourceKey=surface_key, visible=False)['siteMap']['pick']
+        selected = terrain_pick_at(editor, expected_project)
+        assert selected['gpuPickId'] and selected['terrainPick']['key'] == surface_key, selected
+        hidden_state = wait_operation(editor, 'terrain-visibility', sourceKey=surface_key, visible=False)
+        check_viewport_cleared(hidden_state)
+        hidden = hidden_state['siteMap']['pick']
         assert hidden['selection']['terrainLayerKey'] == surface_key and 'unavailable' in hidden['terrainStatus'].lower(), hidden
         assert hidden['projectMetres'] is None and hidden['elevationMetres'] is None and not hidden['elevationQualified'], hidden
         shown = wait_operation(editor, 'terrain-visibility', sourceKey=surface_key, visible=True)['siteMap']['pick']
         check_linked_surface(shown, east_north)
-        removed = wait_operation(editor, 'remove-site-layer', sourceKey=surface_key)['siteMap']['pick']
-        check_ground_at(east_north, removed)
+        selected = terrain_pick_at(editor, expected_project)
+        assert selected['gpuPickId'] and selected['terrainPick']['key'] == surface_key, selected
+        crop = [3, 2, 7, 8]
+        recropped = wait_operation(editor, 'set-terrain-window', sourceKey=surface_key,
+                                   terrain={'role': 'surface', 'window': crop})
+        recropped_surface = next(layer for layer in recropped['site']['layers'] if layer['key'] == surface_key)
+        assert recropped_surface['terrain']['window'] == crop and surface_key in visible_terrain(recropped), recropped
+        check_viewport_cleared(recropped)
+        check_linked_surface(recropped['siteMap']['pick'], east_north)
+        selected = terrain_pick_at(editor, expected_project)
+        assert selected['gpuPickId'] and selected['terrainPick']['key'] == surface_key, selected
+        removed = wait_operation(editor, 'remove-site-layer', sourceKey=surface_key)
+        check_viewport_cleared(removed)
+        check_ground_at(east_north, removed['siteMap']['pick'])
 
-    print('Linked Site Map terrain provenance, direct ground picks, reopen, hide and removal verified.', flush=True)
+    print('Verified linked terrain picks across overlay edits and cleared them when the source was hidden, recropped, '
+          'or removed.', flush=True)
 
 
 def exercise_site_map_budget(probe, work, expected_revision):
