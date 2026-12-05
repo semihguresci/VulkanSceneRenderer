@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -18,7 +19,8 @@ from urllib.parse import unquote, urlsplit
 
 from device_matrix_capabilities import match_capture_device, parse_vulkaninfo, select_device
 from device_matrix_correctness import run_correctness
-from device_matrix_ctest import CPU_TESTS, DEVICE_UUID_ENV, GPU_TESTS, SPIRV_TESTS, run_registered_tests
+from device_matrix_ctest import (CPU_TESTS, DEVICE_UUID_ENV, GPU_TESTS, SPIRV_TESTS, registered_shader_inputs,
+                                 run_registered_tests)
 from device_matrix_timing import run_timing
 from device_matrix_validation import (clean_validation_environment, require_no_validation_layer,
                                       require_sync_validation, timing_environment, validation_environment,
@@ -58,17 +60,43 @@ def write_json(path, data):
 
 def dependencies(model):
     files = [model]
-    if model.suffix.lower() != ".gltf":
+    suffix = model.suffix.lower()
+    if suffix not in {".gltf", ".glb"}:
         return files
-    document = json.loads(model.read_bytes())
-    for resource in document.get("buffers", []) + document.get("images", []):
-        uri = resource.get("uri")
-        if not uri or uri.startswith("data:"):
-            continue
-        parsed = urlsplit(uri)
-        if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment:
-            raise ValueError(f"Use local glTF dependencies for reproducible captures: {uri}")
-        files.append((model.parent / unquote(parsed.path)).resolve(strict=True))
+    if suffix == ".glb":
+        # Read only the leading JSON chunk to look up external buffers and images.
+        with model.open("rb") as stream:
+            header = stream.read(20)
+            if len(header) != 20:
+                raise ValueError(f"{model}: incomplete GLB header")
+            magic, version, length, json_length, kind = struct.unpack("<4sIII4s", header)
+            if (magic != b"glTF" or version != 2 or length != os.fstat(stream.fileno()).st_size
+                    or kind != b"JSON" or not 0 < json_length <= length - len(header) or json_length % 4):
+                raise ValueError(f"{model}: invalid GLB header or JSON chunk")
+            data = stream.read(json_length)
+            if len(data) != json_length:
+                raise ValueError(f"{model}: truncated GLB JSON chunk")
+    else:
+        data = model.read_bytes()
+    document = json.loads(data)
+    if not isinstance(document, dict):
+        raise ValueError(f"{model}: expected a glTF JSON object")
+    for table in ("buffers", "images"):
+        resources = document.get(table, [])
+        if not isinstance(resources, list) or not all(isinstance(resource, dict) for resource in resources):
+            raise ValueError(f"{model}: expected an array of objects in glTF {table}")
+        for resource in resources:
+            if "uri" not in resource:
+                continue
+            uri = resource["uri"]
+            if not isinstance(uri, str) or not uri:
+                raise ValueError(f"{model}: expected a nonempty URI in glTF {table}")
+            if uri.startswith("data:"):
+                continue
+            parsed = urlsplit(uri)
+            if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment:
+                raise ValueError(f"Use local glTF dependencies for reproducible captures: {uri}")
+            files.append((model.parent / unquote(parsed.path)).resolve(strict=True))
     return list(dict.fromkeys(files))
 
 
@@ -214,9 +242,16 @@ def run_matrix(args):
     output.mkdir(parents=True)
     report_file = output / "matrix.json"
     report = {"schema": "container.ddgi-device-matrix", "version": 1, "startedUtc": now(),
-              "host": platform.platform(), "mode": args.mode, "status": "running", "phases": {}}
+              "host": platform.platform(), "mode": args.mode, "status": "running", "phases": {}, "inputFiles": []}
     write_json(report_file, report)
     environment = environment_for_run()
+    input_files = {}
+
+    def track_inputs(paths):
+        for path in paths:
+            if path not in input_files:
+                input_files[path] = fingerprint(path)
+                report["inputFiles"].append(input_files[path])
 
     def execute(command, log, *, cwd, environment):
         return invoke(command, log, cwd=cwd, environment=environment, timeout=args.timeout)
@@ -237,14 +272,20 @@ def run_matrix(args):
         build = args.build_dir.resolve(strict=True)
         exe = args.exe.resolve(strict=True) if args.exe else resolve_executable(build, args.configuration)
         scene = args.scene.resolve(strict=True)
-        inputs = [exe, *dependencies(scene), *sorted((exe.parent / "spv_shaders").glob("*.spv"))]
+        inputs = [exe, *dependencies(scene), *sorted((exe.parent / "spv_shaders").rglob("*.spv"))]
         scripts = Path(__file__).resolve().parent
         inputs.extend(sorted(scripts.glob("device_matrix_*.py")))
         inputs.extend(scripts / name for name in ("run_runtime.py", "run_glass.py", "run_performance.py"))
         inputs.extend((Path(__file__).resolve(), REPO / "tests/validation/ddgi_queue_runtime_regression.py"))
+        track_inputs(inputs)
         report.update(configuration=args.configuration, buildDirectory=str(build),
-                      inputFiles=[fingerprint(path) for path in inputs],
                       deviceEnvironment={key: environment[key] for key in DEVICE_OVERRIDES if key in environment})
+
+        def registered_phase(names, inventory, folder, test_environment, **kwargs):
+            track_inputs(registered_shader_inputs(names, inventory, build))
+            return run_registered_tests(names, inventory, build, output / folder, execute, fingerprint,
+                                        test_environment, **kwargs)
+
         if args.mode != "timing":
             log = output / "ctest-inventory.json"
             inventory_run = execute([args.ctest, "--test-dir", str(build), "-C", args.configuration,
@@ -253,10 +294,8 @@ def run_matrix(args):
             if inventory_run["status"] != "passed":
                 raise RuntimeError(f"Failed to read registered CTest commands. See {log}")
             inventory = {row["name"]: row for row in json.loads(log.read_bytes())["tests"]}
-            phase("cpu-contracts", lambda: run_registered_tests(
-                CPU_TESTS, inventory, build, output / "cpu", execute, fingerprint, environment))
-            phase("contract-spirv", lambda: run_registered_tests(
-                SPIRV_TESTS, inventory, build, output / "contract-spirv", execute, fingerprint, environment))
+            phase("cpu-contracts", lambda: registered_phase(CPU_TESTS, inventory, "cpu", environment))
+            phase("contract-spirv", lambda: registered_phase(SPIRV_TESTS, inventory, "contract-spirv", environment))
             phase("production-spirv", lambda: production_spirv(
                 exe, output / "production-spirv", args.spirv_val, execute, environment))
         if args.mode == "cpu":
@@ -316,8 +355,8 @@ def run_matrix(args):
 
         if validated:
             if len(hardware["devices"]) == 1 or pinned_uuid is not None:
-                phase("gpu-contracts", lambda: run_registered_tests(
-                    GPU_TESTS, inventory, build, output / "gpu", execute, fingerprint, validation_env,
+                phase("gpu-contracts", lambda: registered_phase(
+                    GPU_TESTS, inventory, "gpu", validation_env,
                     allow_skips=True, verify_validation=True, expected_device_uuid=pinned_uuid))
             else:
                 phase("gpu-contracts", lambda: {"status": "untested", "reason":
@@ -348,11 +387,11 @@ def run_matrix(args):
 
                 phase("release-timing", timing)
 
-        if [fingerprint(path) for path in inputs] != report["inputFiles"]:
-            raise ValueError("The renderer, shaders, runner or timing fixture changed while collecting evidence")
-
     try:
         run()
+        for path, before in input_files.items():
+            if fingerprint(path) != before:
+                raise ValueError(f"Matrix input changed while collecting evidence: {path}")
     except (AssertionError, KeyError, OSError, RuntimeError, ValueError) as error:
         report["failure"] = str(error)
     except KeyboardInterrupt:

@@ -63,13 +63,17 @@ report describes the measured render passes and allocations for that workload.
 
 Start with `matrix.json`. It records the build, staged shader and model hashes,
 arguments, relevant device environment, validation layer, per-phase outcomes,
-and capture adapter matches. Keep the other files alongside it.
+and capture adapter matches. Model hashes include local buffers and images
+referenced by glTF and GLB files. The matrix checks the recorded inputs again
+before reporting a pass, including in CPU-only mode. Keep the other files
+alongside it.
 
 - `vulkaninfo.txt` retains the raw device report. `vulkan-inventory.json`
   indexes versions, feature flags, formats, sampler and descriptor limits,
   and queue families. Review its warnings when a tool omits a capability.
 - `cpu/`, `contract-spirv/`, `production-spirv/`, and `gpu/` preserve commands'
-  output and fresh GoogleTest XML where applicable.
+  output and fresh GoogleTest XML where applicable. GPU contract receipts include
+  their build-tree shader hashes when the renderer runs from a separate stage.
 - `correctness/` retains renderer logs, captures, telemetry, actual queue
   routes, and the reasons for unsupported paths. Capability fallback requires
   a raster capture with a device-specific reason and zero DDGI work. The

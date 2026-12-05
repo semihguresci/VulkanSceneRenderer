@@ -804,7 +804,9 @@ target_sources(ddgi_gpu_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/renderer/lighting/DdgiSettings.cpp
     ${CMAKE_SOURCE_DIR}/src/renderer/lighting/DdgiProbeVolume.cpp
 )
-set_tests_properties(ddgi_gpu_tests PROPERTIES LABELS "requires-vulkan;requires-display;ddgi")
+set_tests_properties(ddgi_gpu_tests PROPERTIES
+    LABELS "requires-vulkan;requires-display;ddgi"
+    REQUIRED_FILES "${CMAKE_BINARY_DIR}/spv_shaders/ddgi_update.comp.spv")
 
 set(DDGI_LOOKUP_CONTRACT_SPIRV "${CMAKE_BINARY_DIR}/test_shaders/ddgi_lookup_contract.comp.spv")
 add_custom_command(
@@ -826,6 +828,7 @@ add_custom_test(ddgi_lookup_gpu_tests
 target_compile_definitions(ddgi_lookup_gpu_tests PRIVATE
     CONTAINER_DDGI_LOOKUP_SPIRV="${DDGI_LOOKUP_CONTRACT_SPIRV}"
 )
+set_property(TEST ddgi_lookup_gpu_tests PROPERTY REQUIRED_FILES "${DDGI_LOOKUP_CONTRACT_SPIRV}")
 add_dependencies(ddgi_lookup_gpu_tests ddgi_lookup_contract_shader)
 target_sources(ddgi_lookup_gpu_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/renderer/lighting/DdgiVolumeSet.cpp
@@ -851,7 +854,9 @@ target_compile_definitions(ddgi_transport_gpu_tests PRIVATE
     CONTAINER_DDGI_TRANSPORT_SPIRV="${DDGI_TRANSPORT_CONTRACT_SPIRV}"
 )
 add_dependencies(ddgi_transport_gpu_tests ddgi_transport_contract_shader)
-set_tests_properties(ddgi_transport_gpu_tests PROPERTIES LABELS "requires-vulkan;requires-display;ddgi")
+set_tests_properties(ddgi_transport_gpu_tests PROPERTIES
+    LABELS "requires-vulkan;requires-display;ddgi"
+    REQUIRED_FILES "${DDGI_TRANSPORT_CONTRACT_SPIRV}")
 
 set(PATH_TRANSPORT_CONTRACT_SPIRV "${CMAKE_BINARY_DIR}/test_shaders/path_transport_contract.comp.spv")
 add_custom_command(
@@ -919,7 +924,8 @@ target_compile_definitions(ddgi_extended_material_gpu_tests PRIVATE
     CONTAINER_DDGI_EXTENDED_MATERIAL_SPIRV="${DDGI_EXTENDED_MATERIAL_SPIRV}")
 add_dependencies(ddgi_extended_material_gpu_tests ddgi_extended_material_contract_shader)
 set_tests_properties(ddgi_extended_material_gpu_tests PROPERTIES
-    LABELS "requires-vulkan;requires-display;ddgi;materials" RUN_SERIAL TRUE TIMEOUT 120)
+    LABELS "requires-vulkan;requires-display;ddgi;materials" RUN_SERIAL TRUE TIMEOUT 120
+    REQUIRED_FILES "${DDGI_EXTENDED_MATERIAL_SPIRV}")
 
 add_custom_test(ltc_lut_data_tests
     ${TEST_RENDERER_LIGHTING_DIR}/ltc_lut_data_tests.cpp "" ${TEST_RESULTS_DIR}
@@ -985,6 +991,8 @@ if(SPIRV_VAL_EXECUTABLE)
         COMMAND "${SPIRV_VAL_EXECUTABLE}" --target-env vulkan1.4 "${DDGI_LOOKUP_CONTRACT_SPIRV}")
     add_test(NAME ddgi_transport_spirv_validation
         COMMAND "${SPIRV_VAL_EXECUTABLE}" --target-env vulkan1.4 "${DDGI_TRANSPORT_CONTRACT_SPIRV}")
+    add_test(NAME ddgi_extended_material_spirv_validation
+        COMMAND "${SPIRV_VAL_EXECUTABLE}" --target-env vulkan1.4 "${DDGI_EXTENDED_MATERIAL_SPIRV}")
     add_test(NAME ray_surface_spirv_validation
         COMMAND "${SPIRV_VAL_EXECUTABLE}" --target-env vulkan1.4 "${RAY_SURFACE_CONTRACT_SPIRV}")
 endif()
@@ -1002,7 +1010,11 @@ target_compile_definitions(ray_scene_gpu_tests PRIVATE
     CONTAINER_RAY_QUERY_CONTRACT_SPIRV="${RAY_QUERY_CONTRACT_SPIRV}"
     CONTAINER_RAY_INSTANCE_SHADER_DIR="${CMAKE_BINARY_DIR}")
 add_dependencies(ray_scene_gpu_tests ray_query_contract_shader shaders_all)
-set_tests_properties(ray_scene_gpu_tests PROPERTIES LABELS "requires-vulkan;requires-display;ray-query")
+set_tests_properties(ray_scene_gpu_tests PROPERTIES
+    LABELS "requires-vulkan;requires-display;ray-query")
+set_property(TEST ray_scene_gpu_tests PROPERTY REQUIRED_FILES
+    "${RAY_QUERY_CONTRACT_SPIRV}"
+    "${CMAKE_BINARY_DIR}/spv_shaders/ray_instance_transform.comp.spv")
 
 add_custom_test(ray_shadow_surface_gpu_tests
     ${TEST_RENDERER_CORE_DIR}/ray_shadow_surface_gpu_tests.cpp "" ${TEST_RESULTS_DIR}
@@ -1072,6 +1084,9 @@ endif()
 
 set_tests_properties(ray_shadow_surface_gpu_tests PROPERTIES
     LABELS "requires-vulkan;requires-display;ray-query;ddgi")
+set_property(TEST ray_shadow_surface_gpu_tests PROPERTY REQUIRED_FILES
+    "${CMAKE_BINARY_DIR}/spv_shaders/ray_shadow_trace.comp.spv"
+    "${CMAKE_BINARY_DIR}/spv_shaders/ray_shadow_filter.comp.spv")
 
 add_custom_test(ddgi_manager_gpu_tests
     ${TEST_RENDERER_LIGHTING_DIR}/ddgi_manager_gpu_tests.cpp "" ${TEST_RESULTS_DIR}
@@ -1083,6 +1098,13 @@ target_compile_definitions(ddgi_manager_gpu_tests PRIVATE
 add_dependencies(ddgi_manager_gpu_tests shaders_all)
 set_tests_properties(ddgi_manager_gpu_tests PROPERTIES
     LABELS "requires-vulkan;requires-display;ray-query;ddgi")
+set_property(TEST ddgi_manager_gpu_tests PROPERTY REQUIRED_FILES
+    "${CMAKE_BINARY_DIR}/spv_shaders/ddgi_trace.comp.spv"
+    "${CMAKE_BINARY_DIR}/spv_shaders/ddgi_update.comp.spv"
+    "${CMAKE_BINARY_DIR}/spv_shaders/ddgi_debug.vert.spv"
+    "${CMAKE_BINARY_DIR}/spv_shaders/ddgi_debug.frag.spv"
+    "${CMAKE_BINARY_DIR}/spv_shaders/ray_shadow_trace.comp.spv"
+    "${CMAKE_BINARY_DIR}/spv_shaders/ray_shadow_filter.comp.spv")
 
 add_custom_test(scene_merge_generation_gpu_tests
     ${CMAKE_SOURCE_DIR}/tests/renderer/scene/scene_merge_generation_gpu_tests.cpp "" ${TEST_RESULTS_DIR}
