@@ -235,7 +235,7 @@ class HardwareDecode {
   }
 
   static HardwareVideoProfile profile(const AVCodecContext& context, AVPixelFormat source) {
-    return {.codec = context.codec_id, .profile = context.profile, .pixelFormat = source,
+    return {.codec = context.codec_id, .profile = context.profile, .level = context.level, .pixelFormat = source,
             .width = static_cast<uint32_t>(context.coded_width > 0 ? context.coded_width : context.width),
             .height = static_cast<uint32_t>(context.coded_height > 0 ? context.coded_height : context.height),
             .interlaced = context.field_order != AV_FIELD_UNKNOWN && context.field_order != AV_FIELD_PROGRESSIVE};
@@ -315,6 +315,7 @@ class HardwareDecode {
     discardUnusedFramePools();
     framePools_.push_back({std::move(poolReference), context.sw_pix_fmt});
     context.hw_frames_ctx = frames.release();
+    checkedVulkanLevel_ = context.level;
     return true;
   }
 
@@ -337,6 +338,24 @@ class HardwareDecode {
   static int getBuffer(AVCodecContext* context, AVFrame* frame, int flags) noexcept {
     auto& state = *static_cast<HardwareDecode*>(context->opaque);
     if (!context->hw_frames_ctx) return avcodec_default_get_buffer2(context, frame, flags);
+    // A level-only SPS change can keep the existing hardware frame pool.
+    // Check the new level before FFmpeg allocates and submits the next picture.
+    if (state.backend_ == VideoHardwareBackend::Vulkan && context->level > 0 &&
+        state.checkedVulkanLevel_ != context->level) {
+      try {
+        const auto rejected = checkHardwareVideoProfile(state.device_, VideoHardwareDirection::Decode,
+                                                       profile(*context, context->sw_pix_fmt));
+        if (!rejected.reason.empty()) {
+          state.recordFailure(state.failure(rejected.reason));
+          state.setupFailed_ = true;
+          return AVERROR(EINVAL);
+        }
+        state.checkedVulkanLevel_ = context->level;
+      } catch (...) {
+        state.callbackFailure_ = "Could not check the changed H.264 decode level.";
+        return AVERROR(EINVAL);
+      }
+    }
     if (state.inUse_->fetch_add(1, std::memory_order_relaxed) >= kSurfaceLimit) {
       state.inUse_->fetch_sub(1, std::memory_order_relaxed);
       state.callbackFailure_ = "The hardware decode surface limit was reached.";
@@ -380,6 +399,7 @@ class HardwareDecode {
   size_t nextCandidate_{};
   VideoHardwareBackend backend_{VideoHardwareBackend::Software};
   AVPixelFormat format_{AV_PIX_FMT_NONE};
+  int checkedVulkanLevel_{};
   std::shared_ptr<std::atomic_uint32_t> inUse_;
   const char* callbackFailure_{};
   std::string attemptFailures_;

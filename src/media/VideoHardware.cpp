@@ -210,6 +210,15 @@ bool unsupportedVideoProfile(VkResult result) {
       result == VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
 }
 
+std::optional<int> h264LevelNumber(StdVideoH264LevelIdc level) {
+  // Vulkan stores enum ordinals. FFmpeg stores the numeric H.264 level_idc.
+  constexpr std::array levels{10, 11, 12, 13, 20, 21, 22, 30, 31, 32,
+                              40, 41, 42, 50, 51, 52, 60, 61, 62};
+  const auto index = static_cast<size_t>(level);
+  if (index >= levels.size()) return std::nullopt;
+  return levels[index];
+}
+
 } // namespace
 
 std::vector<VideoHardwareBackend> hardwareCandidates(const VideoHardwareOptions& options) {
@@ -308,7 +317,8 @@ HardwareVideoProfileCheck checkHardwareVideoProfile(const HardwareDevice& device
       encode ? static_cast<const void*>(&encodeProfile) : static_cast<const void*>(&decodeProfile),
       operation, VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR,
       VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR};
-  VkVideoDecodeH264CapabilitiesKHR decodeH264{VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR};
+  VkVideoDecodeH264CapabilitiesKHR decodeH264{VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR,
+      nullptr, STD_VIDEO_H264_LEVEL_IDC_INVALID};
   VkVideoEncodeH264CapabilitiesKHR encodeH264{VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR};
   VkVideoDecodeCapabilitiesKHR decodeCaps{VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, &decodeH264};
   VkVideoEncodeCapabilitiesKHR encodeCaps{VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR, &encodeH264};
@@ -318,6 +328,19 @@ HardwareVideoProfileCheck checkHardwareVideoProfile(const HardwareDevice& device
     const bool rejected = unsupportedVideoProfile(result);
     return {std::format("The Vulkan device rejected the H.264 profile (VkResult {}).", static_cast<int>(result)),
         rejected, rejected};
+  }
+  if (!encode && profile.level > 0) {
+    const auto maximum = h264LevelNumber(decodeH264.maxLevelIdc);
+    if (!maximum) return {"The Vulkan profile did not report a valid maximum H.264 decode level."};
+    // Level 1b can use level_idc 9, but lies between 1.0 and 1.1.
+    // Vulkan has no distinct enum for it, so require a maximum of at least 1.1.
+    const int requiredLevel = profile.level == 9 ? 11 : profile.level;
+    if (requiredLevel > *maximum) {
+      const auto requested = profile.level == 9 ? std::string("1b")
+          : std::format("{}.{}", profile.level / 10, profile.level % 10);
+      return {std::format("H.264 decode level {} exceeds the Vulkan profile's maximum level {}.{}.",
+                          requested, *maximum / 10, *maximum % 10), true, true};
+    }
   }
   if (profile.width < caps.minCodedExtent.width || profile.width > caps.maxCodedExtent.width ||
       profile.height < caps.minCodedExtent.height || profile.height > caps.maxCodedExtent.height) {

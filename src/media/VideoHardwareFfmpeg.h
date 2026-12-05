@@ -32,6 +32,7 @@ struct HardwareDevice {
 struct HardwareVideoProfile {
   AVCodecID codec{AV_CODEC_ID_NONE};
   int profile{}; // FFmpeg profile number, -99 for unknown.
+  int level{}; // FFmpeg H.264 level_idc, nonpositive when unknown or unset.
   AVPixelFormat pixelFormat{AV_PIX_FMT_NONE};
   uint32_t width{}, height{};
   bool interlaced{};
