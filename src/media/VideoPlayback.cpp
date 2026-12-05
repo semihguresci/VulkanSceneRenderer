@@ -135,8 +135,8 @@ private:
     std::unique_ptr<VideoDecoder> decoder;
     std::optional<VideoFrame> ahead;
     std::optional<int64_t> firstPts, presentedPts;
-    // Unknown after a timestamp seek, whose result is the last frame at
-    // that PTS. Sequential reads identify each duplicate occurrence exactly.
+    // Unknown after a floor seek, which returns the last frame at that PTS.
+    // A seek before the clip returns the first occurrence, as does opening it.
     std::optional<uint32_t> occurrence;
 
     [[nodiscard]] std::optional<VideoFrame> next(std::stop_token stop) {
@@ -249,7 +249,7 @@ private:
         frame = source.decoder->seek(input.pts, stop);
         if (frame) {
           source.presentedPts = frame->pts;
-          source.occurrence.reset();
+          source.occurrence = frame->pts > input.pts ? std::optional{0u} : std::nullopt;
         }
       }
       preparePreview(frame);

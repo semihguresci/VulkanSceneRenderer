@@ -1,4 +1,4 @@
-"""Generate numbered H.264 fixtures and an independent PTS and pixel oracle."""
+"""Generate numbered video fixtures with independent PTS and pixel checks."""
 
 import argparse
 from fractions import Fraction
@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw
 
 WIDTH, HEIGHT = 192, 112
 PTS_MS = (120, 160, 240, 280, 400, 440, 600, 640, 680, 800, 840, 960)
+DUPLICATE_START_PTS_MS = (120, 120, 120, 160)
 COUNTER_CELLS = tuple((24 + 24 * bit, 40) for bit in range(4))
 PALETTE = (
     (32, 70, (219, 47, 42)),
@@ -92,10 +93,14 @@ def pixel_id(sample):
     return sum((sum(sample(x, y)) > 3 * 128) << bit for bit, (x, y) in enumerate(COUNTER_CELLS))
 
 
+def decode_rgb(encoder, path):
+    return command(encoder, "-v", "error", "-noautorotate", "-i", path.name, "-map", "0:v:0",
+                   "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+                   cwd=path.parent)
+
+
 def verify_decoded_chart(encoder, path):
-    raw = command(encoder, "-v", "error", "-noautorotate", "-i", path.name, "-map", "0:v:0",
-                  "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
-                  cwd=path.parent)
+    raw = decode_rgb(encoder, path)
     stride = WIDTH * HEIGHT * 3
     assert len(raw) == stride * len(PTS_MS), (path, len(raw))
     for index in range(len(PTS_MS)):
@@ -108,6 +113,34 @@ def verify_decoded_chart(encoder, path):
             actual = sample(x, y)
             assert max(abs(a - b) for a, b in zip(actual, expected, strict=True)) <= 10, (
                 path, index, x, y, actual, expected)
+
+
+def duplicate_start_clip(encoder, ffprobe, output, charts):
+    path = output / "duplicate-start.mkv"
+    first, last = DUPLICATE_START_PTS_MS[0], DUPLICATE_START_PTS_MS[-1]
+    duplicate_count = len(DUPLICATE_START_PTS_MS) - 1
+    command(encoder, "-v", "error", "-framerate", "25", "-i", "charts/chart-%03d.png",
+            "-frames:v", len(DUPLICATE_START_PTS_MS),
+            "-vf", f"settb=1/1000,setpts='if(lt(N,{duplicate_count}),{first},{last})'",
+            "-c:v", "ffv1", "-pix_fmt", "bgr0", "-fps_mode", "passthrough", "-enc_time_base", "1:1000",
+            "-avoid_negative_ts", "disabled", path.name, cwd=output)
+    probe = json.loads(command(ffprobe, "-v", "error", "-select_streams", "v:0", "-show_frames", "-show_streams",
+                               "-show_entries", "stream=codec_name,pix_fmt,width,height,time_base,start_pts:frame=pts",
+                               "-of", "json", path.name, cwd=output))
+    stream, = probe["streams"]
+    assert stream["codec_name"] == "ffv1" and stream["pix_fmt"] == "bgr0", stream
+    assert (stream["width"], stream["height"]) == (WIDTH, HEIGHT), stream
+    assert stream["time_base"] == "1/1000" and int(stream["start_pts"]) == first, stream
+    pts = tuple(int(frame["pts"]) for frame in probe["frames"])
+    assert pts == DUPLICATE_START_PTS_MS, pts
+    expected_rgb = bytearray()
+    for frame_id in range(len(pts)):
+        with Image.open(charts / f"chart-{frame_id:03d}.png") as source:
+            expected_rgb.extend(source.convert("RGB").tobytes())
+    assert decode_rgb(encoder, path) == expected_rgb, path
+    return {"file": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "timeBase": {"numerator": 1, "denominator": 1000}, "startPts": first,
+            "frames": [{"frameId": i, "pts": pts[i]} for i in range(len(pts))]}
 
 
 def generate(output, encoder, ffprobe):
@@ -148,6 +181,7 @@ def generate(output, encoder, ffprobe):
     assert manifest["clips"]["rotated"]["rotation"] == 90, manifest["clips"]["rotated"]
     for path in (mp4, mkv, rotated):
         verify_decoded_chart(encoder, path)
+    manifest["clips"]["firstDuplicate"] = duplicate_start_clip(encoder, ffprobe, output, charts)
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
 
@@ -159,7 +193,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     generate(args.output, args.encoder, args.ffprobe)
-    print(f"Verified H.264 fixture PTS, reordered frames, and decoded visible counters in {args.output}.")
+    print(f"Verified reordered H.264 and duplicate-timestamp FFV1 fixtures in {args.output}.")
 
 
 if __name__ == "__main__":
