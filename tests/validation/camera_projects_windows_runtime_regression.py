@@ -43,6 +43,7 @@ PRIVATE_PROFILE_MARKER = "local-profile-fixture-only"
 @dataclass(frozen=True)
 class FrameWitness:
     time_ns: int
+    requested_ns: int
     indexed_id: int
     visible_id: int
 
@@ -104,20 +105,29 @@ def make_fixture(args, work):
     front, rear = tracks[FRONT_ID], tracks[REAR_ID]
     front_entries = [entry for entry in index_frames(front) if entry[1]["sessionNs"] is not None
                      and frame_at(rear, entry[1]["sessionNs"])]
-    require(len(front_entries) >= 8 and len(rear["segments"][0]["frames"]) >= 12,
+    require(len(front_entries) >= 8 and len(rear["segments"][0]["frames"]) >= 13,
             "The archive has insufficient shared and independent frame positions")
     front_entry = front_entries[5]
     rear_segment = rear["segments"][0]
-    rear_tile_entry, rear_panel_entry = [(rear_segment, rear_segment["frames"][index]) for index in (5, 11)]
     cache = {}
 
-    def frames(track, entry, position):
-        return FrameWitness(position, entry[1]["frameId"], visible_reference(args, archive, track, entry, cache))
+    def frames(track, entry, start, requested):
+        return FrameWitness(start, requested, entry[1]["frameId"], visible_reference(args, archive, track, entry, cache))
 
-    following = frames(front, front_entry, front_entry[1]["sessionNs"])
-    independent = frames(rear, rear_tile_entry, independent_time(*rear_tile_entry))
-    panel = frames(rear, rear_panel_entry, independent_time(*rear_panel_entry))
-    require(independent != panel and independent.visible_id != panel.visible_id,
+    def independent_seek(index, fraction_divisor):
+        frame, next_frame = rear_segment["frames"][index:index + 2]
+        start = independent_time(rear_segment, frame)
+        end_pts = min(frame["outputPts"] + frame["outputDurationPts"], next_frame["outputPts"])
+        end = independent_time(rear_segment, {"outputPts": end_pts})
+        requested = start + (end - start) // fraction_divisor
+        require(start < requested < end, "The archive fixture needs an interior seek within the recorded frame")
+        return frames(rear, (rear_segment, frame), start, requested)
+
+    session_time = front_entry[1]["sessionNs"]
+    following = frames(front, front_entry, session_time, session_time)
+    independent = independent_seek(5, 3)
+    panel = independent_seek(11, 2)
+    require(independent.requested_ns != panel.requested_ns and independent.visible_id != panel.visible_id,
             "The rear camera needs different proven frames for the tile and attached scene video")
     return Fixture(seed, paths, fingerprints, archive, inventory, committed, witness / "fixtures", following, independent, panel)
 
@@ -153,9 +163,9 @@ def persisted(path, fixture, ids, before, archive):
 
     video_asset = saved_nodes[ids["video"]]["asset"]
     video = saved_nodes[ids["video"]]["video"]
-    require(video == {"robotId": REAR_ID[0], "cameraId": REAR_ID[1], "positionNs": fixture.panel.time_ns,
+    require(video == {"robotId": REAR_ID[0], "cameraId": REAR_ID[1], "positionNs": fixture.panel.requested_ns,
                       "sessionTime": False, "speed": 1, "capturePolicy": "reviewOverlay"},
-            "The placed video did not retain an independent cursor and editor-overlay policy")
+            "The placed video did not save its requested in-frame cursor and editor-overlay policy")
     require(saved_nodes[ids["video"]]["attachment"] == authored_revision(before, ids["video"])
             and saved_nodes[ids["video"]]["attachment"]["instance"] == ids["model"],
             "The saved video lost its model occurrence locator")
@@ -172,7 +182,7 @@ def persisted(path, fixture, ids, before, archive):
         require(tile["id"] == named_tile(before, identity, source)["id"], f"The portable layout reminted {identity}")
     require(front["followSession"] and not rear["followSession"] and not live["followSession"]
             and front["asset"] == rear["asset"] == video_asset and live["asset"] is None
-            and rear["positionNs"] == fixture.independent.time_ns and layout["pinnedTile"] == rear["id"],
+            and rear["positionNs"] == fixture.independent.requested_ns and layout["pinnedTile"] == rear["id"],
             "Live references, independent recording cursor or pin state were not saved")
     require(live == {"id": live["id"], "source": "live", "asset": None, "robotId": LATE_ID[0],
                      "cameraId": LATE_ID[1], "positionNs": 0, "followSession": False, "speed": 1},
@@ -206,10 +216,15 @@ def frame_visible(tile, expected):
             and (tile["width"], tile["height"]) == (WIDTH, HEIGHT))
 
 
+def independent_active(tile, expected):
+    return (frame_visible(tile, expected) and tile["frameTimeNs"] == expected.time_ns
+            and tile["requestedTimeNs"] == tile["positionNs"] == expected.requested_ns)
+
+
 def both_tracks_active(document, fixture):
     front, rear = named_tile(document, FRONT_ID, "archive"), named_tile(document, REAR_ID, "archive")
     return (frame_visible(front, fixture.following) and front["sessionTimeNs"] == fixture.following.time_ns
-            and frame_visible(rear, fixture.independent) and rear["frameTimeNs"] == fixture.independent.time_ns)
+            and independent_active(rear, fixture.independent))
 
 
 def editor_video_pixels(witness, panel_id, expected):
@@ -338,8 +353,8 @@ def seek_player(author, workspace, fixture):
                                and frame_visible(named_tile(doc, FRONT_ID, "archive"), fixture.following))
     rear_id = named_tile(following, REAR_ID, "archive")["id"]
     workspace.click(f"Follow session:{rear_id}")
-    workspace.enter(f"##CameraTileTimeNs:{rear_id}", fixture.independent.time_ns)
-    independent = workspace.wait("recorded rear tile stopped at its independent indexed frame", lambda doc:
+    workspace.enter(f"##CameraTileTimeNs:{rear_id}", fixture.independent.requested_ns)
+    independent = workspace.wait("recorded rear tile retained its seek and presented the indexed frame", lambda doc:
                                   both_tracks_active(doc, fixture)
                                   and not named_tile(doc, REAR_ID, "archive")["followsSession"])
     screenshot = workspace.capture("native-camera-layout-before-save", {
@@ -377,7 +392,7 @@ def author_video(author, workspace, ids, rear_id, fixture):
             "The video did not attach to the native viewport-selected model occurrence")
     check_transform(row(bound, video_id)["worldTransform"], world, "Scene video pose after attaching")
     author.reveal_widget("##AuthoredVideoTimeNs")
-    author.enter("##AuthoredVideoTimeNs", fixture.panel.time_ns)
+    author.enter("##AuthoredVideoTimeNs", fixture.panel.requested_ns)
     state = wait_scene_video(author, ids, fixture)
     author.scroll_top()
     return state
@@ -390,7 +405,7 @@ def wait_scene_video(author, ids, fixture):
         panel = row(doc, ids["video"])
         video = panel.get("video") or {}
         return (panel["attachmentStatus"] == "Resolved" and panel["assetStatus"] == "Ready" and panel["overlayDrawn"]
-                and video.get("positionNs") == fixture.panel.time_ns
+                and video.get("positionNs") == fixture.panel.requested_ns
                 and video.get("presentedTimeNs") == fixture.panel.time_ns
                 and (video.get("frameWidth"), video.get("frameHeight")) == (WIDTH, HEIGHT))
 
@@ -417,12 +432,12 @@ def restored_layout(doc, original, fixture, rear_id, *, missing=False):
         return False
     expected_asset = named_tile(original, REAR_ID, "archive")["assetId"]
     require(front["assetId"] == rear["assetId"] == expected_asset, "Archive tiles no longer share their portable asset")
-    if not front["followsSession"] or rear["followsSession"] or rear["positionNs"] != fixture.independent.time_ns:
+    if not front["followsSession"] or rear["followsSession"] or rear["positionNs"] != fixture.independent.requested_ns:
         return False
     if missing:
         return (not player["session"]["loaded"] and not front["visible"] and not rear["visible"]
                 and all(tile["mediaStatus"] == "Missing" for tile in (front, rear)))
-    return player["session"]["loaded"] and frame_visible(rear, fixture.independent)
+    return player["session"]["loaded"] and independent_active(rear, fixture.independent)
 
 
 def compare_objects(before, after, ids):
@@ -478,7 +493,7 @@ def exercise(args, probe, work, fixture, profile):
         workspace.click(f"Pin:{rear_id}")
         original = workspace.wait("native saved layout pinned its independent rear tile", lambda doc:
                                   doc["cameraPlayer"]["pinnedTile"] == rear_id
-                                  and frame_visible(named_tile(doc, REAR_ID, "archive"), fixture.independent))
+                                  and independent_active(named_tile(doc, REAR_ID, "archive"), fixture.independent))
         save(author, destination)
         original_doc = persisted(destination, fixture, ids, original, fixture.archive)
         return ids, rear_id, original, original_doc, {"layout": layout_image, "scene": scene}
@@ -523,6 +538,7 @@ def exercise(args, probe, work, fixture, profile):
         set_player_visible(author, False)
         video = author.wait_scene("missing recording suppresses only the video texture", lambda doc:
                                   row(doc, ids["video"])["assetStatus"] == "Missing"
+                                  and row(doc, ids["video"])["video"]["positionNs"] == fixture.panel.requested_ns
                                   and not row(doc, ids["video"])["overlayDrawn"])
         compare_objects(original, video, ids)
         missing_capture = scene_capture(author, "missing-recording-video", ids, fixture, video_available=False)
