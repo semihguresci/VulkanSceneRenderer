@@ -13322,11 +13322,15 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
     p.bim.nativeCurveStrokeDraws.selectedDrawCommands =
         &selectedBimNativeCurveStrokeDrawCommands_;
     if (const auto *floorPlan = effectiveBimFloorPlanSettings()) {
-      const auto draws = bimFloorPlanDrawCommands(
-          *subs_.bimManager, floorPlan->elevationMode, bimFilter);
-      p.bim.floorPlanDrawCommandsOwner = draws.retained;
-      p.bim.floorPlanDrawCommands = &draws.commands;
-      p.bim.floorPlan = bimFloorPlanFrameStyle(*floorPlan, !p.bim.floorPlanDrawCommands->empty());
+      bool hasDraws = false;
+      if (floorPlan->enabled) {
+        const auto draws = bimFloorPlanDrawCommands(
+            *subs_.bimManager, floorPlan->elevationMode, bimFilter);
+        p.bim.floorPlanDrawCommandsOwner = draws.retained;
+        p.bim.floorPlanDrawCommands = &draws.commands;
+        hasDraws = !draws.commands.empty();
+      }
+      p.bim.floorPlan = bimFloorPlanFrameStyle(*floorPlan, hasDraws);
     }
 
     BimCoordinationOverlayClashPair computedClash;

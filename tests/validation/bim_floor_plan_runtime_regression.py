@@ -60,6 +60,37 @@ TERRAIN_PLAN_CASES = (
     (16, "forward-raster", None), (20, "forward-raster", GROUND), (24, "forward-raster", SOURCE),
 )
 TERRAIN_PLAN_MODES = ("terrain-exclusion", "terrain-edge-control")
+VISIBILITY_SELECTED_STOREY = "visibility-fixture:storey-selected"
+VISIBILITY_FILTER_PHASES = (
+    ("source-all-off", SOURCE, 0xFFFFFFFF, False, ""),
+    ("source-all-on", SOURCE, 0xFFFFFFFF, True, ""),
+    ("source-unique-off", SOURCE, 0, False, ""),
+    ("source-unique-on", SOURCE, 0, True, ""),
+    ("source-shared-on", SOURCE, 1, True, ""),
+    ("source-restored", SOURCE, 0xFFFFFFFF, True, ""),
+    ("ground-all-on", GROUND, 0xFFFFFFFF, True, ""),
+    ("ground-unique-on", GROUND, 0, True, ""),
+    ("ground-shared-on", GROUND, 1, True, ""),
+    ("ground-restored", GROUND, 0xFFFFFFFF, True, ""),
+    ("source-exact-storey", SOURCE, 0xFFFFFFFF, True, VISIBILITY_SELECTED_STOREY),
+    ("source-exact-storey-hidden", SOURCE, 1, True, VISIBILITY_SELECTED_STOREY),
+    ("source-exact-storey-restored", SOURCE, 0xFFFFFFFF, True, VISIBILITY_SELECTED_STOREY),
+    ("ground-exact-storey", GROUND, 0xFFFFFFFF, True, VISIBILITY_SELECTED_STOREY),
+    ("ground-exact-storey-hidden", GROUND, 1, True, VISIBILITY_SELECTED_STOREY),
+    ("ground-exact-storey-restored", GROUND, 0xFFFFFFFF, True, VISIBILITY_SELECTED_STOREY),
+)
+VISIBILITY_FILTER_CASES = tuple(
+    (4 * (index + 1), technique, label, elevation, hidden, enabled, storey_id)
+    for index, (technique, (label, elevation, hidden, enabled, storey_id)) in enumerate(
+        (technique, phase) for technique in ("deferred-raster", "forward-raster")
+        for phase in VISIBILITY_FILTER_PHASES)
+)
+VISIBILITY_SVG_LINES = {
+    "source-all-on": (((40., 50.), (88., 50.)), ((112., 50.), (160., 50.))),
+    "source-unique-on": (((112., 50.), (160., 50.)),),
+    "source-shared-on": (((40., 50.), (88., 50.)), ((112., 50.), (160., 50.))),
+    "source-exact-storey-hidden": (((40., 50.), (88., 50.)),),
+}
 OVERVIEW_EXTENT = (512, 384)
 OVERVIEW_CASES = (
     (4, "deferred-off", "deferred-raster", False),
@@ -174,6 +205,24 @@ def terrain_plan_fixture(path, *, edge_control=False):
         color = {"r": 48, "g": 185, "b": 52} if terrain else {"r": 164, "g": 164, "b": 164}
         model["elements"].append({"mesh_id": index, "guid": f"panel-{index}",
                                   "type": "IfcWall" if edge_control else kind, "color": {**color, "a": 255}})
+    path.write_text(json.dumps(model, indent=2) + "\n", encoding="utf-8")
+
+
+def visibility_filter_fixture(path):
+    model = {"schema_version": "1.1.0", "meshes": [], "elements": []}
+    for index, (name, bounds) in enumerate((
+        ("unique-wall", (-3., 1.2, -.6, 2.1)),
+        ("shared-first", (.6, 1.2, 3., 2.1)),
+        ("shared-second", (.6, 1.2, 3., 2.7)),
+    ), start=1):
+        # The right occurrences have the same authored bottom edge. Hiding
+        # its first contributor must retain linework owned by the second.
+        model["meshes"].append(panel(index, bounds, 0))
+        model["elements"].append({"mesh_id": index, "guid": name, "type": "IfcWall",
+                                  "storeyName": "Repeated storey",
+                                  "storeyId": ("visibility-fixture:storey-other" if index == 3
+                                                else VISIBILITY_SELECTED_STOREY),
+                                  "color": {"r": 164, "g": 164, "b": 164, "a": 255}})
     path.write_text(json.dumps(model, indent=2) + "\n", encoding="utf-8")
 
 
@@ -294,7 +343,22 @@ def depth_transparency_cases(mode, dense):
     return DEPTH_TRANSPARENCY_RUNS[mode]
 
 
-def sequence_plan(mode, comparison, *, dense=False, replacement=None):
+def sequence_plan(mode, comparison, *, dense=False, replacement=None, drawing_output=None):
+    if mode == "visibility-filter":
+        events = []
+        technique = "deferred-raster"
+        for frame, next_technique, label, elevation, hidden, enabled, storey_id in VISIBILITY_FILTER_CASES:
+            event = {"frame": frame - 1, "bimHiddenObject": hidden, "bimStoreyIdFilter": storey_id,
+                     "bimFloorPlan": settings(enabled=enabled, elevation=elevation, color=(0, 0, 1))}
+            if next_technique != technique:
+                event["technique"] = next_technique
+            if drawing_output is not None and label in VISIBILITY_SVG_LINES:
+                event["bimDrawingExport"] = {"path": str(drawing_output / f"{next_technique}-{label}.svg"),
+                                              "mode": "plan", "paperWidthMm": 200, "paperHeightMm": 100,
+                                              "modelUnitsPerPaperMm": .05}
+            events.append(event)
+            technique = next_technique
+        return [case[0] for case in VISIBILITY_FILTER_CASES], events
     if mode in TERRAIN_PLAN_MODES:
         events = []
         technique = TERRAIN_PLAN_CASES[0][1]
@@ -548,7 +612,7 @@ def check_floor_plan_telemetry(sample, style, *, storey=None, has_lines=True, re
 
 def record(renderer, model, output, technique, mode, report, *, comparison, generate_only, check_telemetry,
            dense=False, replacement=None, msaa_samples=1, primary_model=None):
-    frames, events = sequence_plan(mode, comparison, dense=dense, replacement=replacement)
+    frames, events = sequence_plan(mode, comparison, dense=dense, replacement=replacement, drawing_output=output)
     name = f"{technique}-{mode}"
     sequence = output / f"{name}.sequence.json"
     sequence_data = {"schemaVersion": 1, "frames": frames[-1], "sampleFrames": frames, "events": events}
@@ -782,6 +846,96 @@ def run_terrain_exclusion(renderer, model, output, report, *, generate_only):
                          generate_only=generate_only, check_telemetry=True)
         if not generate_only:
             checks[mode] = check_terrain_plan(samples, edge_control=edge_control)
+
+
+def check_visibility_filter(samples, evidence, output):
+    import numpy as np
+
+    fixed_camera(samples)
+    captures = {}
+    for sample, (frame, technique, label, elevation, _, enabled, storey_id) in zip(samples, VISIBILITY_FILTER_CASES, strict=True):
+        require(sample["frame"] == frame and sample["state"]["technique"] == technique, sample["image"])
+        check_floor_plan_telemetry(sample, settings(enabled=enabled, elevation=elevation, color=(0, 0, 1)))
+        overlay = sample["state"]["bim"]["floorPlan"]
+        require(overlay["storeyFilter"] == "" and overlay["storeyIdFilter"] == storey_id,
+                f"The exact authored storey ID was not applied: {sample['image']}: {overlay}")
+        captures[technique, label] = sample
+    errors = []
+    for technique in ("deferred-raster", "forward-raster"):
+        counts = evidence.setdefault(technique, {})
+        masks = {}
+        for label, elevation, hidden, enabled, storey_id in VISIBILITY_FILTER_PHASES:
+            mask = line_mask(captures[technique, label]["pixels"], channel=2)
+            masks[label] = mask
+            left, right = np.array_split(mask, 2, axis=1)
+            counts[label] = {"uniquePixels": int(left.sum()), "sharedPixels": int(right.sum())}
+            if not enabled:
+                require(not mask.any(), f"{technique}/{label}: disabled overlay emitted blue linework")
+            else:
+                shared_visible = not (storey_id and hidden == 1)
+                if shared_visible:
+                    require(right.sum() > 40, f"{technique}/{label}: the visible shared owner lost its linework")
+                elif right.any():
+                    errors.append(f"{technique}/{label}: a co-owner outside the selected storey leaked {int(right.sum())} pixels")
+                if hidden == 0:
+                    if left.any():
+                        errors.append(f"{technique}/{label}: hidden occurrence leaked {int(left.sum())} plan pixels")
+                else:
+                    require(left.sum() > 40, f"{technique}/{label}: the visible unique owner lost its linework")
+                rows, _ = np.where(right if shared_visible else left)
+                expected_row = analytic_line_row(1.2 if elevation == SOURCE else 0)
+                require(abs(float(np.median(rows)) - expected_row) <= 3,
+                        f"{technique}/{label}: visible linework moved away from its authored elevation")
+        # Establish separately that the recipe hides the actual occurrence's
+        # mesh. A renderer ignoring the visibility request cannot pass this.
+        before = captures[technique, "source-all-off"]["pixels"].astype(np.int16)
+        hidden = captures[technique, "source-unique-off"]["pixels"].astype(np.int16)
+        changed = np.max(np.abs(before - hidden), axis=2) > 5
+        counts["meshControl"] = {"uniqueChangedPixels": int(changed[:, :WIDTH // 2].sum()),
+                                 "sharedChangedPixels": int(changed[:, WIDTH // 2:].sum())}
+        require(counts["meshControl"]["uniqueChangedPixels"] > 100
+                and counts["meshControl"]["sharedChangedPixels"] == 0,
+                f"{technique}: the hide-selection recipe did not hide only its authored wall: {counts['meshControl']}")
+        for elevation in ("source", "ground"):
+            original = masks[f"{elevation}-all-on"]
+            for label in (f"{elevation}-shared-on", f"{elevation}-restored",
+                          f"{elevation}-exact-storey", f"{elevation}-exact-storey-restored"):
+                np.testing.assert_array_equal(masks[label], original,
+                                              err_msg=f"{technique}/{label}: shared ownership or restored visibility changed")
+            np.testing.assert_array_equal(masks[f"{elevation}-unique-on"][:, WIDTH // 2:],
+                                          original[:, WIDTH // 2:],
+                                          err_msg=f"{technique}: hiding the unique wall changed the unrelated shared edge")
+            np.testing.assert_array_equal(masks[f"{elevation}-exact-storey-hidden"][:, :WIDTH // 2],
+                                          original[:, :WIDTH // 2],
+                                          err_msg=f"{technique}: storey plus hide changed the visible unique edge")
+    check_visibility_filter_svgs(output, evidence.setdefault("svg", {}))
+    require(not errors, "\n".join(errors))
+
+
+def check_visibility_filter_svgs(output, evidence):
+    import xml.etree.ElementTree as ET
+    import numpy as np
+
+    namespace = "{http://www.w3.org/2000/svg}"
+    for technique in ("deferred-raster", "forward-raster"):
+        for label, expected in VISIBILITY_SVG_LINES.items():
+            path = output / f"{technique}-{label}.svg"
+            root = ET.parse(path).getroot()
+            require(root.tag == namespace + "svg" and root.attrib["width"] == "200.000mm"
+                    and root.attrib["height"] == "100.000mm", f"Wrong plan SVG paper size: {path}")
+            lines = []
+            for line in root.iter(namespace + "line"):
+                require(line.attrib["data-layer"] == "floor-plan-source-elevation"
+                        and line.attrib["stroke"] == "rgb(0,0,255)", f"Wrong authored plan SVG style: {path}")
+                points = tuple(sorted(((float(line.attrib["x1"]), float(line.attrib["y1"])),
+                                       (float(line.attrib["x2"]), float(line.attrib["y2"])))))
+                lines.append(points)
+            require(len(lines) == len(expected), f"{path}: expected visible lines {expected}, got {lines}")
+            np.testing.assert_allclose(sorted(lines), expected, atol=.002, rtol=0,
+                                       err_msg=f"{path}: a hidden occurrence or excluded co-owner survived SVG export")
+            evidence[f"{technique}/{label}"] = {"path": str(path), "lineCount": len(lines),
+                                                 "paperLinesMm": sorted(lines),
+                                                 "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
 def check_overview_transparency(samples):
@@ -1339,6 +1493,8 @@ def main():
                          help="reload a BIM model in Forward and verify its plan across raster switches")
     focused.add_argument("--terrain-exclusion-only", action="store_true",
                          help="verify terrain stays visible without adding BIM plan lines in Deferred and Forward")
+    focused.add_argument("--visibility-filter-only", action="store_true",
+                         help="verify hidden occurrences lose plan lines while visible shared edges remain")
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--managed-output", action="store_true", help="write to a new run directory under --output")
     baseline = parser.add_mutually_exclusive_group()
@@ -1354,7 +1510,8 @@ def main():
     depth_only = (args.depth_transparency_only or args.dense_depth_transparency_only
                   or args.msaa_depth_transparency_only)
     if (args.storey_filter_only or args.shadow_cascades_only or args.gui_reload_only
-            or args.ssr_glass_only or args.ssr_diagnostic_only or args.terrain_exclusion_only or depth_only
+            or args.ssr_glass_only or args.ssr_diagnostic_only or args.terrain_exclusion_only
+            or args.visibility_filter_only or depth_only
             ) and expect_missing:
         parser.error("Focused raster checks require working overlays")
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
@@ -1379,10 +1536,12 @@ def main():
         depth_transparency_fixture(model, dense=args.dense_depth_transparency_only)
     elif args.shadow_cascades_only:
         shadow_cascades_fixture(model)
+    elif args.visibility_filter_only:
+        visibility_filter_fixture(model)
     elif not args.terrain_exclusion_only:
         (storey_fixture if args.storey_filter_only else fixture)(model)
     comparison = ("forward-raster" if args.storey_filter_only or args.shadow_cascades_only or args.gui_reload_only
-                  or ssr_only or depth_only or args.terrain_exclusion_only
+                  or ssr_only or depth_only or args.terrain_exclusion_only or args.visibility_filter_only
                   else args.comparison)
     report = {"fixture": str(model), "comparison": comparison,
               "expectedMissingPathOverlay": args.expect_missing_path_overlay,
@@ -1391,6 +1550,15 @@ def main():
     if not args.generate_only:
         report["executableSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
     try:
+        if args.visibility_filter_only:
+            samples = record(renderer, model, output, "deferred-raster", "visibility-filter", report,
+                             comparison=comparison, generate_only=args.generate_only, check_telemetry=True)
+            if not args.generate_only:
+                check_visibility_filter(samples, report["checks"].setdefault("visibilityFilter", {}), output)
+                require(hashlib.sha256(renderer.read_bytes()).hexdigest() == report["executableSha256"],
+                        "Renderer executable changed during capture")
+                report["passed"] = True
+            return 0
         if depth_only or args.shadow_cascades_only or args.gui_reload_only or ssr_only or args.terrain_exclusion_only:
             if args.ssr_glass_only:
                 samples = record(renderer, model, output, "deferred-raster", "ssr-glass", report,

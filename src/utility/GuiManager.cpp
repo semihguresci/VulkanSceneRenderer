@@ -13608,7 +13608,7 @@ void GuiManager::drawSceneControls(
         const bool hasLinework = !bimInspection.hasFloorPlanLineworkForView ||
             bimInspection.hasFloorPlanLineworkForView(bimFloorPlanOverlayState_.elevationMode);
         if (!hasLinework) {
-          ImGui::TextWrapped("No floor-plan linework for this elevation and storey selection.");
+          ImGui::TextWrapped("No floor-plan linework matches this elevation and the current BIM filters.");
         } else if (route == BimFloorPlanViewportRoute::ExcludedByDisplayMode) {
           ImGui::TextWrapped("This display mode hides floor plans. Select Lit to see the overlay.");
         } else if (route == BimFloorPlanViewportRoute::Overview) {
