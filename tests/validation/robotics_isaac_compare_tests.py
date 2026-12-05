@@ -655,6 +655,48 @@ class SdkCompletionReceiptTests(BundleWorkspace):
             with self.subTest(field=field), self.assertRaises(RuntimeError):
                 self.check_worker(dict(self.report, **{field: value}))
 
+    def test_sdk_process_rejects_missing_or_incorrect_applied_pose_axes(self):
+        poses = self.report["poseWitnesses"]
+        for field in ("forward", "left", "up"):
+            missing = copy.deepcopy(poses)
+            del missing[1][field]
+            mirrored = copy.deepcopy(poses)
+            mirrored[1][field] = [-component for component in mirrored[1][field]]
+            for label, rows in (("missing", missing), ("mirrored", mirrored)):
+                with self.subTest(field=field, variant=label), self.assertRaisesRegex(RuntimeError, r"Kit robot tick"):
+                    self.check_worker(dict(self.report, poseWitnesses=rows))
+
+    def test_sdk_process_rejects_inconsistent_or_invalid_applied_pose_matrix(self):
+        poses = self.report["poseWitnesses"]
+        matrix = poses[1]["worldMatrixRows"]
+        missing = copy.deepcopy(poses)
+        del missing[1]["worldMatrixRows"]
+        with self.subTest(variant="missing"), self.assertRaisesRegex(RuntimeError, "worldMatrixRows"):
+            self.check_worker(dict(self.report, poseWitnesses=missing))
+        for label, rows in (
+            ("short", matrix[:3]),
+            ("transposed", [list(column) for column in zip(*matrix)]),
+            ("mirrored", [*matrix[:2], [0., 0., -1., 0.], matrix[3]]),
+            ("translation", [*matrix[:3], [matrix[3][0] + 1., *matrix[3][1:]]]),
+            ("non-affine", [[*matrix[0][:3], .25], *matrix[1:]]),
+            ("boolean", [*matrix[:3], [*matrix[3][:3], True]]),
+        ):
+            changed = copy.deepcopy(poses)
+            changed[1]["worldMatrixRows"] = rows
+            with self.subTest(variant=label), self.assertRaisesRegex(RuntimeError, "worldMatrixRows"):
+                self.check_worker(dict(self.report, poseWitnesses=changed))
+
+    def test_sdk_process_rejects_missing_or_incorrect_camera_settings(self):
+        settings = self.report["renderSettings"]
+        missing = dict(self.report)
+        del missing["renderSettings"]
+        with self.subTest(field="renderSettings", variant="missing"), self.assertRaisesRegex(RuntimeError, "DLSS Quality"):
+            self.check_worker(missing)
+        for field, value in (("resolution", [128, 256]), ("resolution", [256., 256]),
+                             ("dlssExecMode", 0), ("dlssExecMode", 2.0)):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(RuntimeError, "DLSS Quality"):
+                self.check_worker(dict(self.report, renderSettings={**settings, field: value}))
+
     def test_sdk_process_rejects_incorrect_or_malformed_usd_hit_values(self):
         for field, value in (("distanceMeters", 4.), ("distanceMeters", math.nan),
                              ("positionMeters", [4., 1., 2.]), ("positionMeters", [4., 2.]),

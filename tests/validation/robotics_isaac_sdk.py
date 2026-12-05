@@ -26,6 +26,7 @@ ANGLE_TOLERANCE_RADIANS = 2e-5
 RAY_TOLERANCE_METERS = 2e-5
 RAY_NORMAL_COMPONENT_TOLERANCE = 2e-5
 RESOLUTION = (256, 256)
+DLSS_QUALITY_MODE = 2
 MAX_LOAD_UPDATES = 180
 MAX_QUERY_UPDATES = 180
 MAX_RENDER_UPDATES = 60
@@ -101,6 +102,11 @@ def _check_vector(actual, expected, tolerance, label):
         for value, target in zip(actual, expected)), f"{label}: expected {expected}, got {actual}")
 
 
+def _pose_axes(yaw):
+    cosine, sine = math.cos(yaw), math.sin(yaw)
+    return {"forward": [cosine, sine, 0.], "left": [-sine, cosine, 0.], "up": [0., 0., 1.]}
+
+
 def _ga_version(actual, expected, label):
     # Build metadata does not change the GA release. Pre-release tags do.
     core = str(actual).split("+", 1)[0]
@@ -166,8 +172,25 @@ def verify_sdk_receipt(report, backend, bundle, evidence):
         _require(math.isclose(seconds, tick / bundle["ticksPerSecond"], rel_tol=0., abs_tol=1e-9)
                  and abs(math.remainder(yaw - expected["yawRadians"], math.tau)) <= ANGLE_TOLERANCE_RADIANS,
                  f"{label}: SDK receipt time or heading differs from the native pose")
-        check_vector(vector(row.get("positionMeters"), f"{label} position"), expected["positionMeters"],
-                     f"{label} position", POSITION_TOLERANCE_METERS)
+        position = vector(row.get("positionMeters"), f"{label} position")
+        check_vector(position, expected["positionMeters"], f"{label} position", POSITION_TOLERANCE_METERS)
+        axes = []
+        for field, expected_axis in _pose_axes(expected["yawRadians"]).items():
+            axis = vector(row.get(field), f"{label} {field}")
+            check_vector(axis, expected_axis, f"{label} {field}", ANGLE_TOLERANCE_RADIANS)
+            axes.append(axis)
+
+        # Gf uses row vectors. Rows 0–2 are the transformed unit axes and the
+        # last row holds translation. The final column makes the matrix affine.
+        matrix = row.get("worldMatrixRows")
+        _require(isinstance(matrix, list) and len(matrix) == 4
+                 and all(isinstance(part, list) and len(part) == 4 for part in matrix),
+                 f"{label} worldMatrixRows must contain four rows of four finite numbers")
+        affine_rows = [axis + [0.] for axis in axes]
+        affine_rows.append(position + [1.])
+        for index, (part, expected_part) in enumerate(zip(matrix, affine_rows, strict=True)):
+            matrix_label = f"{label} worldMatrixRows row {index}"
+            check_vector([finite_number(value, matrix_label) for value in part], expected_part, matrix_label, 1e-9)
 
     rays = bundle["rays"]
     names = [ray["name"] for ray in rays]
@@ -209,6 +232,12 @@ def verify_sdk_receipt(report, backend, bundle, evidence):
         check_vector(vector(usd["positionMeters"], f"{usd_label} position"), position, f"{usd_label} position")
         check_vector(vector(usd["normalWorld"], f"{usd_label} normal"), ray["normalWorld"], f"{usd_label} normal")
 
+    settings = report.get("renderSettings")
+    _require(isinstance(settings, dict), "SDK receipt is missing the expected camera settings and DLSS Quality mode")
+    resolution, mode = settings.get("resolution"), settings.get("dlssExecMode")
+    _require(resolution == list(RESOLUTION) and all(type(value) is int for value in resolution)
+             and type(mode) is int and mode == DLSS_QUALITY_MODE,
+             "SDK receipt is missing the expected camera settings and DLSS Quality mode")
     render = report.get("renderWitness")
     _require(isinstance(render, dict) and render.get("resolution") == list(RESOLUTION),
              "SDK receipt is missing the expected camera resolution")
@@ -325,11 +354,8 @@ def _pose_witnesses(app, stage, bundle, report):
         measured.append(witness)
         report["poseWitnesses"] = measured
         _check_vector(position, expected["positionMeters"], POSITION_TOLERANCE_METERS, f"Kit robot tick {tick} position")
-        _check_vector(forward, [math.cos(expected_yaw), math.sin(expected_yaw), 0.],
-                      ANGLE_TOLERANCE_RADIANS, f"Kit robot tick {tick} +X")
-        _check_vector(left, [-math.sin(expected_yaw), math.cos(expected_yaw), 0.],
-                      ANGLE_TOLERANCE_RADIANS, f"Kit robot tick {tick} +Y")
-        _check_vector(up, [0., 0., 1.], ANGLE_TOLERANCE_RADIANS, f"Kit robot tick {tick} +Z")
+        for field, expected_axis in _pose_axes(expected_yaw).items():
+            _check_vector(witness[field], expected_axis, ANGLE_TOLERANCE_RADIANS, f"Kit robot tick {tick} {field}")
         _require(abs(yaw_error) <= ANGLE_TOLERANCE_RADIANS, f"Kit robot tick {tick} yaw mismatch")
     _seek(app, timeline, 0.)
 
@@ -562,11 +588,10 @@ def _configure_render_witness(settings, report):
     # Isaac Sim 6.2 documents incorrect edges in Performance mode at small
     # render-product resolutions. Use Quality for the 256px witness camera.
     path = "/rtx/post/dlss/execMode"
-    quality = 2
-    settings.set_int(path, quality)
+    settings.set_int(path, DLSS_QUALITY_MODE)
     applied_mode = settings.get_as_int(path)
     report["renderSettings"] = {"resolution": list(RESOLUTION), "dlssExecMode": applied_mode}
-    _require(applied_mode == quality, f"Kit did not set DLSS Quality: {report['renderSettings']}")
+    _require(applied_mode == DLSS_QUALITY_MODE, f"Kit did not set DLSS Quality: {report['renderSettings']}")
 
 
 def _render_witnesses(app, stage, verified, evidence, report):

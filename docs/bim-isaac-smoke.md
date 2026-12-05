@@ -93,7 +93,10 @@ artifacts at small resolutions in the default Performance mode. [Replicator came
 and any failure. For simulator runs, `sdk-process.log` captures Kit output and
 `sdk/` holds the runtime report and camera evidence. A successful result requires
 the worker to exit successfully and leave matching bundle fingerprints, pose and
-collision witnesses, and camera artifacts. The parent compares the saved OpenUSD
+collision witnesses, and camera artifacts. The parent verifies the robot's
+saved world transform, including all three oriented axes and the translation,
+against the native replay pose. It also checks the camera resolution and DLSS
+Quality readback. The parent compares the saved OpenUSD
 and PhysX hit distances, world positions, and signed normals with the native
 collision witnesses. An OpenUSD hit must report a triangle index, and a miss must
 carry empty hit fields. The verifier checks the artifact hashes, compares the
