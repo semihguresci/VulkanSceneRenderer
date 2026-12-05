@@ -18,7 +18,10 @@ from PIL import Image
 
 import camera_session_runtime_regression as session_test
 import video_hardware_runtime_regression as hardware_test
-from live_camera_rtsp_runtime_regression import NO_WINDOW, loopback_port, require, start, start_relay, write_json
+from live_camera_rtsp_runtime_regression import (
+    NO_WINDOW, VALIDATION_LAYER, inspect_native_validation, loopback_port, native_validation_environment, require,
+    start, start_relay, write_json,
+)
 from rtsp_video_hardware_regression import wait_publishers
 from video_pts_fixtures import HEIGHT, PALETTE, WIDTH
 
@@ -190,7 +193,8 @@ def playback_wave(args, recorder, progress, folder, wave, confirmations, env, ba
         return [job.result() for job in pending]
 
 
-def verify_segment(args, clip, path, segment, backend, source_colors, *, size=(WIDTH, HEIGHT), fallback=False):
+def verify_segment(args, clip, path, segment, backend, source_colors, *, size=(WIDTH, HEIGHT), fallback=False,
+                   decode_backend=None):
     encoder = same_hardware(segment["encodeHardware"], backend, 8, f"{path} encoder")
     stream, decoded, _ = hardware_test.read_frames(args.ffprobe, path)
     rows = segment["frames"]
@@ -201,8 +205,8 @@ def verify_segment(args, clip, path, segment, backend, source_colors, *, size=(W
             f"MP4 segment is not the indexed independently decodable H.264 media: {path}")
     span, = segment["sourceDecodeSpans"]
     require(span["firstFrameId"] == rows[0]["frameId"], f"Source decoder provenance did not cover the committed segment {path}")
-    source = same_hardware(span["hardware"], backend, 32, f"{path} decoder")
-    if not fallback:
+    source = same_hardware(span["hardware"], decode_backend or backend, 32, f"{path} decoder")
+    if not fallback and (decode_backend or backend) == backend:
         require(source.get("vulkanDeviceUuid") == encoder.get("vulkanDeviceUuid"), f"{path} changed Vulkan adapters between directions")
     ids, colors = hardware_test.visible_frames(args.ffmpeg, path, len(rows), tolerance=RGB_TOLERANCE)
     verified = []
@@ -251,7 +255,7 @@ def checkpoint_device_trace(tracks, backend, log, *, decode_backend=None):
             "expectedDecodeDeviceOpens": decode_devices, "tracks": counts}
 
 
-def verify_recording(args, folder, progress, backend, reference, playback, started, wall_seconds):
+def verify_recording(args, folder, progress, backend, decode_backend, reference, playback, started, wall_seconds):
     index = session_test.inspect_session(args, progress.archive)
     write_json(folder / "archive-index.json", index)
     summary = native_json(folder / "recorder.log")
@@ -265,7 +269,8 @@ def verify_recording(args, folder, progress, backend, reference, playback, start
                 and status["state"] == "complete", f"No completed live reencode track for {clip.name}")
         track_path = progress.archive / track["directory"]
         source_colors = reference[clip.name]["frames"]
-        segments = [verify_segment(args, clip, track_path / segment["media"], segment, backend, source_colors)
+        segments = [verify_segment(args, clip, track_path / segment["media"], segment, backend, source_colors,
+                                   decode_backend=decode_backend)
                     for segment in track["segments"]]
         require(status["sourceDecodeHardware"] == segments[-1]["sourceDecodeHardware"]
                 == track["recordingStatus"]["sourceDecodeHardware"], f"Latest source decoder diagnostic is missing on {clip.name}")
@@ -308,8 +313,9 @@ def verify_recording(args, folder, progress, backend, reference, playback, start
             "recorderPeakWorkingSetBytes": progress.peak_working_set, "committedFramesPerSecond": total / wall_seconds,
             "tracks": verified, "concurrentArchivePlayback": playback,
             "playbackLatencyMs": measurements([item["latencyMs"] for item in playback])}
-    if args.verify_checkpoint_device_reuse:
-        result["checkpointDeviceTrace"] = checkpoint_device_trace(tracks, backend, folder / "recorder.log")
+    if args.verify_checkpoint_device_reuse or args.strict_vulkan_checkpoints:
+        result["checkpointDeviceTrace"] = checkpoint_device_trace(tracks, backend, folder / "recorder.log",
+                                                                  decode_backend=decode_backend)
     return result
 
 
@@ -317,9 +323,17 @@ def record_policy(args, sources, backend, reference):
     folder = args.output / backend
     folder.mkdir()
     archive = folder / "archive"
-    hardware = hardware_test.hardware_settings(backend, backend, shared_device=args.device)
+    decode_backend = "software" if args.strict_vulkan_checkpoints else backend
+    hardware = hardware_test.hardware_settings(decode_backend, backend, shared_device=args.device)
     recorder_env = hardware
-    if args.verify_checkpoint_device_reuse:
+    if args.strict_vulkan_checkpoints:
+        validation = native_validation_environment(SimpleNamespace(output=folder, validation_layer_dir=args.validation_layer_dir))
+        # Ignore external Vulkan driver overrides, validation filters and layer settings.
+        layer_keys = ("VK_LAYER_PATH", "VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_DISABLE", "VK_LAYER_SETTINGS_PATH",
+                      "VK_LOADER_DEBUG", "VK_KHRONOS_VALIDATION_VALIDATE_SYNC")
+        recorder_env = {key: value for key, value in hardware.items() if not key.upper().startswith("VK_")}
+        recorder_env.update({key: validation[key] for key in layer_keys})
+    elif args.verify_checkpoint_device_reuse:
         hardware.pop("VK_LOADER_DEBUG", None)
         recorder_env = {**hardware, "VK_LOADER_DEBUG": "layer"}
     with ExitStack() as stack:
@@ -334,7 +348,7 @@ def record_policy(args, sources, backend, reference):
             confirmations = session_test.wait_recording(recorder, lambda: progress.checkpoint(previous),
                 f"a new committed segment on every track for archive playback wave {wave}", timeout=8)
             previous = [len(paths) for paths in confirmations]
-            playback += playback_wave(args, recorder, progress, folder, wave, confirmations, hardware, backend)
+            playback += playback_wave(args, recorder, progress, folder, wave, confirmations, hardware, decode_backend)
         while recorder.poll() is None:
             require(time.perf_counter() - started < RECORD_SECONDS + 5, "Recorder failed to stop at the bounded duration")
             progress.poll()
@@ -343,7 +357,15 @@ def record_policy(args, sources, backend, reference):
         wall_seconds = time.perf_counter() - started
         require(recorder.returncode == 0 and all(publisher.poll() is None for publisher in publishers),
                 f"Recording or live input failed under {backend}. See {folder}")
-    return verify_recording(args, folder, progress, backend, reference, playback, started, wall_seconds)
+    if args.strict_vulkan_checkpoints:
+        validation = inspect_native_validation(folder / "recorder.log", args.validation_layer_dir,
+                                               args.validation_layer_library)
+        validation["passed"] = validation["passed"] and not validation["uniqueVuids"]
+        write_json(folder / "vulkan-validation.json", validation)
+    result = verify_recording(args, folder, progress, backend, decode_backend, reference, playback, started, wall_seconds)
+    if args.strict_vulkan_checkpoints:
+        result["vulkanValidation"] = validation
+    return result
 
 
 def compare_policies(results, *, clips=TRACKS, min_matched_seconds=MIN_MATCHED_SECONDS):
@@ -489,32 +511,79 @@ def main():
                         help="Trace recorder device creation and verify reuse across ordinary checkpoints")
     checks.add_argument("--verify-fallback-checkpoint-device-reuse", action="store_true",
                         help="Verify one Vulkan device open when the selected adapter rejects 128×96 H.264 encode")
+    checks.add_argument("--strict-vulkan-checkpoints", action="store_true",
+                        help="Verify retained Vulkan encoders through recorder shutdown with strict Vulkan validation")
+    parser.add_argument("--validation-layer-dir", type=Path, help="Pinned Khronos validation layer for strict recording")
+    parser.add_argument("--vulkan-loader", type=Path, help="Pinned Vulkan loader used beside the strict recorder executable")
     args = parser.parse_args()
     if os.name != "nt" or args.device < 0:
         parser.error("The launch and resource measurements require Windows and a nonnegative Vulkan device ordinal")
     for flag in ("ffmpeg", "ffprobe", "mediamtx", "renderer"):
         setattr(args, flag, getattr(args, flag).resolve(strict=True))
+    if args.strict_vulkan_checkpoints:
+        if not args.validation_layer_dir or not args.vulkan_loader:
+            parser.error("--strict-vulkan-checkpoints requires --validation-layer-dir and --vulkan-loader")
+        try:
+            args.validation_layer_dir = args.validation_layer_dir.resolve(strict=True)
+            manifest = args.validation_layer_dir / "VkLayer_khronos_validation.json"
+            layer = json.loads(manifest.read_bytes())["layer"]
+            args.validation_layer_library = (args.validation_layer_dir / layer["library_path"]).resolve(strict=True)
+            require(layer["name"] == VALIDATION_LAYER and args.validation_layer_library.is_relative_to(args.validation_layer_dir),
+                    "The Khronos layer manifest must identify its local validation library")
+            loader_pin = args.vulkan_loader.resolve(strict=True)
+            app_loader = args.renderer.with_name("vulkan-1.dll")
+            loader_fingerprint = hardware_test.fingerprint(loader_pin)
+            require(hardware_test.fingerprint(app_loader) == loader_fingerprint,
+                    "The recorder's app-local vulkan-1.dll must match --vulkan-loader")
+            validation_inputs = {"loader": str(app_loader), "loaderPin": str(loader_pin),
+                                 "loaderFingerprint": loader_fingerprint, "layerManifest": str(manifest),
+                                 "layerManifestFingerprint": hardware_test.fingerprint(manifest),
+                                 "layerLibraryFingerprint": hardware_test.fingerprint(args.validation_layer_library)}
+        except (OSError, ValueError, KeyError, TypeError, AssertionError, RuntimeError) as error:
+            parser.error(f"Cannot pin the strict recorder Vulkan runtime: {error}")
+    elif args.validation_layer_dir or args.vulkan_loader:
+        parser.error("--validation-layer-dir and --vulkan-loader require --strict-vulkan-checkpoints")
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
     result = {"schema": "container.camera-session-video-hardware-comparison", "version": 1, "passed": False,
               "renderer": str(args.renderer), "rendererFingerprint": hardware_test.fingerprint(args.renderer),
               "vulkanDeviceOrdinal": args.device, "policies": {}}
+    if args.strict_vulkan_checkpoints:
+        result.update(mode="strictVulkanCheckpoints", sourceDecode="software", validationInputs=validation_inputs,
+                      independentTools={name: {"path": str(getattr(args, name)),
+                                               **hardware_test.fingerprint(getattr(args, name))}
+                                        for name in ("ffmpeg", "ffprobe")})
     try:
         if args.verify_fallback_checkpoint_device_reuse:
             record_fallback_checkpoints(args, result)
         else:
             sources, reference = make_sources(args)
-            for backend in POLICIES:
+            for backend in (("vulkan",) if args.strict_vulkan_checkpoints else POLICIES):
                 result["policies"][backend] = record_policy(args, sources, backend, reference)
-            result["comparison"] = compare_policies(result["policies"])
+            if not args.strict_vulkan_checkpoints:
+                result["comparison"] = compare_policies(result["policies"])
             require(all(hardware_test.fingerprint(clip.path(sources)) == reference[clip.name]["fingerprint"] for clip in TRACKS),
                     "A publisher changed the shared authored video sources")
-        if args.verify_checkpoint_device_reuse or args.verify_fallback_checkpoint_device_reuse:
+        if args.verify_checkpoint_device_reuse or args.verify_fallback_checkpoint_device_reuse or args.strict_vulkan_checkpoints:
             for backend, policy in result["policies"].items():
                 trace = policy["checkpointDeviceTrace"]
                 actual, expected = trace["actualDeviceOpens"], trace["expectedDeviceOpens"]
                 require(actual == expected,
                         f"{backend} checkpoint device creation count: expected {expected}, observed {actual}. See {trace['log']}")
+        if args.strict_vulkan_checkpoints:
+            policy = result["policies"]["vulkan"]
+            trace = policy["checkpointDeviceTrace"]
+            require(trace["expectedDecodeDeviceOpens"] == 0 and trace["actualDeviceOpens"] == len(TRACKS)
+                    and all(track["closures"] == ["checkpoint"] * track["ordinaryCheckpoints"] + ["stop"]
+                            for track in trace["tracks"].values()),
+                    f"Expected one retained Vulkan encoder device per continuously recorded track: {trace}")
+            uuids = {segment["encodeHardware"]["vulkanDeviceUuid"] for track in policy["tracks"].values()
+                     for segment in track["segments"]}
+            require(len(uuids) == 1 and UUID(next(iter(uuids))).int != 0,
+                    f"The strict recorder did not consistently encode on one identifiable Vulkan adapter: {uuids}")
+            result["vulkanDeviceUuid"] = next(iter(uuids))
+            validation = policy["vulkanValidation"]
+            require(validation["passed"], f"The recorder failed strict Vulkan validation: {validation}")
         result["passed"] = True
     except (OSError, ValueError, AssertionError, RuntimeError, subprocess.SubprocessError) as error:
         result["failure"] = str(error)

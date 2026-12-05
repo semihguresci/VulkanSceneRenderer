@@ -423,6 +423,41 @@ forced Vulkan policies. It verifies the missing video extension in both
 fallback diagnostics and independently checks the exported video. SwiftShader
 can supply the Vulkan device for this check.
 
+#### Verify Vulkan encoder teardown
+
+For Vulkan H.264 encoding, build against FFmpeg 9.1 or a shared SDK that
+includes the queued image-view cleanup.
+Set `CONTAINER_FFMPEG_ROOT` to that SDK when configuring the Release build so
+the headers, import libraries, and runtime are selected together. For Windows,
+the qualification SDK is `ffmpeg-n9.1-10-g918444b930-win64-lgpl-shared-9.1.zip`
+from the pinned release below. It provides Vulkan H.264 and OpenH264. Its
+published SHA-256 is `a10520afb9358a049ced472f598f4bbefbdf57ae38e0c49e6474518375e264cd`.
+[FFmpeg 9.1 release](https://ffmpeg.org/download.html#release_9.1) ·
+[Upstream cleanup](https://github.com/FFmpeg/FFmpeg/commit/ddfa842088cd86bd48bc4533f10a4b5badcbd02d) ·
+[Windows SDK and checksums](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-04-12-45) ·
+[FFmpeg source revision](https://github.com/FFmpeg/FFmpeg/tree/918444b930d1a89176b21e131d013d26c53748c9) ·
+[Package the matching runtime and sources](build-and-test.md#package-optional-ffmpeg-video-support)
+
+Use the directory containing the Khronos validation manifest as `$layer`.
+Point `$vkLoader` to the Vulkan loader that the build stages beside the renderer.
+
+```powershell
+python -B tests/validation/video_export_runtime_regression.py `
+  --renderer "$build/VulkanSceneRenderer.exe" --ffmpeg $ffmpeg --ffprobe $ffprobe `
+  --output out/vulkan-encode-teardown --validation-layer-dir $layer --vulkan-teardown-validation
+
+python -B tests/validation/camera_session_video_hardware_regression.py `
+  --renderer "$build/VulkanSceneRenderer.exe" --mediamtx $mediamtx `
+  --ffmpeg $x264 --ffprobe $ffprobe --output out/vulkan-encode-checkpoints `
+  --strict-vulkan-checkpoints --validation-layer-dir $layer --vulkan-loader $vkLoader
+```
+
+The export check independently decodes three completed H.264 exports and
+cancels a fourth while the Vulkan encoder is active. The recorder check decodes
+the published segments and checks that one Vulkan encode device per track
+serves successive checkpoints. Both checks require Vulkan encoding and reject
+validation errors, including errors during device shutdown.
+
 #### Four-track Windows results
 
 The Release test on an RTX 2080 SUPER used four progressive 8-bit 4:2:0

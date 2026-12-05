@@ -254,6 +254,128 @@ def verify_vulkan_profile_validation(args, renderer, ffmpeg, ffprobe, work):
         write_json(work / "results.json", report)
 
 
+def active_encode_receipt(contents):
+    """Read only complete mappings flushed after successful encoder.append calls."""
+    header, separator, rows = contents.partition(',\n"frames":[\n')
+    if not separator:
+        return None
+    try:
+        metadata = json.loads(header + "}")
+    except json.JSONDecodeError:
+        return None
+    mappings = []
+    for line in rows.splitlines():
+        try:
+            row = json.loads(line.rstrip(","))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and {"frameIndex", "outputPts", "durationPts"} <= row.keys():
+            mappings.append(row)
+    if len(mappings) < 8:
+        return None
+    return {"metadata": metadata, "admittedFrames": len(mappings),
+            "firstMapping": mappings[0], "lastMapping": mappings[-1]}
+
+
+def verify_active_vulkan_cancellation(args, renderer, work):
+    from display_capture_test_support import validation_log_error
+    from live_camera_rtsp_runtime_regression import inspect_native_validation, native_validation_environment
+
+    work.mkdir()
+    pngs = render_queue_source(work)
+    original = hashes(pngs)
+    # This bounded ordinary queue outlasts the observer even on a fast encoder.
+    # The observer interrupts after the first flushed mappings, not after a timer.
+    count = 65_536
+    manifest = write_json(work / "cancel-input.json", {
+        "version": 1, "timeBase": MILLISECOND,
+        "frames": [{"path": pngs[index % len(pngs)].name, "tick": 100 + 40 * index,
+                    "frameIndex": index + 1, "includesUi": False, "cameraNode": 4} for index in range(count)],
+    })
+    movie = work / "cancelled.mp4"
+    job = make_job("renderQueue", manifest, movie, includesUi=False, encoding="h264Mp4", bitrate=2_000_000,
+                   timing="cfr", frameRate=RATE_25, encoderBackend="vulkan", encoderDevice=0)
+    del job["finalDurationPts"]
+    request = write_json(work / "cancel-job.json", job)
+    environment = native_validation_environment(argparse.Namespace(output=work, validation_layer_dir=args.validation_layer_dir))
+    environment.update(CONTAINER_VIDEO_ENCODE="vulkan", CONTAINER_VIDEO_ENCODE_DEVICE="0")
+    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    log = work / "cancel-job.log"
+    report = {"passed": False, "job": job, "nativeLog": str(log), "sourceFrameCount": count}
+    process = None
+    try:
+        with log.open("wb") as stream:
+            process = subprocess.Popen([str(renderer), "--export-video", str(request)], stdout=stream,
+                                       stderr=subprocess.STDOUT, cwd=renderer.parent, env=environment, **group)
+            deadline = time.monotonic() + 30
+            while True:
+                assert process.poll() is None, f"Export completed before active cancellation: {log}"
+                witness = None
+                for partial in work.glob(".container-video-*/receipt.json"):
+                    try:
+                        contents = partial.read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        continue
+                    witness = active_encode_receipt(contents)
+                    if witness:
+                        break
+                if witness:
+                    hardware = witness["metadata"]["encodeHardware"]
+                    assert hardware["backend"] == "vulkan" and hardware["device"] \
+                        and 0 < hardware["surfaceLimit"] <= 64 and not hardware["reason"], hardware
+                    assert 8 <= witness["admittedFrames"] < count, witness
+                    assert not movie.exists() and not Path(f"{movie}.video.json").exists(), movie
+                    retained = work / "active-encode-receipt.txt"
+                    retained.write_text(contents, encoding="utf-8")
+                    witness.update(retainedReceipt=str(retained), stagedReceipt=str(partial),
+                                   stagedMovieBytes=(partial.parent / "movie.mp4").stat().st_size)
+                    report["activeEncoder"] = witness
+                    assert process.poll() is None, "The active encoder completed before its targeted interrupt"
+                    break
+                assert time.monotonic() < deadline, f"No active Vulkan encoder receipt: {log}"
+                time.sleep(.01)
+            process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+            code = process.wait(30)
+        report["exitCode"] = code
+        validation = inspect_native_validation(log, args.validation_layer_dir, args.validation_layer_library)
+        validation.update(allNativeMessages=log.read_text(encoding="utf-8", errors="replace"),
+                          validationClean=validation["passed"])
+        report["vulkanValidation"] = validation
+        assert code == 130, f"Active offline encode did not report cancellation130: {code}, {log}"
+        assert not movie.exists() and not Path(f"{movie}.video.json").exists(), movie
+        assert not list(work.glob(".container-video-*")), "Cancelled encode retained staging artifacts"
+        assert hashes(pngs) == original, "Cancelled encoding changed the source charts"
+        assert validation["passed"] and not validation_log_error(validation["allNativeMessages"]), validation
+        report.update(passed=True, outputPublished=False, receiptPublished=False, stagingRemoved=True)
+        return report
+    except BaseException as error:
+        report["failure"] = f"{type(error).__name__}: {error}"
+        raise
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(10)
+        write_json(work / "results.json", report)
+
+
+def verify_vulkan_teardown_validation(args, renderer, ffmpeg, ffprobe, work):
+    report = {"passed": False, "renderer": str(renderer), "rendererSha256": hashes([renderer])[renderer.name],
+              "completedExports": []}
+    try:
+        for index in range(3):
+            directory = work / f"completed-{index + 1}"
+            directory.mkdir()
+            report["completedExports"].append(verify_vulkan_profile_validation(args, renderer, ffmpeg, ffprobe, directory))
+        report["activeCancellation"] = verify_active_vulkan_cancellation(args, renderer, work / "active-cancellation")
+        report["passed"] = True
+        return report
+    except BaseException as error:
+        report["failure"] = f"{type(error).__name__}: {error}"
+        raise
+    finally:
+        write_json(work / "results.json", report)
+
+
 def verify_backend_overrides(renderer, ffmpeg, ffprobe, work):
     pngs = render_queue_source(work)
     original = hashes(pngs)
@@ -539,6 +661,8 @@ def main():
                         help="Verify recipe overrides using OpenH264 and working Vulkan Video H.264 encoders")
     parser.add_argument("--vulkan-profile-validation", action="store_true",
                         help="Run only the four-frame Vulkan H.264 profile check with pinned strict validation")
+    parser.add_argument("--vulkan-teardown-validation", action="store_true",
+                        help="Strictly validate repeated Vulkan H.264 exports and active offline cancellation")
     parser.add_argument("--validation-layer-dir", type=Path,
                         help="Khronos validation layer directory required by --vulkan-profile-validation")
     parser.add_argument("--allow-queued-image-view-leak", action="store_true",
@@ -550,10 +674,13 @@ def main():
     parser.add_argument("--cancellation-probe", type=Path,
                         help="Run the native cancellation probe against the generated calibrated capture")
     args = parser.parse_args()
-    if args.vulkan_profile_validation:
+    if args.vulkan_profile_validation or args.vulkan_teardown_validation:
         if (not args.validation_layer_dir or args.skip_h264 or args.backend_overrides or args.interrupt_live
-                or args.verify_locked_live_input or args.cancellation_probe):
-            parser.error("--vulkan-profile-validation requires --validation-layer-dir and runs a separate H.264 suite")
+                or args.verify_locked_live_input or args.cancellation_probe
+                or (args.vulkan_profile_validation and args.vulkan_teardown_validation)):
+            parser.error("Select one Vulkan validation suite with --validation-layer-dir and H.264 enabled")
+        if args.vulkan_teardown_validation and args.allow_queued_image_view_leak:
+            parser.error("--vulkan-teardown-validation does not accept the queued image-view leak")
         try:
             args.validation_layer_dir = args.validation_layer_dir.resolve(strict=True)
             layer = json.loads((args.validation_layer_dir / "VkLayer_khronos_validation.json").read_bytes())["layer"]
@@ -563,7 +690,7 @@ def main():
         except (OSError, KeyError, TypeError, ValueError) as error:
             parser.error(f"Could not select the Khronos validation layer: {error}")
     elif args.validation_layer_dir or args.allow_queued_image_view_leak:
-        parser.error("--validation-layer-dir and --allow-queued-image-view-leak require --vulkan-profile-validation")
+        parser.error("--validation-layer-dir and --allow-queued-image-view-leak require a Vulkan validation suite")
     if args.verify_locked_live_input and os.name != "nt":
         parser.error("--verify-locked-live-input requires a native Windows filesystem")
     if args.backend_overrides and (args.skip_h264 or args.interrupt_live or args.verify_locked_live_input
@@ -574,6 +701,10 @@ def main():
     cancellation_probe = args.cancellation_probe.resolve(strict=True) if args.cancellation_probe else None
     work = args.output.resolve()
     work.mkdir(parents=True, exist_ok=False)
+    if args.vulkan_teardown_validation:
+        verify_vulkan_teardown_validation(args, renderer, ffmpeg, ffprobe, work)
+        print(f"Repeated Vulkan H.264 exports and active cancellation passed with clean validation in {work}")
+        return
     if args.vulkan_profile_validation:
         report = verify_vulkan_profile_validation(args, renderer, ffmpeg, ffprobe, work)
         qualifier = " with the explicitly accepted #931 image-view leak" if not report["vulkanValidation"]["validationClean"] else ""
