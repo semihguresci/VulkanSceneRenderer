@@ -274,8 +274,13 @@ decode resumes at the next IDR.
 backend, device and fallback reason. If local playback opens a Vulkan device
 and falls back on the first frame, the hardware diagnostics retain that
 adapter's UUID when available. Export receipts and encoded camera segment
-receipts record the selected encoder. Reencoded RTSP segment receipts record
-the source decoder in `sourceDecodeSpans`. Each span starts at a committed
+receipts record the selected encoder. After setup, an encoder or output failure
+records the selected encoder in `failedEncodeHardware` alongside the failure
+detail. `encodeHardware` in the track status describes the most recently
+committed segment.
+
+Reencoded RTSP segment receipts record the source decoder in
+`sourceDecodeSpans`. Each span starts at a committed
 `firstFrameId` and applies until the next span or the end of the segment.
 A stream can switch decoders within a single segment. The track status's
 `sourceDecodeHardware` describes its most recently committed source frame.

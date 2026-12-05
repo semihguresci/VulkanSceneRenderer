@@ -398,12 +398,20 @@ class TrackWriter {
     try { writeStatus(); } catch (...) {}
   }
 
+  void failEncoder(const VideoEncodeFailure& error) noexcept {
+    if (segment_ && segment_->encoder) {
+      try { failedEncodeHardware_ = segment_->encoder->hardware(); } catch (...) {}
+    }
+    fail(error.what());
+  }
+
   Json status() const {
     Json snapshot = {{"state", !failure_.empty() ? "failed" : limited_ ? "limited" : closed_ ? "complete" : "recording"},
             {"detail", failure_.empty() ? limitDetail_ : failure_},
             {"observedFrames", received_}, {"discardedFrames", discarded_}, {"writtenFrames", written_},
             {"segments", segments_}, {"committedBytes", committedBytes_}, {"peakPendingBytes", peakPendingBytes_}};
     if (lastEncodeHardware_) snapshot["encodeHardware"] = videoHardwareTelemetry(*lastEncodeHardware_);
+    if (failedEncodeHardware_) snapshot["failedEncodeHardware"] = videoHardwareTelemetry(*failedEncodeHardware_);
     if (lastSourceDecodeHardware_) snapshot["sourceDecodeHardware"] = videoHardwareTelemetry(*lastSourceDecodeHardware_);
     return snapshot;
   }
@@ -649,6 +657,7 @@ class TrackWriter {
   VideoEncoderDevice checkpointDevice_;
   std::optional<Segment> segment_;
   std::optional<VideoHardwareInfo> lastEncodeHardware_;
+  std::optional<VideoHardwareInfo> failedEncodeHardware_;
   std::optional<VideoHardwareInfo> lastSourceDecodeHardware_;
   std::optional<Frame> pending_;
   std::optional<std::int64_t> lastPublishedEnd_;
@@ -694,10 +703,12 @@ class Recorder final : public CameraFeedObserver {
                const RosCameraSnapshot* snapshot) noexcept override {
     try { writers_[feed]->frame(frame, pixels, snapshot); }
     catch (const EncoderInitializationError& error) { writers_[feed]->fail(error.what()); }
+    catch (const VideoEncodeFailure& error) { writers_[feed]->failEncoder(error); }
     catch (...) { writers_[feed]->fail("Camera re-encoding or segment publication failed."); }
   }
   void onDiscontinuity(std::size_t feed) noexcept override {
     try { writers_[feed]->boundary(); }
+    catch (const VideoEncodeFailure& error) { writers_[feed]->failEncoder(error); }
     catch (...) { writers_[feed]->fail("Could not finalize the camera segment after disconnect."); }
   }
 
@@ -708,6 +719,7 @@ class Recorder final : public CameraFeedObserver {
     bool failed = false, limited = false, haveFrames = false;
     for (const auto& writer : writers_) {
       try { writer->close(); }
+      catch (const VideoEncodeFailure& error) { writer->failEncoder(error); }
       catch (...) { writer->fail("Could not finalize the camera recording."); }
       auto status = writer->status();
       failed |= status.at("state") == "failed";
