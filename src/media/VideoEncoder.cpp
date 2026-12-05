@@ -332,6 +332,28 @@ struct VideoEncoder::Impl {
     if (cfrDuration) (void)rescaleExact(*cfrDuration, inputBase, stream->time_base);
   }
 
+  ~Impl() noexcept {
+    if (finished || hardwareInfo.backend != VideoHardwareBackend::Vulkan || !codec || !packet || pending.empty()) return;
+    // Vulkan pictures can own output buffers which FFmpeg releases only when
+    // receiving their packets. Complete those submissions on abandonment,
+    // discarding packets without writing or committing the cancelled movie.
+    av_packet_unref(packet.get());
+    auto sent = avcodec_send_frame(codec.get(), nullptr);
+    if (sent < 0 && sent != AVERROR(EAGAIN) && sent != AVERROR_EOF) return;
+    // One packet per admitted H.264 frame, plus a flush retry and EOF. Keep
+    // teardown bounded even if a failed codec no longer makes progress.
+    for (uint32_t attempt = 0; attempt < kHardwareSurfaceLimit + 2; ++attempt) {
+      const auto received = avcodec_receive_packet(codec.get(), packet.get());
+      av_packet_unref(packet.get());
+      if (received >= 0) continue;
+      if (received == AVERROR(EAGAIN) && sent == AVERROR(EAGAIN)) {
+        sent = avcodec_send_frame(codec.get(), nullptr);
+        if (sent >= 0) continue;
+      }
+      break;
+    }
+  }
+
   CodecPtr makeCodec(const AVCodec* encoder, AVPixelFormat format, bool isH264) const {
     CodecPtr candidate{avcodec_alloc_context3(encoder)};
     if (!candidate) throw std::runtime_error("Could not allocate a video codec context.");
