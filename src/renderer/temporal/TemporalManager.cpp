@@ -4,6 +4,7 @@
 #include "Container/geometry/Vertex.h"
 #include "Container/renderer/bim/BimFloorPlanDisplay.h"
 #include "Container/renderer/bim/BimLightingOverlayRecorder.h"
+#include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimSurfacePassRecorder.h"
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/core/RenderGraph.h"
@@ -518,6 +519,8 @@ void TemporalManager::destroyFrameImages() {
     history.initialized = false;
   }
   resolveRecorded_ = false;
+  recordedSceneColorFloorPlan_.reset();
+  historySceneColorFloorPlan_.reset();
   state_.reset("history resources recreated");
 }
 
@@ -918,10 +921,25 @@ void TemporalManager::recordResolve(VkCommandBuffer cmd,
        hasHighlight(p.bim.nativeCurveStrokeDraws) ||
        (p.bim.pointCurveStyle.points.enabled && hasDraws(p.bim.pointDraws)) ||
        (p.bim.pointCurveStyle.curves.enabled && hasDraws(p.bim.curveDraws)));
-  // DLSS receives the scene color without a reactive mask. Track an actual
-  // floor-plan draw separately so another overlay cannot mask its transition.
-  recordedSceneColorFloorPlan_ = p.screenshot.bimFloorPlanRecording &&
-      *p.screenshot.bimFloorPlanRecording == FrameBimFloorPlanRecording::SceneColor;
+  // DLSS receives scene color without a reactive mask. Its history can only
+  // reuse an embedded floor plan when the selected lines and style agree.
+  recordedSceneColorFloorPlan_.reset();
+  const auto *bim = p.services.bimManager;
+  if (dlssActive() && bim && p.screenshot.bimFloorPlanRecording &&
+      *p.screenshot.bimFloorPlanRecording == FrameBimFloorPlanRecording::SceneColor) {
+    const auto &style = p.bim.floorPlan;
+    recordedSceneColorFloorPlan_ = SceneColorFloorPlan{
+        .drawList = reinterpret_cast<std::uintptr_t>(p.bim.floorPlanDrawCommands),
+        .retainedDraws = p.bim.floorPlanDrawCommandsOwner,
+        .assetId = bim->geometryAssetId().value(),
+        .geometryRevision = bim->geometryRevision(),
+        .metadataRevision = bim->metadataRevision(),
+        .color = style.color,
+        .opacity = sanitizeBimLightingOverlayOpacity(style.opacity),
+        .lineWidth = rasterBimLightingOverlayLineWidth(
+            sanitizeBimLightingOverlayLineWidth(style.lineWidth), p.debug.lineListWideLinesSupported),
+        .depthTest = style.depthTest};
+  }
   const bool historyValid =
       state_.valid() && historySceneLinear_ == recordedSceneLinear_ &&
       historyDisplayOverlays_ == recordedDisplayOverlays_ &&
