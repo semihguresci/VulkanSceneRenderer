@@ -74,6 +74,11 @@ overlay disabled pixel-for-pixel. With depth testing enabled, the card hides
 the plan line behind it. Both 1× and 4× MSAA captures showed the same result.
 Run `--bim-overlay` for the toggle sequence.
 
+The floor-plan regression's `--ssr-msaa-diagnostic-only` check captures
+Confidence at 4× MSAA on the first frame after switching between Forward and
+Deferred. It compares floor-plan visibility and occlusion in the viewport,
+and verifies that the raw Confidence EXR is identical with the plan on and off.
+
 On the RTX 2080 SUPER with synchronization validation, median combined time
 for lighting, opaque IDs, reflections, and display overlays went from
 0.360 ms to 0.372 ms over 24 frames at 480×360. The new display pass took

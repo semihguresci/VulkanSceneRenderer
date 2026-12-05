@@ -121,11 +121,23 @@ SSR_GLASS_CASES = (
     (30, "forward-raster", "off"),
     (36, "forward-raster", "presentation"),
 )
+SSR_MSAA_SWITCH_FRAMES = (19, 43)
+# The depth-tested settings stay active on both switch frames.
+SSR_MSAA_DIAGNOSTIC_CASES = (
+    *SSR_GLASS_CASES[:3],
+    (SSR_MSAA_SWITCH_FRAMES[0], "forward-raster", "depth"),
+    *SSR_GLASS_CASES[3:],
+    (42, "forward-raster", "depth"),
+    (SSR_MSAA_SWITCH_FRAMES[1], "deferred-raster", "depth"),
+    (48, "deferred-raster", "depth"),
+)
+SSR_MSAA_DIAGNOSTIC_MODES = ("ssr-diagnostic-msaa", "linear-ssr-diagnostic-msaa")
 SSR_FLOOR_PLAN_MODES = {
     "ssr-glass": "high",
     "ssr-diagnostic": "confidence",
     "linear-ssr-diagnostic": "confidence",
     "linear-ssr-miss-reason": "miss-reason",
+    **dict.fromkeys(SSR_MSAA_DIAGNOSTIC_MODES, "confidence"),
 }
 SSR_CONFIDENCE, SSR_MISS_REASON = 3, 8
 DEPTH_TRANSPARENCY_ZONES = (
@@ -371,17 +383,19 @@ def sequence_plan(mode, comparison, *, dense=False, replacement=None, drawing_ou
             technique = next_technique
         return [case[0] for case in TERRAIN_PLAN_CASES], events
     if mode in SSR_FLOOR_PLAN_MODES:
+        cases = SSR_MSAA_DIAGNOSTIC_CASES if mode in SSR_MSAA_DIAGNOSTIC_MODES else SSR_GLASS_CASES
         events = []
-        last_technique, last_style = SSR_GLASS_CASES[0][1], None
-        for frame, technique, style in SSR_GLASS_CASES:
-            event = {"frame": frame - 5}
+        last_technique, last_style = cases[0][1], None
+        for frame, technique, style in cases:
+            event = {"frame": frame if frame in SSR_MSAA_SWITCH_FRAMES else frame - 5}
             if technique != last_technique:
                 event["technique"] = technique
             if style != last_style:
                 event["bimFloorPlan"] = ssr_glass_style(style)
-            events.append(event)
+            if len(event) > 1:
+                events.append(event)
             last_technique, last_style = technique, style
-        return [case[0] for case in SSR_GLASS_CASES], events
+        return [case[0] for case in cases], events
     if mode == "gui-reload":
         require(replacement is not None, "The GUI reload requires a replacement BIM fixture")
         style = settings(elevation=SOURCE, color=(0, 0, 1), width=3)
@@ -1107,38 +1121,46 @@ def check_ssr_floor_plan_visibility(contrast, evidence):
         require(agreement[mode] >= .8, f"{mode}: Forward and Deferred floor-plan masks disagree: {agreement[mode]}")
 
 
-def check_ssr_diagnostic(samples, evidence, *, reflection_mode, linear):
+def check_ssr_diagnostic(samples, evidence, *, reflection_mode, linear, multisample=False):
     import numpy as np
 
     fixed_camera(samples)
-    images, contrast = {}, {}
+    cases = SSR_MSAA_DIAGNOSTIC_CASES if multisample else SSR_GLASS_CASES
+    expected_samples = 4 if multisample else 1
+    images = {}
     submitted = evidence["submittedFloorPlanRoutes"] = {}
-    for sample, (frame, technique, style) in zip(samples, SSR_GLASS_CASES, strict=True):
+    for sample, (frame, technique, style) in zip(samples, cases, strict=True):
         state = sample["state"]
-        label = f"{technique}/{style}"
+        label = f"{technique}/{style}" if not multisample else f"{technique}/{style}/frame-{frame}"
         passes = {entry["name"] for entry in state["passes"] if entry["active"]}
         reflection = state["screenReflections"]
         require(sample["frame"] == frame and state["technique"] == technique
-                and sample["metadata"].get("displayMode", 0) == 0 and state["msaaSamples"] == 1
-                and not state["taa"]["enabled"], f"{label}: expected fixed 1× Lit raster")
+                and sample["metadata"].get("displayMode", 0) == 0 and state["msaaSamples"] == expected_samples
+                and not state["taa"]["enabled"], f"{label}: expected fixed {expected_samples}× Lit raster")
         require("ScreenReflections" in passes and "SceneRefractionSnapshot" not in passes
                 and reflection["active"] and reflection["mode"] == reflection_mode
-                and reflection["recordedSamples"] == 1 and not state["oit"]["overflowed"],
-                f"{label}: expected a single-sample reflection diagnostic: {reflection}")
+                and reflection["recordedSamples"] == expected_samples and not state["oit"]["overflowed"],
+                f"{label}: expected a {expected_samples}-sample reflection diagnostic: {reflection}")
         route = state["bim"]["floorPlan"]["recordedRoute"]
         submitted[label] = {"route": route, "afterReflections": "BimReflectionDisplayOverlays" in passes}
         if style == "depth" and not linear:
-            require(route in ("scene-color", "oit"), f"{label}: the depth-tested plan did not record")
+            valid_routes = ("oit",) if multisample else ("scene-color", "oit")
+            require(route in valid_routes, f"{label}: the depth-tested plan did not record on {valid_routes}: {route}")
             if route == "oit":
                 require({"OitClear", "OitResolve"} <= passes, f"{label}: plan recorded without OIT composition")
         check_floor_plan_telemetry(sample, ssr_glass_style(style), recorded_route=route if style == "depth" else None,
-                                   require_legacy_fallback=False)
-        if linear:
-            images[technique, style] = sample["pixels"]
+                                   multisample_oit=multisample, require_legacy_fallback=False)
+        key = (technique, style)
+        if key in images:
+            np.testing.assert_array_equal(sample["pixels"], images[key],
+                                          err_msg=f"{label}: reflection diagnostic changed across a raster switch")
         else:
-            contrast[technique, style] = magenta_contrast(sample["pixels"])
+            images[key] = sample["pixels"]
 
+    if multisample:
+        evidence["firstFramesAfterEngineSwitch"] = list(SSR_MSAA_SWITCH_FRAMES)
     if not linear:
+        contrast = {key: magenta_contrast(pixels) for key, pixels in images.items()}
         check_ssr_floor_plan_visibility(contrast, evidence)
         return
     raw_counts = evidence["nonzeroRawPixels"] = {}
@@ -1487,6 +1509,8 @@ def main():
                          help="check depth-tested floor plans with reflections and optical transmission at 4x MSAA")
     focused.add_argument("--ssr-diagnostic-only", action="store_true",
                          help="check floor plans in raster reflection diagnostics and their raw EXR exclusion")
+    focused.add_argument("--ssr-msaa-diagnostic-only", action="store_true",
+                         help="check the 4× Confidence PNG and EXR while switching raster engines")
     focused.add_argument("--shadow-cascades-only", action="store_true",
                          help="check source-elevation plan visibility in Shadow Cascades and Lit")
     focused.add_argument("--gui-reload-only", action="store_true",
@@ -1509,10 +1533,9 @@ def main():
     expect_missing = args.expect_missing_path_overlay or args.expect_missing_forward_overlay
     depth_only = (args.depth_transparency_only or args.dense_depth_transparency_only
                   or args.msaa_depth_transparency_only)
-    if (args.storey_filter_only or args.shadow_cascades_only or args.gui_reload_only
-            or args.ssr_glass_only or args.ssr_diagnostic_only or args.terrain_exclusion_only
-            or args.visibility_filter_only or depth_only
-            ) and expect_missing:
+    ssr_only = args.ssr_glass_only or args.ssr_diagnostic_only or args.ssr_msaa_diagnostic_only
+    if expect_missing and (args.storey_filter_only or args.shadow_cascades_only or args.gui_reload_only or ssr_only
+                           or args.terrain_exclusion_only or args.visibility_filter_only or depth_only):
         parser.error("Focused raster checks require working overlays")
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
         print("SKIP: set CONTAINER_RUN_GPU_BIM_FLOOR_PLAN=1 to run GPU captures")
@@ -1527,7 +1550,6 @@ def main():
         output.mkdir(parents=True)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
     model = output / "floor-plan.bim"
-    ssr_only = args.ssr_glass_only or args.ssr_diagnostic_only
     if ssr_only:
         lit_occlusion_fixture(model)
         glass = output / "glass.gltf"
@@ -1566,16 +1588,19 @@ def main():
                                  msaa_samples=4, primary_model=glass)
                 if not args.generate_only:
                     check_ssr_glass(samples, report["checks"].setdefault("ssrGlass", {}))
-            elif args.ssr_diagnostic_only:
-                for mode, reflection_mode in (("linear-ssr-diagnostic", SSR_CONFIDENCE),
-                                              ("linear-ssr-miss-reason", SSR_MISS_REASON),
-                                              ("ssr-diagnostic", SSR_CONFIDENCE)):
+            elif args.ssr_diagnostic_only or args.ssr_msaa_diagnostic_only:
+                multisample = args.ssr_msaa_diagnostic_only
+                modes = (SSR_MSAA_DIAGNOSTIC_MODES if multisample else
+                         ("linear-ssr-diagnostic", "linear-ssr-miss-reason", "ssr-diagnostic"))
+                for mode in modes:
+                    reflection_mode = SSR_MISS_REASON if mode == "linear-ssr-miss-reason" else SSR_CONFIDENCE
                     samples = record(renderer, model, output, "deferred-raster", mode, report,
                                      comparison=comparison, generate_only=args.generate_only, check_telemetry=False,
-                                     primary_model=glass)
+                                     msaa_samples=4 if multisample else 1, primary_model=glass)
                     if not args.generate_only:
                         check_ssr_diagnostic(samples, report["checks"].setdefault(mode, {}),
-                                             reflection_mode=reflection_mode, linear=mode.startswith("linear"))
+                                             reflection_mode=reflection_mode, linear=mode.startswith("linear"),
+                                             multisample=multisample)
             elif args.gui_reload_only:
                 run_gui_reload(renderer, model, output, report, generate_only=args.generate_only)
             elif args.shadow_cascades_only:
