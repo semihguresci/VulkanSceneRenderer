@@ -67,6 +67,7 @@ class CameraWorkspaceControls {
 public:
   void draw(const CameraWorkspaceView& view, bool& open, bool requestFocus);
   void restoreLayout(int columns, std::optional<std::uint64_t> pinned);
+  void setPinnedTile(std::optional<std::uint64_t> tile) noexcept { pinned_ = tile; }
   [[nodiscard]] std::vector<CameraWorkspaceRequest> consumeRequests();
   [[nodiscard]] std::optional<std::uint64_t> pinnedTile() const noexcept { return pinned_; }
   [[nodiscard]] int columns() const noexcept { return columns_; }

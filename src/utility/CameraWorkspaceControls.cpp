@@ -263,7 +263,6 @@ void CameraWorkspaceControls::drawTile(const CameraWorkspaceTileView& tile) {
   sameLineIfFits("Remove");
   if (ImGui::Button("Remove")) {
     requests_.push_back({.action = Action::Remove, .tile = tile.id});
-    if (pinned_ == tile.id) pinned_.reset();
     ImGui::PopID();
     return;
   }
