@@ -1187,6 +1187,8 @@ struct RendererFrontend::LiveCamerasState {
       view.playing = snapshot.status == PlaybackStatus::Playing;
       view.speed = snapshot.speed;
       view.canSeek = snapshot.description.has_value() && snapshot.status != PlaybackStatus::Failed;
+      view.canTogglePlayback = snapshot.frame &&
+          (view.playing || snapshot.status == PlaybackStatus::Paused || snapshot.status == PlaybackStatus::Ended);
       surface.recorded = snapshot.frame;
       surface.serial = snapshot.frameSerial;
       if (snapshot.description) {
@@ -1197,6 +1199,7 @@ struct RendererFrontend::LiveCamerasState {
           surface.recorded.reset();
           surface.serial = 0;
           view.status = "Restoring position";
+          view.canTogglePlayback = false;
         }
         if (snapshot.requestedPts) view.requestedTimeNs = tile.fileSeekNs;
         if (surface.recorded) view.frameTimeNs = reviewCameraTimeNs(surface.recorded->pts, snapshot.description->timeBase);
@@ -1214,7 +1217,8 @@ struct RendererFrontend::LiveCamerasState {
       }
       const auto snapshot = tile.archive->snapshot();
       view.sessionEligible = !tile.evidenceOnly && track.firstSessionNs.has_value();
-      view.canSeek = !tile.follow && track.mediaEndNs.has_value();
+      view.canSeek = !tile.follow && track.mediaEndNs.has_value() && snapshot.status != PlaybackStatus::Unavailable;
+      view.canTogglePlayback = snapshot.canTogglePlayback;
       view.speed = snapshot.speed;
       view.playing = snapshot.status == PlaybackStatus::Playing;
       view.detail = snapshot.message;
