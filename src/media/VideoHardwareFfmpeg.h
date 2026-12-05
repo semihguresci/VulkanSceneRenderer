@@ -50,5 +50,6 @@ struct HardwareVideoProfileCheck {
 // query capabilities through libavcodec and do not use Vulkan's profile API.
 [[nodiscard]] HardwareVideoProfileCheck checkHardwareVideoProfile(const HardwareDevice& device,
     VideoHardwareDirection direction, const HardwareVideoProfile& profile);
+[[nodiscard]] std::string configureVulkanDecodeImageFlags(AVHWFramesContext& frames);
 
 } // namespace container::video
