@@ -429,7 +429,7 @@ def build_inspection_probe(build, work, *, supersession=False):
         code = replace_once(code, "      if (intent == Mode::Restore) {",
                             "      if (intent == Mode::Restore) {\n"
                             "        inspection_evidence_supersession_test::holdFirstRestore();")
-        # The first store belongs to MediaLoad; the later store is FileRead.
+        # The first store belongs to MediaLoad; the later store is EvidenceVerification.
         prefix, suffix = code.split("    finished.store(true, std::memory_order_release);", 1)
         code = prefix + "    inspection_evidence_supersession_test::completedFirstRestore();\n" \
             "    finished.store(true, std::memory_order_release);" + suffix
