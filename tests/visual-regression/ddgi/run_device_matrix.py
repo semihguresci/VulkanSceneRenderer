@@ -18,7 +18,7 @@ import time
 from urllib.parse import unquote, urlsplit
 
 from device_matrix_capabilities import match_capture_device, parse_vulkaninfo, select_device
-from device_matrix_correctness import run_correctness
+from device_matrix_correctness import CORNELL, run_correctness
 from device_matrix_ctest import (CPU_TESTS, DEVICE_UUID_ENV, GPU_TESTS, SPIRV_TESTS, registered_shader_inputs,
                                  run_registered_tests)
 from device_matrix_timing import run_timing
@@ -253,6 +253,11 @@ def run_matrix(args):
                 input_files[path] = fingerprint(path)
                 report["inputFiles"].append(input_files[path])
 
+    def track_model(scene):
+        # Snapshot the model before reading its dependency list.
+        track_inputs((scene,))
+        track_inputs(dependencies(scene))
+
     def execute(command, log, *, cwd, environment):
         return invoke(command, log, cwd=cwd, environment=environment, timeout=args.timeout)
 
@@ -272,7 +277,9 @@ def run_matrix(args):
         build = args.build_dir.resolve(strict=True)
         exe = args.exe.resolve(strict=True) if args.exe else resolve_executable(build, args.configuration)
         scene = args.scene.resolve(strict=True)
-        inputs = [exe, *dependencies(scene), *sorted((exe.parent / "spv_shaders").rglob("*.spv"))]
+        track_inputs((exe,))
+        track_model(scene)
+        inputs = sorted((exe.parent / "spv_shaders").rglob("*.spv"))
         scripts = Path(__file__).resolve().parent
         inputs.extend(sorted(scripts.glob("device_matrix_*.py")))
         inputs.extend(scripts / name for name in ("run_runtime.py", "run_glass.py", "run_performance.py"))
@@ -283,8 +290,15 @@ def run_matrix(args):
 
         def registered_phase(names, inventory, folder, test_environment, **kwargs):
             track_inputs(registered_shader_inputs(names, inventory, build))
-            return run_registered_tests(names, inventory, build, output / folder, execute, fingerprint,
-                                        test_environment, **kwargs)
+            result = run_registered_tests(names, inventory, build, output / folder, execute, fingerprint,
+                                          test_environment, **kwargs)
+            for test in result.get("tests", []):
+                for shader in test.get("shaderInputs", []):
+                    if input_files.get(Path(shader["path"])) != shader:
+                        reason = f"{test['name']}: shader input differs from the matrix fingerprint: {shader['path']}"
+                        result.update(status="failed", inputVerificationFailure=reason)
+                        return result
+            return result
 
         if args.mode != "timing":
             log = output / "ctest-inventory.json"
@@ -363,6 +377,7 @@ def run_matrix(args):
                       "Multiple adapters are visible without a verified pin. Use --select-device or expose one Vulkan device."})
 
             def correctness():
+                track_model(CORNELL.resolve(strict=True))
                 dest = output / "correctness"
                 result = run_correctness(exe, dest, build_id["revision"], manifest,
                                          timeout=args.timeout, environment=validation_env)
@@ -419,7 +434,7 @@ def main():
     adapter.add_argument("--device", help="assert the observed vulkaninfo index, full device UUID or exact device name")
     adapter.add_argument("--select-device", help="pin a vulkaninfo index, full device UUID or exact device name")
     parser.add_argument("--validation-layer", type=Path, help="path to VkLayer_khronos_validation.json or its directory")
-    parser.add_argument("--scene", type=Path, default=REPO / "models/validation/cornell_box_local_light.gltf")
+    parser.add_argument("--scene", type=Path, default=CORNELL)
     parser.add_argument("--ctest", default=shutil.which("ctest") or "ctest")
     parser.add_argument("--spirv-val", default=shutil.which("spirv-val") or "spirv-val")
     parser.add_argument("--vulkaninfo", default=shutil.which("vulkaninfo") or "vulkaninfo")

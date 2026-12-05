@@ -160,6 +160,84 @@ class DeviceMatrixTests(unittest.TestCase):
                 if mutation != "unchanged":
                     self.assertTrue(report["failure"])
 
+    def test_correctness_matrix_tracks_cornell_scene_even_with_custom_scene(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            exe = root / "renderer"
+            exe.write_bytes(b"fixture")
+            scene, coordinates, albedo = write_external_scene(root, ".gltf")
+
+            def invoke(command, log, **_):
+                tool = command[0]
+                self.assertIn(tool, {"ctest", "vulkaninfo"})
+                log.write_text('{"tests": []}' if tool == "ctest" else GPU, encoding="utf-8")
+                return {"status": "passed", "log": str(log)}
+
+            def correctness(_exe, output, *_args, **_kwargs):
+                output.mkdir()
+                capture = output / "capture.json"
+                capture.write_text(json.dumps(TELEMETRY), encoding="utf-8")
+                return {"passed": True, "captures": [str(capture)]}
+
+            args = SimpleNamespace(output=root / "output", mode="correctness", build_dir=root, exe=exe,
+                                   configuration="Release", scene=scene, timeout=1, ctest="ctest",
+                                   spirv_val="spirv-val", vulkaninfo="vulkaninfo", validation_layer=root,
+                                   select_device=None, device=None)
+            with patch.multiple(matrix, invoke=invoke, production_spirv=lambda *_: {"status": "passed"},
+                                run_registered_tests=lambda *_, **_kwargs: {"status": "passed", "tests": []},
+                                probe_renderer=lambda *_: ({"status": "passed"}, TELEMETRY),
+                                run_correctness=correctness, read_validation_manifest=lambda _: (root, {}),
+                                environment_for_run=lambda: {}, CPU_TESTS=(), SPIRV_TESTS=(), GPU_TESTS=()):
+                self.assertEqual(matrix.run_matrix(args), 0)
+            report = json.loads((args.output / "matrix.json").read_bytes())
+            self.assertEqual(report["phases"]["native-correctness"]["matchedCaptures"], 1)
+            inputs = {record["path"]: record for record in report["inputFiles"]}
+            for path in (scene, coordinates, albedo, correctness_lane.CORNELL):
+                path = path.resolve()
+                self.assertEqual(inputs.get(str(path)), fingerprint(path))
+
+    def test_matrix_rejects_registered_shader_different_from_initial_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            exe = root / "renderer"
+            exe.write_bytes(b"fixture")
+            scene, _, _ = write_external_scene(root, ".gltf")
+            shader = root / "spv_shaders" / "ddgi_update.comp.spv"
+            shader.parent.mkdir()
+            original, replacement = b"initial shader", b"shader used by the registered contract"
+            shader.write_bytes(original)
+            expected = fingerprint(shader)
+            cpu_contract = "ddgi_python_regressions"
+            contract = "ddgi_lookup_spirv_validation"
+
+            def invoke(command, log, **_):
+                if command[0] == "ctest":
+                    shader.write_bytes(replacement)
+                    log.write_text(json.dumps({"tests": [
+                        {"name": cpu_contract, "command": ["cpu-tests"]},
+                        {"name": contract, "command": ["spirv-val", str(shader)]},
+                    ]}), encoding="utf-8")
+                elif command[0] != "cpu-tests":
+                    self.assertEqual(command, ["spirv-val", str(shader)])
+                    self.assertEqual(shader.read_bytes(), replacement)
+                return {"status": "passed", "log": str(log)}
+
+            def production_spirv(*_):
+                shader.write_bytes(original)
+                return {"status": "passed"}
+
+            args = SimpleNamespace(output=root / "output", mode="cpu", build_dir=root, exe=exe,
+                                   configuration="Release", scene=scene, timeout=1, ctest="ctest",
+                                   spirv_val="spirv-val")
+            with patch.multiple(matrix, invoke=invoke, production_spirv=production_spirv,
+                                environment_for_run=lambda: {}, CPU_TESTS=(cpu_contract,), SPIRV_TESTS=(contract,)):
+                exit_code = matrix.run_matrix(args)
+            report = json.loads((args.output / "matrix.json").read_bytes())
+            self.assertEqual(fingerprint(shader), expected)
+            self.assertIn(expected, report["inputFiles"])
+            self.assertEqual(report["phases"]["contract-spirv"]["status"], "failed")
+            self.assertEqual((exit_code, report["status"]), (1, "failed"))
+
     def startup_capture(self, root, mutate=None, log_text=LAYER_LOG + SYNC_STATUS):
         state = dict(TELEMETRY, resolution=[160, 120], ddgi={"active": True, "supported": True})
 
