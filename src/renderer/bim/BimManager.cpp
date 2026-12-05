@@ -424,12 +424,14 @@ bool visitDrawingTriangles(std::span<const geometry::Vertex> vertices,
 void appendClippedDrawingLine(
     std::vector<BimDrawingExportLine> &lines, const glm::dvec3 &a,
     const glm::dvec3 &b, float width, const char *layer,
-    std::optional<glm::dvec4> sectionPlane, const gpu::SceneClipState &boxClip) {
+    std::optional<glm::dvec4> sectionPlane, const gpu::SceneClipState &boxClip,
+    glm::vec3 color = glm::vec3{0.0f}, glm::dvec3 worldOffset = glm::dvec3{0.0}) {
   using Interval = BasicSegmentInterval<double>;
   const auto clipToPlane = [&](Interval &interval, const glm::dvec4 &plane) {
     const glm::dvec3 normal{plane};
-    return interval.clip(glm::dot(normal, a) + plane.w,
-                         glm::dot(normal, b) + plane.w);
+    const double offset = glm::dot(normal, worldOffset) + plane.w;
+    return interval.clip(glm::dot(normal, a) + offset,
+                         glm::dot(normal, b) + offset);
   };
   Interval visible;
   if (a == b || (sectionPlane && !clipToPlane(visible, *sectionPlane))) {
@@ -439,7 +441,7 @@ void appendClippedDrawingLine(
     if (interval.begin < interval.end) {
       lines.push_back({.a = glm::mix(a, b, interval.begin),
                        .b = glm::mix(a, b, interval.end),
-                       .lineWidthMm = width, .layer = layer});
+                       .color = color, .lineWidthMm = width, .layer = layer});
     }
   };
   if (!boxClip.boxClipEnabled) {
@@ -3157,8 +3159,13 @@ std::vector<BimDrawingExportLine> BimManager::floorPlanDrawingExportLines(
 }
 
 std::vector<BimDrawingExportLine> BimManager::floorPlanDrawingExportLines(
-    bool sourceElevation, glm::vec3 color, float lineWidthMm, const BimDrawFilter &filter) const {
+    bool sourceElevation, glm::vec3 color, float lineWidthMm,
+    const BimDrawFilter &filter, std::optional<glm::vec4> sectionPlane,
+    const gpu::SceneClipState &boxClip) const {
   const auto plan = floorPlanDraws(sourceElevation, filter);
+  const auto plane = sectionPlane ? normalizedDrawingPlane(*sectionPlane) : std::nullopt;
+  // Evaluate the planes in the translated scene and retain the plan's authored sheet coordinates.
+  const glm::dvec3 worldOffset{temporalRootTranslation_};
   std::vector<BimDrawingExportLine> lines;
   size_t lineCount = 0u;
   for (const auto &draw : plan.commands) lineCount += draw.indexCount / 2u;
@@ -3176,11 +3183,8 @@ std::vector<BimDrawingExportLine> BimManager::floorPlanDrawingExportLines(
       const glm::vec3 a = vertices_[ia].position;
       const glm::vec3 b = vertices_[ib].position;
       if (!isFiniteVec3(a) || !isFiniteVec3(b)) continue;
-      lines.push_back(BimDrawingExportLine{.a = glm::dvec3{a},
-                                           .b = glm::dvec3{b},
-                                           .color = color,
-                                           .lineWidthMm = lineWidthMm,
-                                           .layer = layer});
+      appendClippedDrawingLine(lines, glm::dvec3{a}, glm::dvec3{b},
+                               lineWidthMm, layer, plane, boxClip, color, worldOffset);
     }
   }
   return lines;

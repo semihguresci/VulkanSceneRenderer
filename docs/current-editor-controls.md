@@ -1038,6 +1038,9 @@ Choose **Plan** for the existing top-down layout. Enable **Use print scale
 for plan** to center it on the sheet and use a physical scale. The
 **Model units / paper mm** control remains available for the original
 plan layout or files with unknown units.
+Plan SVG export clips lines at the selected plan elevation using the active
+section plane and **Box clip**, including **Invert box clip**. Print-scale
+export centers the remaining linework on the sheet.
 
 Choose **Elevation** after applying a front or side view under
 **BIM Elevation View**. Applying the preset switches a selected glTF camera

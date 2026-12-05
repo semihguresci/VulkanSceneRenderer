@@ -1020,7 +1020,9 @@ public:
                                std::string_view storeyId = {}) const;
   [[nodiscard]] std::vector<BimDrawingExportLine>
   floorPlanDrawingExportLines(bool sourceElevation, glm::vec3 color,
-                             float lineWidthMm, const BimDrawFilter &filter) const;
+                             float lineWidthMm, const BimDrawFilter &filter,
+                             std::optional<glm::vec4> sectionPlane = {},
+                             const gpu::SceneClipState &boxClip = {}) const;
   [[nodiscard]] std::vector<BimDrawingExportLine> elevationDrawingExportLines(
       glm::vec3 towardViewer, const BimDrawFilter &filter, bool curvesVisible,
       std::optional<glm::vec4> sectionPlane = {},
