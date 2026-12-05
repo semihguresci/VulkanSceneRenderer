@@ -528,10 +528,15 @@ TEST_F(ReviewProjectTest, AuthoredAssetRevisionUsesContentDependenciesAndImportS
 TEST_F(ReviewProjectTest, CameraLayoutAndAttachedVideoSurviveRelativeRelocation) {
   auto project = CameraProject();
   SaveReviewProject(manifest, project);
+  EXPECT_NE(ReadText(manifest).find("\"version\": 12"), std::string::npos);
+  EXPECT_EQ(LoadReviewProject(manifest).cameraLayout, project.cameraLayout);
+  project.cameraLayout->tiles[1].holdLastFrameAtEnd = true;
+  SaveReviewProject(manifest, project);
   const auto bytes = ReadText(manifest);
-  EXPECT_NE(bytes.find("\"version\": 12"), std::string::npos);
+  EXPECT_NE(bytes.find("\"version\": 14"), std::string::npos);
   EXPECT_NE(bytes.find("\"capturePolicy\": \"operatorUi\""), std::string::npos);
   EXPECT_NE(bytes.find("\"capturePolicy\": \"reviewOverlay\""), std::string::npos);
+  EXPECT_NE(bytes.find("\"holdLastFrameAtEnd\": true"), std::string::npos);
   EXPECT_NE(bytes.find("\"recordings/session.json\""), std::string::npos);
   EXPECT_NE(bytes.find("\"north/000001.mp4\""), std::string::npos);
   EXPECT_EQ(bytes.find("original"), std::string::npos);
@@ -615,6 +620,8 @@ TEST_F(ReviewProjectTest, RejectsInvalidCameraLayoutsAndVideoAssetsBeforePublish
   reject([](auto &layout, auto &) { layout.tiles[2].cameraId = "rtsp://user:credential@camera/stream"; });
   reject([](auto &layout, auto &) { layout.tiles[2].positionNs = 1; });
   reject([](auto &layout, auto &) { layout.tiles[3].followSession = true; });
+  reject([](auto &layout, auto &) { layout.tiles[0].holdLastFrameAtEnd = true; });
+  reject([](auto &layout, auto &) { layout.tiles[3].holdLastFrameAtEnd = true; });
   reject([](auto &, auto &objects) { objects.nodes.back().video.reset(); });
   reject([](auto &, auto &objects) { objects.nodes.back().asset = "illustration"; });
   reject([](auto &, auto &objects) { objects.nodes.back().asset = "operator-file"; });
@@ -1089,6 +1096,17 @@ TEST_F(ReviewProjectTest, InspectionEvidencePreservesExplicitClockAndRevisionAcr
   EXPECT_NE(linked.find("\"version\": 13"), std::string::npos);
   EXPECT_EQ(linked.find("\"cameraLayout\""), std::string::npos);
   EXPECT_EQ(LoadReviewProject(manifest).inspectionEvidence, project.inspectionEvidence);
+  auto withEndedTile = project;
+  withEndedTile.cameraLayout = ReviewCameraLayout{
+      .tiles = {{.id = 1, .source = ReviewCameraSource::Archive, .asset = "recorded-run", .robotId = "robot-01",
+                 .cameraId = "second", .positionNs = 42, .holdLastFrameAtEnd = true}},
+      .sessionAsset = "recorded-run"};
+  const auto endedManifest = folder / "ended-archive.vsrproject";
+  SaveReviewProject(endedManifest, withEndedTile);
+  const auto endedProject = LoadReviewProject(endedManifest);
+  EXPECT_NE(ReadText(endedManifest).find("\"version\": 14"), std::string::npos);
+  EXPECT_EQ(endedProject.cameraLayout, withEndedTile.cameraLayout);
+  EXPECT_EQ(endedProject.inspectionEvidence, project.inspectionEvidence);
   auto cleared = project;
   cleared.inspectionEvidence.clear();
   SaveReviewProject(manifest, cleared);

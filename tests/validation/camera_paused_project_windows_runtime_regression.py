@@ -1,4 +1,4 @@
-"""Verify native paused/playing-video persistence and independent archive gap stepping."""
+"""Verify native video cursor persistence and independent archive controls."""
 
 import argparse
 from fractions import Fraction
@@ -302,7 +302,10 @@ def archive_gap_witness(args, archive):
             "decodedRgbSha256": hashlib.sha256(raw).hexdigest(), "gapStartNs": gap_start,
             "gapEndNs": gap_end, "requestNs": gap, "allVisibleIds": ids,
             "previous": {"frameId": 2, "mediaNs": media_ns(before["outputPts"]), "visibleId": 1},
-            "next": {"frameId": 3, "mediaNs": media_ns(after["outputPts"]), "visibleId": 2}}
+            "next": {"frameId": 3, "mediaNs": media_ns(after["outputPts"]), "visibleId": 2},
+            "last": {"frameId": rows[-1]["frameId"], "mediaNs": media_ns(rows[-1]["outputPts"]),
+                     "visibleId": ids[-1]},
+            "mediaEndNs": media_ns(rows[-1]["outputPts"] + rows[-1]["outputDurationPts"])}
 
 
 def verify_archive_gap_steps(author, archive, witness, report):
@@ -382,6 +385,112 @@ def compact_player(author):
     width, height = author.ui()["nativeClientSize"]
     author.editor.keyboard("camera-layout", position=[width - 760, 40], size=[740, height - 90])
     return workspace
+
+
+def archive_tile(document):
+    return next((row for row in document["cameraPlayer"]["tiles"] if row["source"] == "archive"), None)
+
+
+def archive_end_tile_is_blank(document, endpoint):
+    tile = archive_tile(document)
+    return (tile and tile["positionNs"] == tile["requestedTimeNs"] == endpoint and not tile["visible"]
+            and tile["frameId"] is None and tile["frameTimeNs"] is None and not tile["playing"])
+
+
+def author_archive_end_projects(author, archive, witness, natural, explicit, report):
+    workspace = compact_player(author)
+    workspace.set_sources(True)
+    workspace.enter("##CameraSessionPath", archive)
+    loaded = workspace.wait("the independent archive's first frame", lambda document:
+                            archive_tile(document) and archive_tile(document)["visible"]
+                            and archive_tile(document)["frameId"] == 1, timeout=30)
+    first = archive_tile(loaded)
+    assert not first["followsSession"] and first["decodeHardware"]["backend"] == report["decoder"], first
+    report["build"] = loaded["build"]
+    if report["expectedRevision"]:
+        assert report["build"]["revision"] == report["expectedRevision"], report["build"]
+    tile_id = first["id"]
+    workspace.set_sources(False)
+    workspace.click(f"Pin:{tile_id}")
+    workspace.wait("the archive tile is pinned", lambda document: document["cameraPlayer"]["pinnedTile"] == tile_id)
+    endpoint = witness["mediaEndNs"]
+    last = witness["last"]
+    anchor = endpoint - 2 * NANOSECONDS
+    assert last["mediaNs"] < anchor < endpoint and witness["firstSampleDurationNs"] >= 5 * NANOSECONDS, witness
+    workspace.enter(f"##CameraTileTimeNs:{tile_id}", anchor)
+    workspace.wait("the final sample before natural end", lambda document:
+                   archive_tile(document)["requestedTimeNs"] == anchor and archive_tile(document)["visible"]
+                   and archive_tile(document)["frameId"] == last["frameId"])
+    report["started"] = start_active_playback(workspace.click, workspace.wait, archive_tile, f"Play:{tile_id}", anchor)
+    ended = workspace.wait("archive playback stopped naturally with its final preview held", lambda document:
+                           not archive_tile(document)["playing"] and archive_tile(document)["visible"]
+                           and archive_tile(document)["frameId"] == last["frameId"], timeout=12)
+    tile = archive_tile(ended)
+    assert tile["frameTimeNs"] == last["mediaNs"] and not tile["followsSession"] and tile["sessionTimeNs"] is None, tile
+    report["natural"] = {"tile": tile, "pixels": workspace.capture(
+        "natural-end-held", {"last": (tile, {last["visibleId"]})})}
+    save(author, natural)
+    saved = json.loads(natural.read_bytes())
+    saved_tile, = saved["cameraLayout"]["tiles"]
+    report["natural"].update(project=str(natural), version=saved["version"], savedTile=saved_tile)
+
+    workspace.enter(f"##CameraTileTimeNs:{tile_id}", endpoint)
+    blank = workspace.wait("an explicit seek to the same endpoint clears the held preview",
+                           lambda document: archive_end_tile_is_blank(document, endpoint))
+    save(author, explicit)
+    saved = json.loads(explicit.read_bytes())
+    saved_tile, = saved["cameraLayout"]["tiles"]
+    report["explicit"] = {"project": str(explicit), "tile": archive_tile(blank),
+                          "version": saved["version"], "savedTile": saved_tile}
+
+
+def reopen_archive_end_projects(author, witness, natural, explicit, report):
+    endpoint = witness["mediaEndNs"]
+    last = witness["last"]
+    author.file_dialog("Open Project menu", natural)
+    verify_loaded(author, natural.name, require_objects=False)
+    workspace = compact_player(author)
+    workspace.set_sources(False)
+    reopened = workspace.wait("the reopened natural-end preview", lambda document:
+                              archive_tile(document) and archive_tile(document)["visible"]
+                              and archive_tile(document)["frameId"] == last["frameId"]
+                              and not archive_tile(document)["playing"], timeout=30)
+    tile = archive_tile(reopened)
+    assert not tile["followsSession"] and tile["sessionTimeNs"] is None, tile
+    report["natural"]["reopened"] = {"tile": tile, "pixels": workspace.capture(
+        "reopened-natural-end", {"last": (tile, {last["visibleId"]})})}
+    tile_id = tile["id"]
+    workspace.click(f"Place in scene:{tile_id}")
+    placed = author.wait_scene("a placed panel with the last archive image", lambda document:
+        any(node["kind"] == "video" and node["video"]["presentedTimeNs"] is not None
+            for node in nodes(document).values()))
+    panel, = (node for node in nodes(placed).values() if node["kind"] == "video")
+    assert panel["asset"] == tile["assetId"] and not panel["video"]["sessionTime"], panel
+    report["natural"]["placed"] = panel["video"]
+    workspace.click(f"Play:{tile_id}")
+    # A reopened old project replays the final sample for its full duration.
+    # Observe either actual result, while allowing a successful restart to
+    # replace the held final texture asynchronously.
+    playing = workspace.wait("playback after reopening natural end", lambda document:
+                             archive_tile(document)["playing"] and archive_tile(document)["visible"])
+    if archive_tile(playing)["frameId"] == last["frameId"]:
+        try:
+            playing = workspace.wait("a different frame after the Play request", lambda document:
+                                     archive_tile(document)["playing"] and archive_tile(document)["visible"]
+                                     and archive_tile(document)["frameId"] != last["frameId"], timeout=3)
+        except TimeoutError:
+            playing = workspace.observe()
+    tile = archive_tile(playing)
+    report["natural"]["play"] = {"tile": tile, "pixels": workspace.capture(
+        "played-after-natural-end", {"play": (tile, set(witness["allVisibleIds"]))})}
+
+    author.file_dialog("Open Project menu", explicit)
+    verify_loaded(author, explicit.name, require_objects=False)
+    workspace = compact_player(author)
+    workspace.set_sources(False)
+    blank = workspace.wait("reopening an explicit end seek keeps the preview blank",
+                           lambda document: archive_end_tile_is_blank(document, endpoint), timeout=30)
+    report["explicit"]["reopened"] = archive_tile(blank)
 
 
 def start_active_playback(click, wait, current, label, anchor_ns):
@@ -585,12 +694,13 @@ def main():
     parser.add_argument("--fixture-only", action="store_true", help="Prepare and independently inspect media without launching the editor")
     parser.add_argument("--gap-step-only", action="store_true", help="Check native Previous/Next from a blank independent archive gap")
     parser.add_argument("--active-save-only", action="store_true", help="Save while tile and positioned video clocks are running, then reopen paused")
-    parser.add_argument("--archive", type=Path, help="Reuse a paused-project archive for --gap-step-only or --active-save-only")
+    parser.add_argument("--archive-natural-end-only", action="store_true", help="Save and reopen a held final frame and a blank explicit end seek")
+    parser.add_argument("--archive", type=Path, help="Reuse a paused-project archive for a focused replay")
     args = parser.parse_args()
-    if args.archive and not (args.gap_step_only or args.active_save_only):
-        parser.error("--archive requires --gap-step-only or --active-save-only")
-    if sum((args.gap_step_only, args.active_save_only, args.fixture_only)) > 1:
-        parser.error("--gap-step-only, --active-save-only and --fixture-only are mutually exclusive")
+    if args.archive and not (args.gap_step_only or args.active_save_only or args.archive_natural_end_only):
+        parser.error("--archive requires a focused replay")
+    if sum((args.gap_step_only, args.active_save_only, args.archive_natural_end_only, args.fixture_only)) > 1:
+        parser.error("Choose at most one focused replay or --fixture-only")
     for name in ("build_dir", "fixtures", "ffmpeg", "ffprobe", "probe_exe", "archive"):
         if getattr(args, name) is not None:
             setattr(args, name, getattr(args, name).resolve(strict=True))
@@ -618,6 +728,41 @@ def main():
         flags = ["--hidden", "--validation", "--width", "1720", "--height", "1080", "--msaa", "1",
                  "--no-taa", "--no-bloom", "--no-ddgi", "--render-technique", "deferred-raster",
                  "--model", str(REPO / "models/validation/cornell_box_local_light.gltf")]
+        if args.archive_natural_end_only:
+            witness = archive_gap_witness(args, inputs["archive"])
+            case = report["sources"]["archiveNaturalEnd"] = {
+                "witness": witness, "decoder": args.decoder, "expectedRevision": args.expected_revision}
+            natural, explicit = (work / f"archive-{name}-end.vsrproject" for name in ("natural", "explicit"))
+            for name, exercise in (
+                ("archive-end-save", lambda author: author_archive_end_projects(
+                    author, inputs["archive"], witness, natural, explicit, case)),
+                ("archive-end-reopen", lambda author: reopen_archive_end_projects(author, witness, natural, explicit, case)),
+            ):
+                run_editor(probe, work, name, env, [*flags, "--editor-layout", str(work / f"{name}-layout.ini"),
+                           "--review-recovery-dir", str(work / f"{name}-recovery")], exercise)
+            endpoint = witness["mediaEndNs"]
+            held, blank = case["natural"], case["explicit"]
+            checks = {
+                "natural-end status": (held["tile"]["status"], "Ended"),
+                "natural-end tile cursor": (held["tile"]["positionNs"], endpoint),
+                "saved natural-end cursor": (held["savedTile"]["positionNs"], endpoint),
+                "saved natural-end frame hold": (held["savedTile"].get("holdLastFrameAtEnd"), True),
+                "natural-end project version": (held["version"], 14),
+                "reopened natural-end status": (held["reopened"]["tile"]["status"], "Ended"),
+                "reopened natural-end cursor": (held["reopened"]["tile"]["positionNs"], endpoint),
+                "placed final image position": (held["placed"]["positionNs"], witness["last"]["mediaNs"]),
+                "placed final image frame": (held["placed"]["presentedTimeNs"], witness["last"]["mediaNs"]),
+                "Play after natural end": (held["play"]["tile"]["frameId"], 1),
+                "visible chart after Play": (held["play"]["pixels"]["tiles"]["play"]["visibleId"], 0),
+                "saved explicit end cursor": (blank["savedTile"]["positionNs"], endpoint),
+                "explicit end frame hold": (blank["savedTile"].get("holdLastFrameAtEnd"), None),
+                "explicit end project version": (blank["version"], 12),
+            }
+            case["errors"] = [f"{name}: expected {expected}, observed {actual}"
+                              for name, (actual, expected) in checks.items() if actual != expected]
+            assert not case["errors"], "\n".join(case["errors"])
+            report["passed"] = True
+            return 0
         if args.gap_step_only:
             witness = archive_gap_witness(args, inputs["archive"])
             case = report["sources"]["archiveGapSteps"] = {"decoder": args.decoder,
