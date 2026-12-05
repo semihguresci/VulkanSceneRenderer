@@ -355,7 +355,9 @@ HardwareVideoProfileCheck checkHardwareVideoProfile(const HardwareDevice& device
   return {};
 }
 
-std::string configureVulkanDecodeImageFlags(AVHWFramesContext& frames) {
+namespace {
+
+std::string configureVulkanVideoImageFlags(AVHWFramesContext& frames, std::string_view direction) {
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(58, 29, 100)
   auto* output = static_cast<AVVulkanFramesContext*>(frames.hwctx);
   if (output->img_flags || output->format[0] == VK_FORMAT_UNDEFINED ||
@@ -371,7 +373,7 @@ std::string configureVulkanDecodeImageFlags(AVHWFramesContext& frames) {
   const auto* device = static_cast<const AVVulkanDeviceContext*>(frames.device_ctx->hwctx);
   const auto formats = reinterpret_cast<PFN_vkGetPhysicalDeviceVideoFormatPropertiesKHR>(
       device->get_proc_addr(device->inst, "vkGetPhysicalDeviceVideoFormatPropertiesKHR"));
-  if (!formats) return "The selected Vulkan device does not expose decode image format properties.";
+  if (!formats) return std::format("The selected Vulkan device does not expose {} image format properties.", direction);
 
   constexpr VkImageUsageFlags videoUsage = VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
       VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR | VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR;
@@ -380,11 +382,11 @@ std::string configureVulkanDecodeImageFlags(AVHWFramesContext& frames) {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_FORMAT_INFO_KHR, chain, usage & videoUsage};
   uint32_t count{};
   if (formats(device->phys_dev, &query, &count, nullptr) != VK_SUCCESS || !count || count > 1024) {
-    return "Could not query Vulkan image flags for the negotiated decode profile.";
+    return std::format("Could not query Vulkan image flags for the negotiated {} profile.", direction);
   }
   std::vector<VkVideoFormatPropertiesKHR> available(count, {VK_STRUCTURE_TYPE_VIDEO_FORMAT_PROPERTIES_KHR});
   if (formats(device->phys_dev, &query, &count, available.data()) != VK_SUCCESS || count > available.size()) {
-    return "Could not enumerate Vulkan image flags for the negotiated decode profile.";
+    return std::format("Could not enumerate Vulkan image flags for the negotiated {} profile.", direction);
   }
 
   // A nonzero value keeps libavutil from adding its generic aliasing and
@@ -425,10 +427,52 @@ std::string configureVulkanDecodeImageFlags(AVHWFramesContext& frames) {
       return {};
     }
   }
-  return "The negotiated Vulkan decode format has no compatible image creation flags.";
+  return std::format("The negotiated Vulkan {} format has no compatible image creation flags.", direction);
 #else
   (void)frames;
+  (void)direction;
   return {};
+#endif
+}
+
+} // namespace
+
+std::string configureVulkanDecodeImageFlags(AVHWFramesContext& frames) {
+  return configureVulkanVideoImageFlags(frames, "decode");
+}
+
+std::string configureVulkanH264EncodeFrames(AVHWFramesContext& frames, int profile) {
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(58, 29, 100)
+  struct EncodeProfile {
+    explicit EncodeProfile(StdVideoH264ProfileIdc id)
+        : codec{VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR, &usage, id} {}
+
+    VkVideoEncodeUsageInfoKHR usage{VK_STRUCTURE_TYPE_VIDEO_ENCODE_USAGE_INFO_KHR};
+    VkVideoEncodeH264ProfileInfoKHR codec;
+    VkVideoProfileInfoKHR video{VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, &codec,
+        VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR, VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
+        VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR, VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR};
+    VkVideoProfileListInfoKHR list{VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR, nullptr, 1, &video};
+  };
+
+  const auto id = h264Profile(profile);
+  if (!id) return "The Vulkan device cannot configure this H.264 encode profile.";
+  auto selected = std::make_unique<EncodeProfile>(*id);
+  auto* output = static_cast<AVVulkanFramesContext*>(frames.hwctx);
+  output->format[0] = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+  output->tiling = VK_IMAGE_TILING_OPTIMAL;
+  output->usage = static_cast<decltype(output->usage)>(
+      VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+  // The pool can allocate images after codec open, so the profile chain
+  // belongs to the last reference to the FFmpeg frames context.
+  output->create_pnext = &selected->list;
+  frames.user_opaque = selected.release();
+  frames.free = [](AVHWFramesContext* context) { delete static_cast<EncodeProfile*>(context->user_opaque); };
+  return configureVulkanVideoImageFlags(frames, "encode");
+#else
+  (void)frames;
+  (void)profile;
+  return "This FFmpeg build does not expose Vulkan encode image creation flags.";
 #endif
 }
 #endif

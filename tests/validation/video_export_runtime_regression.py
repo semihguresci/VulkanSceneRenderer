@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import struct
 import subprocess
@@ -187,6 +188,70 @@ def encode_render_queue(renderer, ffmpeg, ffprobe, work, h264):
     proof["missingFramePublishesNothing"] = True
     proof["preservedCompletedExport"] = True
     return proof, pngs
+
+
+def known_queued_image_view_leak(messages):
+    """Partition only #931's exact four-frame, six-view teardown diagnostic."""
+    pattern = re.compile(
+        r"(?m)^Validation Error: \[ VUID-vkDestroyDevice-device-05137 \] \| MessageID = 0x[0-9a-fA-F]+\r?\n"
+        r"vkDestroyDevice\(\): VkDevice 0x[0-9a-fA-F]+ has 6 leaked objects that have not been destroyed\.\r?\n"
+        r"(?P<views>VkImageView 0x[0-9a-fA-F]+(?:, VkImageView 0x[0-9a-fA-F]+){5})\r?\n"
+        r"The Vulkan spec states: All child objects created on device that can be destroyed or freed must have been "
+        r"destroyed or freed prior to destroying device "
+        r"\(https://docs\.vulkan\.org/spec/latest/chapters/devsandqueues\.html#VUID-vkDestroyDevice-device-05137\)\r?\n")
+    matches = list(pattern.finditer(messages))
+    if len(matches) != 1 or len(set(matches[0]["views"].split(", "))) != 6:
+        return messages, []
+    match, = matches
+    return messages[:match.start()] + messages[match.end():], [match.group()]
+
+
+def verify_vulkan_profile_validation(args, renderer, ffmpeg, ffprobe, work):
+    from display_capture_test_support import validation_log_error
+    from live_camera_rtsp_runtime_regression import inspect_native_validation, native_validation_environment
+
+    pngs = render_queue_source(work)
+    original = hashes(pngs)
+    ticks = (100, 140, 180, 220)
+    manifest = render_queue_manifest(work / "vulkan-profile-input.json", pngs, ticks, camera=True)
+    movie = work / "vulkan-profile.mp4"
+    job = make_job("renderQueue", manifest, movie, includesUi=False, encoding="h264Mp4", bitrate=2_000_000,
+                   timing="cfr", frameRate=RATE_25, encoderBackend="vulkan", encoderDevice=0)
+    del job["finalDurationPts"]
+    environment = native_validation_environment(argparse.Namespace(output=work, validation_layer_dir=args.validation_layer_dir))
+    environment.update(CONTAINER_VIDEO_ENCODE="vulkan", CONTAINER_VIDEO_ENCODE_DEVICE="0")
+    report = {"passed": False, "renderer": str(renderer), "rendererSha256": hashes([renderer])[renderer.name],
+              "job": job, "functionalPassed": False, "allowQueuedImageViewLeak": args.allow_queued_image_view_leak}
+    try:
+        log = run_export(renderer, work, "vulkan-profile-job", job, env=environment)
+        messages = log.read_text(encoding="utf-8", errors="replace")
+        validation = inspect_native_validation(log, args.validation_layer_dir, args.validation_layer_library)
+        remaining, leaks = known_queued_image_view_leak(messages)
+        validation.update(validationClean=validation["passed"],
+                          knownQueuedImageViewLeakMessages=leaks,
+                          knownQueuedImageViewLeakAccepted=bool(args.allow_queued_image_view_leak and leaks),
+                          unacceptedValidationErrors=validation_log_error(
+                              remaining if args.allow_queued_image_view_leak else messages),
+                          # Retain every native message even when #931 is explicitly allowed.
+                          allNativeMessages=messages)
+        report["vulkanValidation"] = validation
+        proof = check_movie(movie, ffmpeg, ffprobe, codec="h264", ticks=ticks, frame_indices=range(1, 5),
+                            pts=(0, 40, 80, 120), durations=(40, 40, 40, 40), camera=[4] * 4)
+        hardware = proof["receipt"]["encodeHardware"]
+        assert hardware["backend"] == "vulkan" and hardware["device"] and 0 < hardware["surfaceLimit"] <= 64 \
+            and not hardware["reason"], hardware
+        assert hashes(pngs) == original and not list(work.glob(".container-video-*")), work
+        report.update(functionalPassed=True, movieSha256=hashes([movie])[movie.name], **proof)
+        assert validation["instanceLayerLoaded"] and validation["deviceLayerLoaded"], validation
+        assert not validation["unacceptedValidationErrors"], (
+            "Vulkan encode validation failed; see retained messages and native log", validation["uniqueVuids"], log)
+        report["passed"] = True
+        return report
+    except BaseException as error:
+        report["failure"] = f"{type(error).__name__}: {error}"
+        raise
+    finally:
+        write_json(work / "results.json", report)
 
 
 def verify_backend_overrides(renderer, ffmpeg, ffprobe, work):
@@ -472,6 +537,12 @@ def main():
     parser.add_argument("--skip-h264", action="store_true", help="Run the FFV1 profile only")
     parser.add_argument("--backend-overrides", action="store_true",
                         help="Verify recipe overrides using OpenH264 and working Vulkan Video H.264 encoders")
+    parser.add_argument("--vulkan-profile-validation", action="store_true",
+                        help="Run only the four-frame Vulkan H.264 profile check with pinned strict validation")
+    parser.add_argument("--validation-layer-dir", type=Path,
+                        help="Khronos validation layer directory required by --vulkan-profile-validation")
+    parser.add_argument("--allow-queued-image-view-leak", action="store_true",
+                        help="Explicitly allow only #931's exact six-VkImageView teardown leak; retain it as validationClean=false")
     parser.add_argument("--interrupt-live", action="store_true",
                         help="Gracefully stop live capture with a targeted console interrupt instead of a source limit")
     parser.add_argument("--verify-locked-live-input", action="store_true",
@@ -479,6 +550,20 @@ def main():
     parser.add_argument("--cancellation-probe", type=Path,
                         help="Run the native cancellation probe against the generated calibrated capture")
     args = parser.parse_args()
+    if args.vulkan_profile_validation:
+        if (not args.validation_layer_dir or args.skip_h264 or args.backend_overrides or args.interrupt_live
+                or args.verify_locked_live_input or args.cancellation_probe):
+            parser.error("--vulkan-profile-validation requires --validation-layer-dir and runs a separate H.264 suite")
+        try:
+            args.validation_layer_dir = args.validation_layer_dir.resolve(strict=True)
+            layer = json.loads((args.validation_layer_dir / "VkLayer_khronos_validation.json").read_bytes())["layer"]
+            args.validation_layer_library = (args.validation_layer_dir / layer["library_path"]).resolve(strict=True)
+            if layer["name"] != "VK_LAYER_KHRONOS_validation" or not args.validation_layer_library.is_file():
+                raise ValueError("Invalid Khronos validation layer manifest")
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            parser.error(f"Could not select the Khronos validation layer: {error}")
+    elif args.validation_layer_dir or args.allow_queued_image_view_leak:
+        parser.error("--validation-layer-dir and --allow-queued-image-view-leak require --vulkan-profile-validation")
     if args.verify_locked_live_input and os.name != "nt":
         parser.error("--verify-locked-live-input requires a native Windows filesystem")
     if args.backend_overrides and (args.skip_h264 or args.interrupt_live or args.verify_locked_live_input
@@ -489,6 +574,11 @@ def main():
     cancellation_probe = args.cancellation_probe.resolve(strict=True) if args.cancellation_probe else None
     work = args.output.resolve()
     work.mkdir(parents=True, exist_ok=False)
+    if args.vulkan_profile_validation:
+        report = verify_vulkan_profile_validation(args, renderer, ffmpeg, ffprobe, work)
+        qualifier = " with the explicitly accepted #931 image-view leak" if not report["vulkanValidation"]["validationClean"] else ""
+        print(f"Vulkan H.264 profile and independent frame verification passed{qualifier} in {work}")
+        return
     if args.backend_overrides:
         write_json(work / "results.json", verify_backend_overrides(renderer, ffmpeg, ffprobe, work))
         print(f"Native video backend overrides and independent frame verification passed in {work}")
