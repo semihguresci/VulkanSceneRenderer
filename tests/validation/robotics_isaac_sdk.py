@@ -133,6 +133,7 @@ def _witness_rows(receipt, key, field, expected):
 def verify_sdk_receipt(report, backend, bundle, evidence, *, allow_relocated=False):
     """Verify the persisted worker evidence without importing the optional SDK."""
     from robotics_isaac_compare import PRODUCTS, check_vector, entity_id, finite_number, vector
+    from robotics_usd_roundtrip import SEMANTIC_KINDS
 
     _require(isinstance(report, dict) and report.get("schema") == SDK_REPORT_SCHEMA
              and type(report.get("version")) is int and report["version"] == 1
@@ -168,6 +169,10 @@ def verify_sdk_receipt(report, backend, bundle, evidence, *, allow_relocated=Fal
         _require(isinstance(product, dict) and product.get("guid") == f"{source_id:022d}"
                  and product.get("entityId") == entity_id(source_id) and product.get("ifcClass") == ifc_class,
                  f"SDK receipt has incorrect IFC identity for #{source_id}")
+        expected_label = SEMANTIC_KINDS[ifc_class]
+        _require(product.get("labels") == [expected_label],
+                 f"#{source_id} {ifc_class}: expected {expected_label} class label in the SDK receipt, "
+                 f"got {product.get('labels')!r}")
 
     samples = {sample["tick"]: sample for sample in bundle["samples"]}
     for row in _witness_rows(report, "poseWitnesses", "tick", bundle["witnessTicks"]):

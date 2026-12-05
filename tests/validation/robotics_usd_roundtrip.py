@@ -24,6 +24,15 @@ PRODUCTS = {
     41: ("IFCBUILDING", 42),
     42: ("IFCSITE", 3),
 }
+# Canonical authored labels for the fixture's IFC classes, independent of the export.
+SEMANTIC_KINDS = {
+    "IFCPROJECT": "other",
+    "IFCSLAB": "slab",
+    "IFCWALL": "wall",
+    "IFCBUILDINGSTOREY": "storey",
+    "IFCBUILDING": "building",
+    "IFCSITE": "site",
+}
 # Authored millimetre fixture converted independently to REP-103 metres.
 BOUNDS = {
     17: ((-6, -6, -.2), (6, 6, 0)),
@@ -120,7 +129,7 @@ def check_mesh(prim, transforms, source_id):
 
 
 def validate_stage(stage):
-    from pxr import Gf, UsdGeom, UsdPhysics, UsdShade
+    from pxr import Gf, UsdGeom, UsdPhysics, UsdShade, Vt
 
     require(stage, "OpenUSD did not open the export")
     world = stage.GetDefaultPrim()
@@ -159,9 +168,12 @@ def validate_stage(stage):
         kind = prim.GetAttribute("robotics:kind").Get()
         labels = prim.GetAttribute("semantics:labels:class").Get()
         schemas = prim.GetMetadata("apiSchemas")
-        require(kind and labels and schemas and "SemanticsLabelsAPI:class" in schemas.GetAppliedItems()
-                and any(value.lower() in (kind.lower(), actual_class.lower()) for value in labels),
-                f"{guid} lost its semantic kind or named class label")
+        require(schemas and "SemanticsLabelsAPI:class" in schemas.GetAppliedItems(),
+                f"#{source_id} {source_class} is missing the class SemanticsLabelsAPI")
+        expected_kind = SEMANTIC_KINDS[source_class]
+        require(kind == expected_kind and isinstance(labels, Vt.TokenArray) and list(labels) == [expected_kind],
+                f"#{source_id} {source_class}: expected {expected_kind} for semantic kind and class label, "
+                f"got kind {kind!r} and labels {labels}")
 
     require(products.keys() == PRODUCTS.keys() and len({row[0] for row in identity.values()}) == len(PRODUCTS),
             "Missing IFC products or overlapping stable occurrence IDs")
