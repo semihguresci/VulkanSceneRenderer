@@ -366,9 +366,12 @@ default device. Omitting both fields uses the process preferences
 `CONTAINER_VIDEO_ENCODE` and `CONTAINER_VIDEO_ENCODE_DEVICE`. The export
 status and `.video.json` receipt show the actual backend and any fallback.
 
-Offline exports read the source in order and do not drop frames. A live queue
-holds four frames by default. Set `liveQueueFrames` from 1 to 8. When the queue
-fills, it drops the newest incoming frame and counts it separately from
+Offline exports read the source in order and do not drop frames. **Cancel export**
+in the editor or Ctrl+C in the CLI discards the unfinished movie and receipt.
+Recorded camera export checks for cancellation between EXR scanlines.
+
+A live queue holds four frames by default. Set `liveQueueFrames` from 1 to 8.
+When the queue fills, it drops the newest incoming frame and counts it separately from
 sequence gaps in the snapshot feed. Use **Stop and finalize** or press Ctrl+C in
 the CLI to drain the queue, or set `liveMaxFrames` to stop after observing a
 fixed number of snapshots. A session, robot or clock change also finalizes the

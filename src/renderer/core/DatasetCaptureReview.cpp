@@ -575,8 +575,8 @@ TimeBase resolvedTiming(const Json& document, const fs::path& path, std::optiona
   dataset::invalid(path, "camera capture has no exact tick rate; set sourceTimeBase in the video export job");
 }
 
-void checkStopped(std::stop_token stop) {
-  if (stop.stop_requested()) throw std::runtime_error("Recorded video reading was cancelled.");
+void checkStopped(const std::function<bool()>& stop) {
+  if (stop && stop()) throw RecordedVideoReadCancelled();
 }
 
 } // namespace
@@ -605,6 +605,10 @@ TimeBase RecordedVideoSource::timeBase() const noexcept { return impl_->timing; 
 uint32_t RecordedVideoSource::frameCount() const noexcept { return impl_->manifest.count; }
 
 std::optional<RecordedVideoFrame> RecordedVideoSource::next(std::stop_token stop) {
+  return nextCancellable([stop] { return stop.stop_requested(); });
+}
+
+std::optional<RecordedVideoFrame> RecordedVideoSource::nextCancellable(const std::function<bool()>& stop) {
   checkStopped(stop);
   auto& state = *impl_;
   if (state.index == state.manifest.count) return std::nullopt;

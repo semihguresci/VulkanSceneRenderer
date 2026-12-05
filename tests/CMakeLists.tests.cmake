@@ -613,6 +613,13 @@ target_link_libraries(video_hardware_probe PRIVATE VulkanSceneRenderer_video nlo
 set_target_properties(video_hardware_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
 container_stage_runtime_dlls(video_hardware_probe)
 
+if(ENABLE_VIDEO_ENCODER)
+    add_executable(video_export_cancellation_probe EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tests/validation/video_export_cancellation_probe.cpp)
+    target_link_libraries(video_export_cancellation_probe PRIVATE VulkanSceneRenderer_renderer nlohmann_json::nlohmann_json)
+    set_target_properties(video_export_cancellation_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
+    container_stage_runtime_dlls(video_export_cancellation_probe)
+endif()
+
 add_custom_test(review_project_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/review_project_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_review_project)

@@ -1,5 +1,6 @@
 #include "VideoExportSource.h"
 
+#include "Container/media/RecordedVideoSource.h"
 #include "Container/media/VideoHardwareTelemetry.h"
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/Platform.h"
@@ -308,7 +309,8 @@ VideoExportProgress runVideoExport(const VideoExportJob& request, const std::fun
     throw std::invalid_argument("Choose a new video and receipt destination.");
 
   const bool live = job.source == VideoExportSource::LiveRgb;
-  const auto stopped = [&] { return stop && stop(); };
+  bool cancelledRead = false;
+  const auto stopped = [&] { return cancelledRead || (stop && stop()); };
   VideoExportProgress result;
   const auto cancelled = [&] {
     result.stopReason = "cancelled";
@@ -318,7 +320,15 @@ VideoExportProgress runVideoExport(const VideoExportJob& request, const std::fun
 
   StagedExport stage(job.output);
   auto input = makeVideoFrameSource(job, stop);
-  auto frame = input->next(stop);
+  const auto readFrame = [&]() -> std::optional<VideoSourceFrame> {
+    try {
+      return input->next(stop);
+    } catch (const RecordedVideoReadCancelled&) {
+      cancelledRead = true;
+      return std::nullopt;
+    }
+  };
+  auto frame = readFrame();
   if (!frame) {
     if (stopped()) return cancelled();
     throw std::runtime_error("The video source delivered no frames.");
@@ -362,7 +372,7 @@ VideoExportProgress runVideoExport(const VideoExportJob& request, const std::fun
     std::optional<VideoSourceFrame> next;
     auto duration = fixedDuration;
     if (!fixedDuration) {
-      next = input->next(stop);
+      next = readFrame();
       if (!live && stopped()) return cancelled();
       if (next && next->tick <= frame->tick) throw std::runtime_error("VFR source ticks must strictly increase.");
       duration = next ? exactPts(next->tick - frame->tick, sourceStatus.timeBase, job.encoder.timeBase)
@@ -388,7 +398,7 @@ VideoExportProgress runVideoExport(const VideoExportJob& request, const std::fun
       progress(result);
     }
     frame.reset();
-    frame = fixedDuration ? input->next(stop) : std::move(next);
+    frame = fixedDuration ? readFrame() : std::move(next);
   }
   if (!live && stopped()) return cancelled();
   encoder.finish();
