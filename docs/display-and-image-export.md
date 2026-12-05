@@ -84,6 +84,11 @@ VulkanSceneRenderer.exe --auto-exposure --capture-frame 32 --screenshot viewport
 VulkanSceneRenderer.exe --render-technique path-tracing --path-spp 8 --path-sample-series 4,16,64 --screenshot reference.exr
 ```
 
+With `--capture-sequence`, schedule images and telemetry on frames that render.
+If the sequence skips a requested frame or leaves the window minimized at that
+frame, the command reports the frame and exits with an error. Earlier captures
+stay available.
+
 `--capture-data` writes `scene.data.exr` and `scene.data.json` alongside the
 regular `scene.exr` from the same frame. It requires a primary glTF or GLB
 scene, Deferred raster, native resolution, 1× MSAA and TAA disabled. The

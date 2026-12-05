@@ -29,6 +29,7 @@
 #include <array>
 #include <chrono>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -274,8 +275,16 @@ void Application::screenshotCaptureLoop() {
     bool waitForComfyUi = false;
     std::optional<glm::uvec2> depthProbe;
     std::optional<container::temporal::CaptureViewportPointer> viewportPointer;
+    const bool sequenceImageThisFrame = sequence && sequence->captures(frameNumber);
+    const bool telemetryThisFrame = sequence && sequence->capturesTelemetry(frameNumber);
     if (sequence) {
       const auto sample = sequence->sample(frameNumber);
+      const bool minimizedThisFrame = sample.event.minimized.value_or(minimized);
+      skip = sample.event.skip || minimizedThisFrame;
+      if (skip && !config_.screenshotCapturePath.empty() && (sequenceImageThisFrame || telemetryThisFrame)) {
+        const char* reason = minimizedThisFrame ? "the window is minimized" : "the frame is skipped";
+        throw std::runtime_error("Cannot record capture frame " + std::to_string(frameNumber) + " while " + reason + ".");
+      }
       renderer_->applyTemporalCapture(sample);
       waitForComfyUi = sample.event.comfyUi && sample.event.comfyUi->wait;
       depthProbe = sample.event.depthProbe;
@@ -301,7 +310,6 @@ void Application::screenshotCaptureLoop() {
         resizePending = false;
         framebufferResized_ = false;
       }
-      skip = sample.event.skip || minimized;
     }
     if (skip && viewportPointer)
       throw std::runtime_error("Cannot dispatch a viewport pointer on a skipped capture frame");
@@ -335,9 +343,7 @@ void Application::screenshotCaptureLoop() {
       }
     }
     const bool captureThisFrame = captureSampleSeries ? sampleTarget.has_value()
-        : sequence ? sequence->captures(frameNumber) : frameNumber == captureFrame;
-    const bool telemetryThisFrame =
-        sequence && sequence->capturesTelemetry(frameNumber);
+        : sequence ? sequenceImageThisFrame : frameNumber == captureFrame;
     if ((captureThisFrame || telemetryThisFrame) &&
         !config_.screenshotCapturePath.empty()) {
       capturePath = container::util::pathFromUtf8(config_.screenshotCapturePath);

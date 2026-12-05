@@ -88,11 +88,61 @@ def verify_publication(output, technique, capture):
                 pngRetry=True, exrReplacement=True)
 
 
+def verify_sequence_outputs(output, technique, capture):
+    cases = (
+        ("skipped-final.png", dict(frames=2, telemetryFrames=[1], events=[dict(frame=2, skip=True)]),
+         "Cannot record capture frame 2 while the frame is skipped.", [], [1]),
+        ("minimized-final.exr", dict(frames=3, sampleFrames=[1, 3], events=[dict(frame=2, minimized=True)]),
+         "Cannot record capture frame 3 while the window is minimized.", [1], [1]),
+        ("skipped-telemetry.png", dict(frames=2, sampleFrames=[], telemetryFrames=[1, 2],
+                                     events=[dict(frame=2, skip=True,
+                                                  viewportPointer=dict(action="hover", pixel=[4, 4]))]),
+         "Cannot record capture frame 2 while the frame is skipped.", [], [1]),
+        ("complete-after-skip.png", dict(frames=3, telemetryFrames=[1], events=[dict(frame=2, skip=True)]),
+         None, [3], [1, 3]),
+    )
+    results = {}
+    old_staging = set(output.glob(".container-checkpoint-*"))
+    for name, sequence, diagnostic, image_frames, telemetry_frames in cases:
+        image = output / f"{technique}-{name}"
+        final_frame = sequence["frames"]
+        artifacts = {}
+        for frame in range(1, final_frame + 1):
+            path = image if frame == final_frame else image.with_stem(f"{image.stem}.frame-{frame:04d}")
+            artifacts[frame] = (path, Path(str(path) + ".capture.json"), path.with_suffix(".telemetry.json"))
+            for artifact in artifacts[frame]:
+                artifact.unlink(missing_ok=True)
+        flags = ("--screenshot-viewport",) if image.suffix == ".png" else ()
+        result = capture(name, (320, 240), 1, "aces", "--no-taa", *flags,
+                         sequence={"schemaVersion": 1, **sequence}, expect_failure=diagnostic is not None)
+        if diagnostic is not None and diagnostic not in result:
+            raise RuntimeError(f"Expected {diagnostic!r} in {image.with_suffix(image.suffix + '.log')}")
+        for frame, (path, metadata, telemetry) in artifacts.items():
+            has_image, has_telemetry = frame in image_frames, frame in telemetry_frames
+            if (path.is_file(), metadata.is_file(), telemetry.is_file()) != (has_image, has_image, has_telemetry):
+                raise RuntimeError(f"Incomplete or unexpected sequence output for frame {frame}: {path}")
+            if has_telemetry and json.loads(telemetry.read_bytes())["resolution"] != [320, 240]:
+                raise RuntimeError(f"Unexpected capture telemetry for frame {frame}: {telemetry}")
+            if has_image and path.suffix == ".exr":
+                receipt = json.loads(metadata.read_bytes())
+                pixels = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+                if receipt["source"] != "raster-scene-composite" or pixels is None or pixels.shape != (240, 320, 3):
+                    raise RuntimeError(f"Earlier scene-linear capture did not survive the later rejection: {path}")
+                np.testing.assert_allclose(pixels[120, 160, ::-1], [4, 2, 1], atol=.008, rtol=0)
+        results[name] = dict(diagnostic=diagnostic, imageFrames=image_frames, telemetryFrames=telemetry_frames)
+    if set(output.glob(".container-checkpoint-*")) - old_staging:
+        raise RuntimeError(f"Capture sequence left a staging directory in {output}")
+    print(f"{technique}: skipped and minimized output requests, earlier receipts, and valid skip passed", flush=True)
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("renderer", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--publication-only", action="store_true", help="Run only the PNG and EXR publication checks")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--publication-only", action="store_true", help="Run only the PNG and EXR publication checks")
+    modes.add_argument("--sequence-outputs-only", action="store_true", help="Run only capture sequence output checks")
     args = parser.parse_args()
     renderer, output = args.renderer.resolve(), args.output.resolve()
     renderer_hash = hashlib.sha256(renderer.read_bytes()).hexdigest()
@@ -114,10 +164,12 @@ def main():
     for path, asset in ((model, opaque_asset), (blend_model, blend_asset)):
         asset["nodes"][0]["translation"] = [0, .4, 0]
         path.write_text(json.dumps(asset), encoding="utf-8")
-    techniques = ("deferred-raster",) if args.publication_only else ("deferred-raster", "forward-raster")
+    focused = args.publication_only or args.sequence_outputs_only
+    checks = {}
+    techniques = ("deferred-raster",) if focused else ("deferred-raster", "forward-raster")
     for technique in techniques:
         def capture(name, size, exposure, tone, *flags, ui=False, resize=False, blend=False,
-                    attempt="", expect_failure=False):
+                    attempt="", expect_failure=False, sequence=None):
             image = output / f"{technique}-{name}"
             if not attempt:
                 for artifact in (image, Path(str(image) + ".capture.json"), image.with_suffix(".telemetry.json")):
@@ -139,10 +191,12 @@ def main():
             if not ui:
                 command.append("--no-ui")
             if resize:
-                sequence = image.with_suffix(".sequence.json")
-                sequence.write_text(json.dumps({"schemaVersion": 1, "frames": 9,
-                    "sampleFrames": [9], "events": [{"frame": 9, "resize": [w, h]}]}))
-                command += ["--capture-sequence", str(sequence)]
+                sequence = {"schemaVersion": 1, "frames": 9, "sampleFrames": [9],
+                            "events": [{"frame": 9, "resize": [w, h]}]}
+            if sequence is not None:
+                sequence_path = image.with_suffix(".sequence.json")
+                sequence_path.write_text(json.dumps(sequence), encoding="utf-8")
+                command += ["--capture-sequence", str(sequence_path)]
             log_suffix = f"-{attempt}.log" if attempt else ".log"
             log = image.with_suffix(image.suffix + log_suffix)
             with log.open("w", encoding="utf-8") as stream:
@@ -196,8 +250,11 @@ def main():
                 return result_image.convert("RGB")
 
         if technique == "deferred-raster":
-            publication = verify_publication(output, technique, capture)
-        if args.publication_only:
+            if not args.sequence_outputs_only:
+                checks["publication"] = verify_publication(output, technique, capture)
+            if not args.publication_only:
+                checks["sequenceOutputs"] = verify_sequence_outputs(output, technique, capture)
+        if focused:
             continue
         first = capture("linear.exr", (320, 240), 1, "aces", "--no-taa")
         second = capture("changed-\u0131.exr", (320, 240), .25, "reinhard", "--no-taa")
@@ -224,11 +281,11 @@ def main():
         print(f"{technique}: float RGB round trip and display transform passed", flush=True)
 
     assert hashlib.sha256(renderer.read_bytes()).hexdigest() == renderer_hash
-    render_checks = {} if args.publication_only else dict(
+    render_checks = {} if focused else dict(
         analyticEmission=True, blendCoverage=True, resizeWithTaa=True, uiExclusion=True)
     (output / "results.json").write_text(json.dumps(dict(
         passed=True, rendererSha256=renderer_hash, captures=len(records), records=records,
-        publication=publication, **render_checks,
+        **checks, **render_checks,
     ), indent=2) + "\n", encoding="utf-8")
 
 
