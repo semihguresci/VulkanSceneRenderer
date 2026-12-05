@@ -598,20 +598,31 @@ def mapped_archive_tile(tile, indexed_frame):
     return tile and tile["visible"] and tile["presentedFrames"] > 0 and tile["sessionTimeNs"] == indexed_frame["sessionNs"]
 
 
+def archive_media_offset(segment, pts):
+    ticks = pts - segment["frames"][0]["outputPts"]
+    time_base = segment["timeBase"]
+    divisor = time_base["denominator"]
+    return (ticks * time_base["numerator"] * 1_000_000_000 + divisor - 1) // divisor
+
+
 def archive_media_end(track):
-    total = 0
-    for segment in track["segments"]:
-        frames = segment["frames"]
-        ticks = frames[-1]["outputPts"] + frames[-1]["outputDurationPts"] - frames[0]["outputPts"]
-        time_base = segment["timeBase"]
-        divisor = time_base["denominator"]
-        total += (ticks * time_base["numerator"] * 1_000_000_000 + divisor - 1) // divisor
-    return total
+    return sum(archive_media_offset(segment, segment["frames"][-1]["outputPts"] +
+                                   segment["frames"][-1]["outputDurationPts"]) for segment in track["segments"])
 
 
 def verify_archive_exact_eof(workspace, track):
     first = track["segments"][0]["frames"][0]
     media_end = archive_media_end(track)
+    indexed_media = []
+    media_origin = 0
+    for segment in track["segments"]:
+        frames = segment["frames"]
+        for frame in frames:
+            indexed_media.append((frame, media_origin + archive_media_offset(segment, frame["outputPts"])))
+        media_origin += archive_media_offset(segment, frames[-1]["outputPts"] + frames[-1]["outputDurationPts"])
+    require(len(indexed_media) >= 3, "The archive EOF witness needs distinct first, last and prior indexed frames")
+    last_frame, last_time = indexed_media[-1]
+    prior_frame, prior_time = indexed_media[-2]
 
     def tile(doc):
         return named_tile(doc, LATE_ID, "archive")
@@ -636,21 +647,41 @@ def verify_archive_exact_eof(workspace, track):
                             tile(doc)["requestedTimeNs"] == media_end and tile(doc)["status"] == "Ended"
                             and tile(doc)["frameId"] is None and not tile(doc)["visible"] and not tile(doc)["playing"])
 
+    def stepped_to(doc, frame, media_time, previous):
+        view = tile(doc)
+        return (view and not view["followsSession"] and view["visible"] and not view["playing"]
+                and view["status"] == "Unsynchronized" and view["sessionTimeNs"] is None
+                and view["frameId"] == frame["frameId"] and view["frameTimeNs"] == media_time
+                and view["requestedTimeNs"] == media_time and view["centerRgb"] is not None
+                and view["presentedSerial"] > tile(previous)["presentedSerial"])
+
+    workspace.click(f"Previous frame:{tile_id}")
+    last = workspace.wait("Previous at blank EOF to present the last indexed frame", lambda doc:
+                          stepped_to(doc, last_frame, last_time, ended))
+    workspace.click(f"Previous frame:{tile_id}")
+    prior = workspace.wait("Previous from the last frame to present the prior indexed frame", lambda doc:
+                           stepped_to(doc, prior_frame, prior_time, last))
+    workspace.enter(f"##CameraTileTimeNs:{tile_id}", media_end)
+    ended_again = workspace.wait("the second exact EOF seek to clear the stepped preview", lambda doc:
+                                  tile(doc)["requestedTimeNs"] == media_end and tile(doc)["status"] == "Ended"
+                                  and tile(doc)["frameId"] is None and not tile(doc)["visible"] and not tile(doc)["playing"])
+
     workspace.click(f"Play:{tile_id}")
     restarted = workspace.wait("Play after exact EOF to present the first archived frame", lambda doc:
                                first_visible(doc) and tile(doc)["playing"]
-                               and tile(doc)["presentedSerial"] > tile(ended)["presentedSerial"])
+                               and tile(doc)["presentedSerial"] > tile(ended_again)["presentedSerial"])
     require(tile(restarted)["centerRgb"] == initial["centerRgb"], "Restarted first-frame RGB differs from the original preview")
     workspace.click(f"Pause:{tile_id}")
     paused = workspace.wait("independent archive paused after restarting", lambda doc: not tile(doc)["playing"])
-    for state in (ended, restarted, paused):
+    for state in (ended, last, prior, ended_again, restarted, paused):
         session = state["cameraPlayer"]["session"]
         require(session["cursorNs"] == group["cursorNs"] and not session["playing"],
                 "Independent archive playback moved the paused group timeline")
     workspace.click(f"Unpin:{tile_id}")
     workspace.wait("the archive grid restored", lambda doc: doc["cameraPlayer"]["pinnedTile"] is None)
     return {"build": start["build"], "mediaEndNs": media_end, "initial": initial,
-            "ended": tile(ended), "restarted": tile(restarted), "paused": tile(paused),
+            "ended": tile(ended), "previousLast": tile(last), "previousPrior": tile(prior),
+            "endedAgain": tile(ended_again), "restarted": tile(restarted), "paused": tile(paused),
             "groupCursorNs": group["cursorNs"]}
 
 

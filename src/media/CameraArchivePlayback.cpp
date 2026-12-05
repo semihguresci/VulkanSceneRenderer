@@ -140,6 +140,7 @@ class CameraArchivePlayback::Impl {
     const auto count = catalog_->tracks()[track_].frameCount;
     if (count == 0) return;
     auto index = from ? from->frameIndex : 0;
+    if (!from && previous && state_.status == Status::Ended) index = count - 1;
     if (from && previous && index > 0) --index;
     if (from && !previous && index + 1 < count) ++index;
     if (const auto selected = catalog_->frame(track_, index)) selectFrame(*selected);

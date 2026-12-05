@@ -518,6 +518,69 @@ TEST(CameraArchivePlayback, PlayStartsAtTheRequestedMediaOrSessionTimeWithinTheF
   }
 }
 
+TEST(CameraArchivePlayback, BackwardStepFromBlankMediaEndSelectsTheLastFrame) {
+  if (!video::VideoDecoder::backendAvailable()) GTEST_SKIP() << "The FFmpeg backend is disabled.";
+  const auto* path = std::getenv("CONTAINER_CAMERA_SESSION_TEST_ARCHIVE");
+  if (!path || !*path) GTEST_SKIP() << "Set CONTAINER_CAMERA_SESSION_TEST_ARCHIVE to a finalized camera recording.";
+  const auto catalog = std::make_shared<const video::CameraSessionReader>(std::filesystem::u8path(path));
+  ASSERT_TRUE(catalog->finalized());
+  ASSERT_FALSE(catalog->tracks().empty());
+  const auto& track = catalog->tracks().front();
+  ASSERT_GE(track.frameCount, 2u);
+  ASSERT_TRUE(track.mediaEndNs);
+  const auto last = catalog->frame(0, track.frameCount - 1);
+  const auto preceding = catalog->frame(0, track.frameCount - 2);
+  ASSERT_TRUE(last && preceding && last->mediaNs && preceding->mediaNs);
+  ASSERT_EQ(last->mediaEndNs, track.mediaEndNs);
+
+  using Status = video::PlaybackStatus;
+  using Availability = video::CameraTimelineStatus;
+  video::CameraArchivePlayback player;
+  player.open(catalog, 0);
+  const auto waitPaused = [&] {
+    return waitForPlayback(player, [](const auto& state) { return state.status == Status::Paused; });
+  };
+  const auto matches = [](const auto& state, const video::CameraSessionFrameRef& expected) {
+    return state.status == Status::Paused && state.frame && !state.frame->rgba.empty() && state.index &&
+           state.index->frameIndex == expected.frameIndex && state.index->frameId == expected.frameId &&
+           state.frame->pts == expected.outputPts && state.requestedMediaNs == expected.mediaNs &&
+           !state.requestedSessionNs;
+  };
+  const auto opened = waitPaused();
+  ASSERT_TRUE(opened.status == Status::Paused && opened.frame && opened.index) << opened.message;
+
+  for (const int64_t request : {*track.mediaEndNs, (std::numeric_limits<int64_t>::max)()}) {
+    SCOPED_TRACE(request);
+    player.seekMedia(request);
+    const auto blank = player.snapshot();
+    ASSERT_EQ(blank.status, Status::Ended);
+    EXPECT_EQ(blank.availability, Availability::Ended);
+    EXPECT_EQ(blank.requestedMediaNs, request);
+    EXPECT_FALSE(blank.requestedSessionNs || blank.frame || blank.index);
+    EXPECT_TRUE(blank.canTogglePlayback);
+
+    player.stepBackward();
+    const auto atLast = waitPaused();
+    ASSERT_TRUE(matches(atLast, *last)) << "Expected the last recorded frame. " << atLast.message;
+    EXPECT_GT(atLast.frameSerial, blank.frameSerial);
+
+    player.stepBackward();
+    const auto beforeLast = waitPaused();
+    ASSERT_TRUE(matches(beforeLast, *preceding)) << "Expected the preceding recorded frame. " << beforeLast.message;
+    EXPECT_GT(beforeLast.frameSerial, atLast.frameSerial);
+
+    player.stepForward();
+    const auto forward = waitPaused();
+    ASSERT_TRUE(matches(forward, *last)) << forward.message;
+    EXPECT_GT(forward.frameSerial, beforeLast.frameSerial);
+
+    player.stepForward();
+    const auto clamped = player.snapshot();
+    EXPECT_TRUE(matches(clamped, *last)) << clamped.message;
+    EXPECT_EQ(clamped.frameSerial, forward.frameSerial);
+  }
+}
+
 TEST(VideoDecoder, BadInputAndPreCancelledOperationsLeaveOtherReadersUsable) {
   if (!video::VideoDecoder::backendAvailable()) GTEST_SKIP() << "The FFmpeg backend is disabled.";
   const auto directory = fixtureRoot();
