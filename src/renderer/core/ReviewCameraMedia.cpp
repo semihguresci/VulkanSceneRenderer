@@ -1,5 +1,6 @@
 #include "ReviewCameraMedia.h"
 
+#include "Container/media/VideoPlayback.h"
 #include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/Platform.h"
 
@@ -126,6 +127,17 @@ std::optional<int64_t> reviewCameraTimeNs(std::optional<int64_t> pts, video::Tim
   if (*pts < 0 && ns == minTimeMagnitude) return minTicks;
   if (ns > uint64_t(maxTicks)) return {};
   return *pts < 0 ? -int64_t(ns) : int64_t(ns);
+}
+
+std::optional<int64_t> reviewCameraPausedTimeNs(const video::PlaybackSnapshot& snapshot) {
+  if (!snapshot.pausedPosition || !snapshot.description) return {};
+  const auto& position = *snapshot.pausedPosition;
+  const auto frameNs = reviewCameraTimeNs(position.framePts, snapshot.description->timeBase);
+  if (!frameNs) return {};
+  // The unsigned distance to INT64_MAX also handles negative frame timestamps.
+  const auto start = static_cast<uint64_t>(*frameNs);
+  if (position.nanosecondsAfterFrame > static_cast<uint64_t>(maxTicks) - start) return {};
+  return static_cast<int64_t>(start + position.nanosecondsAfterFrame);
 }
 
 std::optional<ReviewCameraSeekTarget> reviewCameraSeekAt(int64_t ns, video::TimeBase clock) {

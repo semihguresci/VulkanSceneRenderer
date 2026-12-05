@@ -496,15 +496,25 @@ struct ReviewVideoPanel {
   std::unique_ptr<video::VideoPlayback> file;
   std::unique_ptr<video::CameraArchivePlayback> archive;
   std::shared_ptr<const video::VideoFrame> frame;
-  std::optional<int64_t> issuedPosition, seekPosition, frameTime, sessionStart, sessionEnd, sessionRequested;
+  std::optional<int64_t> issuedPosition, frameTime, sessionStart, sessionEnd, sessionRequested;
   std::optional<SessionClock> sessionClock;
   std::optional<ReviewVideoFrame> pending, presented;
   uint64_t workerSerial{}, uploadSerial{};
   std::string status, detail, failure;
   bool canPlay{}, canSeek{}, playing{};
 
-  std::optional<int64_t> positionForSave() const {
-    if (seekPosition) return seekPosition;
+  std::optional<int64_t> positionForSave(const util::ReviewSceneVideo& settings) const {
+    if (issuedPosition != settings.positionNs) return {};
+    if (file) {
+      const auto snapshot = file->snapshot();
+      if (snapshot.requestedPts) return issuedPosition;
+      if (const auto paused = reviewCameraPausedTimeNs(snapshot)) return paused;
+    } else if (archive && !settings.sessionTime) {
+      const auto snapshot = archive->snapshot();
+      if (snapshot.requestedMediaNs) return snapshot.requestedMediaNs;
+      if (snapshot.pausedMediaNs) return snapshot.pausedMediaNs;
+    }
+    if (!sessionClock && sessionRequested) return sessionRequested;
     if (frame && frameTime) return frameTime;
     if (sessionRequested) return sessionRequested;
     return presented ? presented->timeNs : std::nullopt;
@@ -545,7 +555,6 @@ struct ReviewVideoPanel {
 
   void update(const util::ReviewSceneVideo& settings, uint64_t& serialSequence) {
     pending.reset();
-    seekPosition.reset();
     if (!failure.empty()) {
       status = "Playback error";
       detail = failure;
@@ -564,7 +573,6 @@ struct ReviewVideoPanel {
           view = file->snapshot();
         }
       }
-      if (view.requestedPts) seekPosition = issuedPosition;
       canSeek = view.description.has_value() && view.status != PlaybackStatus::Failed && view.status != PlaybackStatus::Unavailable;
       canPlay = canSeek && view.frame && view.status != PlaybackStatus::Seeking;
       playing = view.status == PlaybackStatus::Playing;
@@ -602,11 +610,6 @@ struct ReviewVideoPanel {
         }
       }
       auto view = archive->snapshot();
-      if (settings.sessionTime) {
-        if (!sessionClock) seekPosition = sessionRequested;
-      } else {
-        seekPosition = view.requestedMediaNs;
-      }
       if (view.speed != settings.speed) archive->setSpeed(settings.speed);
       canSeek = view.status != PlaybackStatus::Failed && view.status != PlaybackStatus::Unavailable;
       canPlay = canSeek && (settings.sessionTime ? sessionStart && sessionEnd : view.canTogglePlayback);
@@ -812,7 +815,7 @@ struct RendererFrontend::AuthoredScene {
       active.insert(node.id);
       auto& panel = videos[node.id];
       if (panel.source != asset->source) {
-        if (const auto position = panel.positionForSave()) node.video->positionNs = *position;
+        if (const auto position = panel.positionForSave(*node.video)) node.video->positionNs = *position;
         panel = {};
         panel.source = asset->source;
         try {
@@ -834,8 +837,8 @@ struct RendererFrontend::AuthoredScene {
       if (active.contains(entry.first)) return false;
       const auto index = nodeIndices.find(entry.first);
       if (index != nodeIndices.end() && document.nodes[index->second].video) {
-        if (const auto position = entry.second.positionForSave())
-          document.nodes[index->second].video->positionNs = *position;
+        auto& video = *document.nodes[index->second].video;
+        if (const auto position = entry.second.positionForSave(video)) video.positionNs = *position;
       }
       return true;
     });
@@ -1130,7 +1133,7 @@ void RendererFrontend::captureReviewSceneObjects(util::ReviewProject& project) c
     if (!node.video) continue;
     const auto panel = authoredScene_->videos.find(node.id);
     if (panel != authoredScene_->videos.end()) {
-      if (const auto position = panel->second.positionForSave()) node.video->positionNs = *position;
+      if (const auto position = panel->second.positionForSave(*node.video)) node.video->positionNs = *position;
     }
   }
 }

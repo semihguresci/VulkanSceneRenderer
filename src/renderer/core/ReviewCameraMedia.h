@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <utility>
 
+namespace container::video { struct PlaybackSnapshot; }
+
 namespace container::renderer {
 
 struct PreparedReviewCameraAsset {
@@ -28,6 +30,7 @@ struct ReviewCameraAssetUnavailable : std::runtime_error {
     const util::ReviewSceneAsset&, std::stop_token = {});
 
 [[nodiscard]] std::optional<int64_t> reviewCameraTimeNs(std::optional<int64_t> pts, video::TimeBase clock);
+[[nodiscard]] std::optional<int64_t> reviewCameraPausedTimeNs(const video::PlaybackSnapshot& snapshot);
 
 struct ReviewCameraSeekTarget {
   int64_t pts{};

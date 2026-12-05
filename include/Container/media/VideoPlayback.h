@@ -8,12 +8,18 @@ namespace container::video {
 
 enum class PlaybackStatus { Idle, Opening, Paused, Playing, Seeking, Ended, Failed, Unavailable };
 
+struct PausedVideoPosition {
+  int64_t framePts{};
+  uint64_t nanosecondsAfterFrame{};
+};
+
 struct PlaybackSnapshot {
   PlaybackStatus status{PlaybackStatus::Idle};
   std::filesystem::path path;
   std::optional<VideoDescription> description;
   std::shared_ptr<const VideoFrame> frame;
   std::optional<int64_t> requestedPts;
+  std::optional<PausedVideoPosition> pausedPosition;
   uint64_t frameSerial{};
   std::string message;
   double speed{1.0};

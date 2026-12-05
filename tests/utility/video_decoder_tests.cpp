@@ -391,7 +391,12 @@ TEST(CameraArchivePlayback, ResumesTheRemainingTimeOnTheIndexedFrameAtTheNewSpee
   std::this_thread::sleep_until(started + std::chrono::milliseconds(static_cast<int>(intervalMs * .65)));
   const auto pausedAt = Clock::now();
   player.togglePlayback();
-  ASSERT_TRUE(isFirstPaused(player.snapshot()));
+  const auto frozen = player.snapshot();
+  ASSERT_TRUE(isFirstPaused(frozen));
+  ASSERT_TRUE(frozen.pausedMediaNs);
+  EXPECT_GT(*frozen.pausedMediaNs, *first->mediaNs);
+  EXPECT_LT(*frozen.pausedMediaNs, *first->mediaEndNs);
+  EXPECT_FALSE(frozen.requestedMediaNs);
   player.setSpeed(resumedSpeed);
   std::this_thread::sleep_for(220ms);
   const auto held = player.snapshot();
@@ -399,6 +404,7 @@ TEST(CameraArchivePlayback, ResumesTheRemainingTimeOnTheIndexedFrameAtTheNewSpee
   EXPECT_TRUE(held.canTogglePlayback);
   EXPECT_EQ(held.frameSerial, before.frameSerial);
   EXPECT_DOUBLE_EQ(held.speed, resumedSpeed);
+  EXPECT_EQ(held.pausedMediaNs, frozen.pausedMediaNs);
 
   const auto resumedAt = Clock::now();
   player.togglePlayback();
@@ -407,6 +413,7 @@ TEST(CameraArchivePlayback, ResumesTheRemainingTimeOnTheIndexedFrameAtTheNewSpee
   ASSERT_TRUE(hasAdvanced(advanced)) << advanced.message;
   ASSERT_EQ(advanced.index->frameId, next->frameId);
   ASSERT_EQ(advanced.frame->pts, next->outputPts);
+  EXPECT_FALSE(advanced.pausedMediaNs);
   EXPECT_GT(advanced.frameSerial, held.frameSerial);
   const double remainingMs = (intervalMs - milliseconds(pausedAt - started)) * initialSpeed / resumedSpeed;
   ASSERT_GT(remainingMs, 0.);
@@ -516,6 +523,40 @@ TEST(CameraArchivePlayback, PlayStartsAtTheRequestedMediaOrSessionTimeWithinTheF
     EXPECT_FALSE(blank.frame || blank.index || blank.canTogglePlayback);
     break;
   }
+}
+
+TEST(CameraArchivePlayback, ResumesFromAnIndependentMediaGap) {
+  if (!video::VideoDecoder::backendAvailable()) GTEST_SKIP() << "The FFmpeg backend is disabled.";
+  const auto* path = std::getenv("CONTAINER_CAMERA_SESSION_TEST_ARCHIVE");
+  if (!path || !*path) GTEST_SKIP() << "Set CONTAINER_CAMERA_SESSION_TEST_ARCHIVE to a finalized camera recording.";
+  const auto catalog = std::make_shared<const video::CameraSessionReader>(std::filesystem::u8path(path));
+  ASSERT_FALSE(catalog->tracks().empty());
+  std::optional<int64_t> cursor;
+  for (std::size_t i = 1; i < catalog->tracks()[0].frameCount; ++i) {
+    const auto previous = catalog->frame(0, i - 1);
+    const auto next = catalog->frame(0, i);
+    if (previous && next && previous->mediaEndNs && next->mediaNs && *previous->mediaEndNs < *next->mediaNs) {
+      cursor = std::max(*previous->mediaEndNs, *next->mediaNs - 100'000'000);
+      break;
+    }
+  }
+  if (!cursor) GTEST_SKIP() << "The first archive track needs a gap between indexed frames.";
+  video::CameraArchivePlayback player;
+  player.open(catalog, 0);
+  player.seekMedia(*cursor);
+  const auto saved = player.snapshot();
+  EXPECT_EQ(saved.status, video::PlaybackStatus::Paused);
+  EXPECT_EQ(saved.availability, video::CameraTimelineStatus::Gap);
+  EXPECT_EQ(saved.requestedMediaNs, cursor);
+  EXPECT_FALSE(saved.frame);
+  ASSERT_TRUE(saved.canTogglePlayback);
+
+  player.togglePlayback();
+  const auto resumed = waitForPlayback(player, [&](const auto& state) {
+    return state.frame && state.index && state.index->mediaNs && *state.index->mediaNs > *cursor;
+  });
+  ASSERT_TRUE(resumed.frame) << resumed.message;
+  EXPECT_FALSE(resumed.requestedMediaNs);
 }
 
 TEST(CameraArchivePlayback, BackwardStepFromBlankMediaEndSelectsTheLastFrame) {
@@ -735,6 +776,11 @@ TEST(VideoPlayback, PausePreservesElapsedPresentationTime) {
     const auto pauseObserved = Clock::now();
     ASSERT_EQ(frozen.status, Status::Paused) << frozen.message;
     ASSERT_EQ(frozen.frameSerial, before.frameSerial);
+    ASSERT_TRUE(frozen.pausedPosition);
+    EXPECT_EQ(frozen.pausedPosition->framePts, pts);
+    EXPECT_GT(frozen.pausedPosition->nanosecondsAfterFrame, 0u);
+    EXPECT_LT(frozen.pausedPosition->nanosecondsAfterFrame, static_cast<uint64_t>(gap * 1'000'000'000));
+    EXPECT_FALSE(frozen.requestedPts);
     std::this_thread::sleep_until(pauseObserved + 200ms);
     player.setSpeed(resumeSpeed);
     std::this_thread::sleep_until(pauseObserved + 500ms);
@@ -743,6 +789,8 @@ TEST(VideoPlayback, PausePreservesElapsedPresentationTime) {
     ASSERT_EQ(held.frame, before.frame);
     ASSERT_EQ(held.frameSerial, before.frameSerial);
     ASSERT_DOUBLE_EQ(held.speed, resumeSpeed);
+    ASSERT_TRUE(held.pausedPosition);
+    EXPECT_EQ(held.pausedPosition->nanosecondsAfterFrame, frozen.pausedPosition->nanosecondsAfterFrame);
 
     player.togglePlayback();
     ASSERT_EQ(waitForPlayback(player, playing).status, Status::Playing);

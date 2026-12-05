@@ -7,6 +7,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -39,12 +40,16 @@ struct PlaybackClock {
     speed = newSpeed;
   }
 
+  [[nodiscard]] long double timeFromOrigin(int64_t pts, TimeBase base, int64_t duration = 0) const {
+    const uint64_t offset = pts >= originPts
+        ? static_cast<uint64_t>(pts) - static_cast<uint64_t>(originPts) : 0;
+    const long double ticks = static_cast<long double>(offset) + std::max<int64_t>(0, duration);
+    return secondsFromTicks(ticks, base);
+  }
+
   [[nodiscard]] Clock::time_point deadline(int64_t nextPts, TimeBase base, int64_t duration = 0) const {
     const auto now = Clock::now();
-    const uint64_t offset = nextPts >= originPts
-        ? static_cast<uint64_t>(nextPts) - static_cast<uint64_t>(originPts) : 0;
-    const long double ticks = static_cast<long double>(offset) + std::max<int64_t>(0, duration);
-    const long double target = secondsFromTicks(ticks, base);
+    const auto target = timeFromOrigin(nextPts, base, duration);
     const long double delay = (target - positionAt(now)) / speed;
     // Break unusually long timestamp gaps into bounded, interruptible waits.
     const auto wait = std::chrono::duration<long double>(std::clamp(delay, 0.0L, 3600.0L));
@@ -97,8 +102,17 @@ public:
     if (action == Action::Open || action == Action::Close || action == Action::Seek)
       interrupt_.request_stop();
     pending_ = Command{action, std::move(path), pts, nanosecondsAfterPts};
-    if (action == Action::Toggle && state_.status == Status::Playing)
+    state_.pausedPosition.reset();
+    if (action == Action::Toggle && state_.status == Status::Playing) {
+      // Saving can sample the pause before the worker publishes Paused.
       pending_->pausePosition = clock_->positionAt(Clock::now());
+      const auto pts = state_.frame->pts;
+      const auto frameTime = clock_->timeFromOrigin(pts, state_.description->timeBase);
+      const auto offsetNs = std::max(0.0L, *pending_->pausePosition - frameTime) * 1'000'000'000;
+      constexpr auto limit = static_cast<long double>(std::numeric_limits<uint64_t>::max()) + 1.0L;
+      if (offsetNs < limit)
+        state_.pausedPosition = PausedVideoPosition{pts, static_cast<uint64_t>(offsetNs)};
+    }
     ++ticket_;
     changed_.notify_one();
     return true;
@@ -363,6 +377,7 @@ private:
           if (operation.stop_requested() || stop.stop_requested() || ticket != ticket_) continue;
           state_.status = Status::Failed;
           state_.message = error.what();
+          state_.pausedPosition.reset();
           clock_.reset();
         }
         source = {};
