@@ -46,8 +46,10 @@ the model format, renderer revision and rendering engine in `bim`.
 style and available draw counts for each elevation under `storeyFilter`.
 The filter is empty when viewing all storeys. `enabled` means the overlay
 was requested and the selected elevation has draw commands under that filter.
-Capture sequences can set `bimStoreyFilter` to an exact storey label or clear
-it with an empty string.
+Capture sequences can set `bimStoreyFilter` to select all storeys with an
+exact label, or set `bimStoreyIdFilter` to select one source-qualified storey.
+The sidecar records the selected identity in `storeyIdFilter`. Set either
+filter to an empty string by itself to show all storeys.
 Capture sequences can set `bimBoxClip` with `enabled`, `invert`, `min`, and
 `max` fields. The bounds are world-space coordinates in metres. The same
 box applies to rendering, viewport picking, and depth probes.

@@ -1,6 +1,7 @@
 #include "Container/renderer/bim/BimRelationshipGraph.h"
 
 #include "Container/geometry/DotBimLoader.h"
+#include "Container/geometry/IfcFederation.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimDerivedCache.h"
 #include "Container/utility/ModelImportCancellation.h"
@@ -693,6 +694,7 @@ TEST_F(BimPreparationTests, FingerprintsImportedBytesAcrossRelocationAndReplacem
 TEST_F(BimPreparationTests, RestoresDerivedGeometryAndRejectsInternalCorruptionAndChangedInputs) {
   using container::renderer::BimManager;
   using container::util::DerivedAssetCacheStatus;
+  constexpr uint32_t cacheVersion = 2;
   const std::string source = container::util::pathToUtf8(fixturePath());
   auto directory = fixturePath();
   directory += ".derived";
@@ -723,7 +725,8 @@ TEST_F(BimPreparationTests, RestoresDerivedGeometryAndRejectsInternalCorruptionA
            << corner << ',' << corner + side + 1 << ',' << corner + side;
     }
   }
-  grid << R"(]}],"elements":[{"mesh_id":1,"guid":"wall","type":"IfcWall","storeyName":"Ground floor"}]})";
+  grid << R"(]}],"elements":[{"mesh_id":1,"guid":"wall","type":"IfcWall","storeyName":"Ground floor",
+                           "storeyId":"ground-id"}]})";
   auto fixture = grid.str();
   const auto writeFixture = [&] {
     std::ofstream file(fixturePath(), std::ios::binary | std::ios::trunc);
@@ -760,6 +763,14 @@ TEST_F(BimPreparationTests, RestoresDerivedGeometryAndRejectsInternalCorruptionA
   EXPECT_EQ(warm.metadata()[0].guid, cold.metadata()[0].guid);
   EXPECT_EQ(warm.floorPlanGround.commands("Ground floor").front().indexCount,
             cold.floorPlanGround.commands("Ground floor").front().indexCount);
+  for (const auto *plan : {&warm.floorPlanGround, &warm.floorPlanSourceElevation}) {
+    const auto &named = plan->commands("Ground floor");
+    const auto &exact = plan->commands({}, "ground-id");
+    ASSERT_EQ(named.size(), 1u);
+    ASSERT_EQ(exact.size(), 1u);
+    EXPECT_EQ(exact.front().firstIndex, named.front().firstIndex);
+    EXPECT_EQ(exact.front().indexCount, named.front().indexCount);
+  }
   EXPECT_EQ(std::ranges::find(stages, "floorPlans"), stages.end());
   EXPECT_EQ(std::ranges::find(stages, "geometryLods"), stages.end());
   EXPECT_EQ(std::ranges::find(stages, "meshlets"), stages.end());
@@ -779,12 +790,12 @@ TEST_F(BimPreparationTests, RestoresDerivedGeometryAndRejectsInternalCorruptionA
 
   // Recompute the envelope checksum to exercise payload validation directly.
   auto blob = container::util::readDerivedAssetCache(
-      cleanup.file, 1, cold.derivedCache.key, cold.derivedCache.bytesWritten);
+      cleanup.file, cacheVersion, cold.derivedCache.key, cold.derivedCache.bytesWritten);
   ASSERT_EQ(blob.status, DerivedAssetCacheStatus::Hit);
   ASSERT_GE(blob.payload.size(), 4u);
   std::fill_n(blob.payload.begin(), 4, '\0');
   ASSERT_GT(container::util::writeDerivedAssetCache(
-      cleanup.file, 1, cold.derivedCache.key, blob.payload), 0u);
+      cleanup.file, cacheVersion, cold.derivedCache.key, blob.payload), 0u);
   const auto repaired = prepare();
   EXPECT_EQ(repaired.derivedCache.status, DerivedAssetCacheStatus::Corrupt);
   EXPECT_GT(repaired.derivedCache.bytesWritten, 0u);
@@ -1020,7 +1031,11 @@ TEST_F(BimPreparationTests, RetainsStoreyMembershipForSharedFloorPlanEdges) {
     EXPECT_EQ(&overlay->commands({}), &overlay->drawCommands);
   }
   EXPECT_EQ(scene.uploadVertices.size(), scene.model.vertices.size() + 18u);
-  EXPECT_EQ(scene.uploadIndices.size(), scene.model.indices.size() + 30u);
+  const auto &exactLower = elevated.commands("Lower", "Lower");
+  ASSERT_EQ(exactLower.size(), 1u);
+  verify(exactLower.front().firstIndex, exactLower.front().indexCount, std::array{
+      glm::vec3{0, 1, 0}, glm::vec3{2, 1, 0}, glm::vec3{0, 4, 0}, glm::vec3{2, 4, 0}});
+  EXPECT_EQ(scene.uploadIndices.size(), scene.model.indices.size() + 34u);
 }
 
 TEST_F(BimPreparationTests, KeepsSourceElevationsSeparateForSameNamedStoreys) {
@@ -1073,6 +1088,75 @@ TEST_F(BimPreparationTests, KeepsSourceElevationsSeparateForSameNamedStoreys) {
       glm::vec3{0, 2, 0}, glm::vec3{2, 2, 0}, glm::vec3{4, 8, 0}, glm::vec3{6, 8, 0},
       glm::vec3{8, 2, 0}, glm::vec3{10, 2, 0}, glm::vec3{12, 8, 0}, glm::vec3{14, 8, 0},
       glm::vec3{16, -2, 0}, glm::vec3{18, -2, 0}});
+
+  const auto verifyExact = [&](const auto &overlay, std::string_view id, const auto &positions) {
+    const auto &commands = overlay.commands("Level 1", id);
+    ASSERT_EQ(commands.size(), 1u);
+    verify(commands.front().firstIndex, commands.front().indexCount, positions);
+  };
+  verifyExact(scene.floorPlanGround, "storey-A", std::array{
+      glm::vec3{0, 0, 0}, glm::vec3{2, 0, 0}, glm::vec3{8, 0, 0}, glm::vec3{10, 0, 0}});
+  verifyExact(scene.floorPlanGround, "storey-B", std::array{
+      glm::vec3{4, 0, 0}, glm::vec3{6, 0, 0}, glm::vec3{12, 0, 0}, glm::vec3{14, 0, 0}});
+  verifyExact(scene.floorPlanSourceElevation, "storey-A", std::array{
+      glm::vec3{0, 2, 0}, glm::vec3{2, 2, 0}, glm::vec3{8, 2, 0}, glm::vec3{10, 2, 0}});
+  verifyExact(scene.floorPlanSourceElevation, "storey-B", std::array{
+      glm::vec3{4, 8, 0}, glm::vec3{6, 8, 0}, glm::vec3{12, 8, 0}, glm::vec3{14, 8, 0}});
+  EXPECT_TRUE(scene.floorPlanGround.commands("Level 1", "unknown").empty());
+  EXPECT_TRUE(scene.floorPlanSourceElevation.commands("Level 1", "unknown").empty());
+}
+
+TEST_F(BimPreparationTests, SelectsStoreysFromFederatedSourcesWithTheSameLabel) {
+  using namespace container::geometry::ifc;
+  using container::renderer::BimManager;
+
+  const auto fixtures = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
+                        "fixtures/bim";
+  const auto architecture = LoadIfcFederationSource(fixtures / "federation-architecture-millimetres.ifc");
+  const auto structure = LoadIfcFederationSource(fixtures / "federation-structure-metres.ifc");
+  std::array sources{IfcFederationInput{.key = "architecture", .source = &architecture},
+                     IfcFederationInput{.key = "structure", .source = &structure}};
+  const auto prepare = [&] {
+    auto federation = ComposeIfcFederation(sources);
+    return BimManager::prepareIfcFederation(std::move(federation.model), fixturePath(), {}, false);
+  };
+  const auto combined = prepare();
+  const auto architectureId = QualifyIfcFederationSourceId("architecture", "#14");
+  const auto structureId = QualifyIfcFederationSourceId("structure", "#14");
+  const auto checkCoverage = [&](const auto &overlay, std::string_view id, bool west, bool east) {
+    const auto &commands = overlay.commands("Level 1", id);
+    ASSERT_EQ(commands.size(), 1u);
+    const auto &draw = commands.front();
+    ASSERT_LE(size_t(draw.firstIndex) + draw.indexCount, combined.uploadIndices.size());
+    bool coversWest = false;
+    bool coversEast = false;
+    for (size_t i = draw.firstIndex; i < size_t(draw.firstIndex) + draw.indexCount; ++i) {
+      const auto vertex = combined.uploadIndices[i];
+      ASSERT_LT(vertex, combined.uploadVertices.size());
+      const float x = combined.uploadVertices[vertex].position.x;
+      coversWest |= x < 3.0f;
+      coversEast |= x > 11.0f;
+    }
+    EXPECT_EQ(coversWest, west);
+    EXPECT_EQ(coversEast, east);
+  };
+  for (const auto *plan : {&combined.floorPlanGround, &combined.floorPlanSourceElevation}) {
+    checkCoverage(*plan, {}, true, true);
+    checkCoverage(*plan, architectureId, true, false);
+    checkCoverage(*plan, structureId, false, true);
+  }
+
+  sources[1].visible = false;
+  const auto reduced = prepare();
+  for (const auto *plan : {&reduced.floorPlanGround, &reduced.floorPlanSourceElevation}) {
+    const auto &named = plan->commands("Level 1");
+    const auto &exact = plan->commands("Level 1", architectureId);
+    ASSERT_EQ(named.size(), 1u);
+    ASSERT_EQ(exact.size(), 1u);
+    EXPECT_EQ(exact.front().firstIndex, named.front().firstIndex);
+    EXPECT_EQ(exact.front().indexCount, named.front().indexCount);
+    EXPECT_TRUE(plan->commands("Level 1", structureId).empty());
+  }
 }
 
 TEST_F(BimPreparationTests, DiscardsFloorPlanWithNoDistinctLines) {

@@ -296,6 +296,7 @@ struct CaptureEvent {
   std::optional<float> physicsJointMotorVelocity;
   std::optional<int> bimLodBias;
   std::optional<std::string> bimStoreyFilter;
+  std::optional<std::string> bimStoreyIdFilter;
   std::optional<CaptureBimFloorPlan> bimFloorPlan;
   std::optional<CaptureBimDrawingExport> bimDrawingExport;
   std::optional<container::renderer::BimServiceRouteOverlaySettings> bimServiceRoutes;
@@ -683,6 +684,12 @@ public:
         if (!label.is_string() || label.get_ref<const std::string&>().size() > 4096)
           throw std::invalid_argument("Capture bimStoreyFilter must be a string of at most 4096 bytes");
         event.bimStoreyFilter = label.get<std::string>();
+      }
+      if (value.contains("bimStoreyIdFilter")) {
+        const auto &id = value.at("bimStoreyIdFilter");
+        if (!id.is_string() || id.get_ref<const std::string&>().size() > 4096)
+          throw std::invalid_argument("Capture bimStoreyIdFilter must be a string of at most 4096 bytes");
+        event.bimStoreyIdFilter = id.get<std::string>();
       }
       if (value.contains("bimFloorPlan"))
         event.bimFloorPlan = bimFloorPlan(value.at("bimFloorPlan"));

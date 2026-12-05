@@ -907,6 +907,7 @@ TEST_F(BcfProjectArchiveTest, RoundTripsContainerSnapshotFields) {
   EXPECT_EQ(imported->bimFilter.type, "IfcDoor");
   EXPECT_TRUE(imported->bimFilter.storeyFilterEnabled);
   EXPECT_EQ(imported->bimFilter.storey, "Level 01");
+  EXPECT_TRUE(imported->bimFilter.storeyId.empty());
   EXPECT_TRUE(imported->bimFilter.statusFilterEnabled);
   EXPECT_EQ(imported->bimFilter.status, "Existing");
   EXPECT_TRUE(imported->bimFilter.isolateSelection);
@@ -918,6 +919,19 @@ TEST_F(BcfProjectArchiveTest, RoundTripsContainerSnapshotFields) {
   EXPECT_FALSE(imported->phaseTimeline.showNew);
   EXPECT_TRUE(imported->phaseTimeline.showDemolished);
   EXPECT_TRUE(imported->phaseTimeline.ghostFuture);
+}
+
+TEST_F(BcfProjectArchiveTest, RoundTripsExactStoreyFilterIdentity) {
+  auto snapshot = sampleSnapshot();
+  snapshot.bimFilter.storeyId = "ifc:9:structure#14";
+  const auto path = directory / "storey-identity.bcfv";
+  ASSERT_TRUE(bcf::SaveVisualizationInfo(snapshot, path));
+
+  const auto imported = bcf::LoadVisualizationInfo(path);
+  ASSERT_TRUE(imported);
+  EXPECT_TRUE(imported->bimFilter.storeyFilterEnabled);
+  EXPECT_EQ(imported->bimFilter.storey, "Level 01");
+  EXPECT_EQ(imported->bimFilter.storeyId, snapshot.bimFilter.storeyId);
 }
 
 TEST_F(BcfProjectArchiveTest, RoundTripsBimFilterDisciplinePresetValues) {

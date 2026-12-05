@@ -173,9 +173,13 @@ metadataMatchesFilter(uint32_t objectIndex, const BimElementMetadataView &metada
       metadata.type != filter.type) {
     return false;
   }
-  if (filter.storeyFilterEnabled && !filter.storey.empty() &&
-      bimMetadataStoreyLabel(metadata) != filter.storey) {
-    return false;
+  if (filter.storeyFilterEnabled) {
+    if (!filter.storeyId.empty()) {
+      if (metadata.storeyId != filter.storeyId)
+        return false;
+    } else if (!filter.storey.empty() && bimMetadataStoreyLabel(metadata) != filter.storey) {
+      return false;
+    }
   }
   if (filter.materialFilterEnabled && !filter.material.empty() &&
       bimMetadataMaterialLabel(metadata) != filter.material) {
@@ -263,6 +267,7 @@ bool bimDrawFiltersEqual(const BimDrawFilter &lhs, const BimDrawFilter &rhs) {
          lhs.type == rhs.type &&
          lhs.storeyFilterEnabled == rhs.storeyFilterEnabled &&
          lhs.storey == rhs.storey &&
+         lhs.storeyId == rhs.storeyId &&
          lhs.materialFilterEnabled == rhs.materialFilterEnabled &&
          lhs.material == rhs.material &&
          lhs.disciplineFilterEnabled == rhs.disciplineFilterEnabled &&

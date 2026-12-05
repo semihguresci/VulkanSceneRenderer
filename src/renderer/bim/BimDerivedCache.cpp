@@ -17,8 +17,8 @@ namespace {
 
 using util::DerivedAssetCacheStatus;
 
-constexpr uint32_t kBimDerivedVersion = 1;
-constexpr uint32_t kFloorPlanAlgorithmVersion = 3;
+constexpr uint32_t kBimDerivedVersion = 2;
+constexpr uint32_t kFloorPlanAlgorithmVersion = 4;
 constexpr size_t kMaximumPayload = 128u * 1024u * 1024u;
 
 void require(bool valid) {
@@ -189,16 +189,20 @@ void writeOverlay(Writer &out, const BimFloorPlanOverlayData &overlay, std::stop
   out.integer(overlay.indexCount);
   out.vec(overlay.boundsCenter);
   out.real(overlay.boundsRadius);
-  out.count(overlay.storeyDrawCommands.size());
-  for (const auto &[storey, draws] : overlay.storeyDrawCommands) {
-    util::checkModelImportCancellation(stop);
-    out.text(storey);
-    out.count(draws.size());
-    for (const auto &draw : draws) {
-      out.integer(draw.firstIndex);
-      out.integer(draw.indexCount);
+  const auto writeStoreys = [&](const BimFloorPlanOverlayData::StoreyDrawCommands &storeys) {
+    out.count(storeys.size());
+    for (const auto &[storey, draws] : storeys) {
+      util::checkModelImportCancellation(stop);
+      out.text(storey);
+      out.count(draws.size());
+      for (const auto &draw : draws) {
+        out.integer(draw.firstIndex);
+        out.integer(draw.indexCount);
+      }
     }
-  }
+  };
+  writeStoreys(overlay.storeyDrawCommands);
+  writeStoreys(overlay.storeyIdDrawCommands);
 }
 
 BimFloorPlanOverlayData readOverlay(Reader &in, size_t begin, size_t end, std::stop_token stop) {
@@ -209,20 +213,24 @@ BimFloorPlanOverlayData readOverlay(Reader &in, size_t begin, size_t end, std::s
   overlay.boundsRadius = in.real();
   require(overlay.boundsRadius >= 0 && overlay.indexCount % 2u == 0 &&
           contained(overlay.firstIndex, overlay.indexCount, begin, end));
-  const auto storeys = in.count(8);
-  for (uint32_t i = 0; i < storeys; ++i) {
-    util::checkModelImportCancellation(stop);
-    auto key = in.text();
-    auto [storey, inserted] = overlay.storeyDrawCommands.try_emplace(std::move(key));
-    require(inserted && !storey->first.empty());
-    const auto count = in.count(8);
-    require(count == 1 && overlay.indexCount > 0);
-    const auto firstIndex = in.integer();
-    const auto indexCount = in.integer();
-    require(indexCount > 0 && indexCount % 2u == 0 && indexCount <= overlay.indexCount &&
-            contained(firstIndex, indexCount, begin, end) && (firstIndex - begin) % 2u == 0u);
-    storey->second.push_back({.firstIndex = firstIndex, .indexCount = indexCount});
-  }
+  const auto readStoreys = [&](BimFloorPlanOverlayData::StoreyDrawCommands &storeys) {
+    const auto storeyCount = in.count(8);
+    for (uint32_t i = 0; i < storeyCount; ++i) {
+      util::checkModelImportCancellation(stop);
+      auto key = in.text();
+      auto [storey, inserted] = storeys.try_emplace(std::move(key));
+      require(inserted && !storey->first.empty());
+      const auto count = in.count(8);
+      require(count == 1 && overlay.indexCount > 0);
+      const auto firstIndex = in.integer();
+      const auto indexCount = in.integer();
+      require(indexCount > 0 && indexCount % 2u == 0 && indexCount <= overlay.indexCount &&
+              contained(firstIndex, indexCount, begin, end) && (firstIndex - begin) % 2u == 0u);
+      storey->second.push_back({.firstIndex = firstIndex, .indexCount = indexCount});
+    }
+  };
+  readStoreys(overlay.storeyDrawCommands);
+  readStoreys(overlay.storeyIdDrawCommands);
   return overlay;
 }
 

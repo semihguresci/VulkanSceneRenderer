@@ -497,10 +497,10 @@ std::filesystem::path configuredEditorLayout(const container::app::AppConfig& co
 
 [[nodiscard]] const std::vector<DrawCommand> &bimFloorPlanDrawCommands(
     const BimManager &bim, container::ui::BimFloorPlanElevationMode elevation,
-    std::string_view storey) {
+    BimStoreySelectionView storey) {
   return elevation == container::ui::BimFloorPlanElevationMode::SourceElevation
-      ? bim.floorPlanSourceElevationDrawCommands(storey)
-      : bim.floorPlanGroundDrawCommands(storey);
+      ? bim.floorPlanSourceElevationDrawCommands(storey.label, storey.id)
+      : bim.floorPlanGroundDrawCommands(storey.label, storey.id);
 }
 
 [[nodiscard]] FrameBimFloorPlanOverlayState bimFloorPlanFrameStyle(
@@ -3987,8 +3987,10 @@ void RendererFrontend::applyTemporalCapture(
   }
   if (event.bimHiddenObject)
     captureBimHiddenObject_ = *event.bimHiddenObject;
-  if (event.bimStoreyFilter)
-    captureBimStoreyFilter_ = *event.bimStoreyFilter;
+  if (event.bimStoreyFilter || event.bimStoreyIdFilter) {
+    captureBimStoreyFilter_ = event.bimStoreyFilter.value_or("");
+    captureBimStoreyIdFilter_ = event.bimStoreyIdFilter.value_or("");
+  }
   if (event.bimLodBias)
     captureBimLodBias_ = *event.bimLodBias;
   if (event.bimViewpoint)
@@ -4193,10 +4195,10 @@ void RendererFrontend::exportBimDrawingSvg(
     bool sourceElevation = floorPlan->elevationMode ==
         container::ui::BimFloorPlanElevationMode::SourceElevation;
     request.lines = bim->floorPlanDrawingExportLines(
-        sourceElevation, floorPlan->color, 0.18f, storey);
+        sourceElevation, floorPlan->color, 0.18f, storey.label, storey.id);
     if (request.lines.empty() && sourceElevation) {
       sourceElevation = false;
-      request.lines = bim->floorPlanDrawingExportLines(false, floorPlan->color, 0.18f, storey);
+      request.lines = bim->floorPlanDrawingExportLines(false, floorPlan->color, 0.18f, storey.label, storey.id);
     }
     request.viewName = bimFloorPlanDrawingViewName(sourceElevation);
     if (!legacyPlan && !request.lines.empty()) {
@@ -4335,13 +4337,13 @@ BimPickHit RendererFrontend::pickBimServiceRoute(
       filter, sectionEnabled, sectionPlane, boxClip);
 }
 
-std::string_view RendererFrontend::effectiveBimStoreyFilter() const {
+BimStoreySelectionView RendererFrontend::effectiveBimStoreyFilter() const {
   if (captureBimStoreyFilter_)
-    return *captureBimStoreyFilter_;
+    return {.label = *captureBimStoreyFilter_, .id = captureBimStoreyIdFilter_};
   if (subs_.guiManager) {
     const auto &filter = subs_.guiManager->bimFilterState();
     if (filter.storeyFilterEnabled)
-      return filter.storey;
+      return {.label = filter.storey, .id = filter.storeyId};
   }
   return {};
 }
@@ -4426,7 +4428,8 @@ void RendererFrontend::appendBimFloorPlanTelemetry(
                  {"floorPlan", {{"requested", requested},
                      {"enabled", style.enabled},
                      {"viewportRoute", bimFloorPlanViewportRouteName(viewportRoute)},
-                     {"storeyFilter", storey},
+                     {"storeyFilter", storey.label},
+                     {"storeyIdFilter", storey.id},
                      {"elevation", elevation == Elevation::SourceElevation ? "source-elevation" : "projected-ground"},
                      {"depthTest", style.depthTest},
                      {"color", {style.color.r, style.color.g, style.color.b}},
@@ -4435,8 +4438,8 @@ void RendererFrontend::appendBimFloorPlanTelemetry(
                      {"rasterLineWidth", rasterBimLightingOverlayLineWidth(overviewOverlay
                           ? overviewLitTileLineWidth(style.lineWidth) : style.lineWidth, wideLines)},
                      {"drawCount", drawCount},
-                     {"projectedGroundDrawCount", hasScene ? bim->floorPlanGroundDrawCommands(storey).size() : 0u},
-                     {"sourceElevationDrawCount", hasScene ? bim->floorPlanSourceElevationDrawCommands(storey).size() : 0u},
+                     {"projectedGroundDrawCount", hasScene ? bim->floorPlanGroundDrawCommands(storey.label, storey.id).size() : 0u},
+                     {"sourceElevationDrawCount", hasScene ? bim->floorPlanSourceElevationDrawCommands(storey.label, storey.id).size() : 0u},
                      {"pipeline", pipeline.empty() ? nlohmann::json(nullptr) : nlohmann::json(pipeline)},
                      {"pipelineReady", pipelineReady}}}};
 }
@@ -7285,6 +7288,7 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
       hoverPickCache_.bimFilterType == bimFilter.type &&
       hoverPickCache_.bimStoreyFilterEnabled == bimFilter.storeyFilterEnabled &&
       hoverPickCache_.bimFilterStorey == bimFilter.storey &&
+      hoverPickCache_.bimFilterStoreyId == bimFilter.storeyId &&
       hoverPickCache_.bimMaterialFilterEnabled ==
           bimFilter.materialFilterEnabled &&
       hoverPickCache_.bimFilterMaterial == bimFilter.material &&
@@ -7351,6 +7355,7 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
       .bimFilterType = bimFilter.type,
       .bimStoreyFilterEnabled = bimFilter.storeyFilterEnabled,
       .bimFilterStorey = bimFilter.storey,
+      .bimFilterStoreyId = bimFilter.storeyId,
       .bimMaterialFilterEnabled = bimFilter.materialFilterEnabled,
       .bimFilterMaterial = bimFilter.material,
       .bimDisciplineFilterEnabled = bimFilter.disciplineFilterEnabled,
@@ -10451,6 +10456,7 @@ void RendererFrontend::markDepthVisibilityFrameComplete(uint32_t imageIndex,
   frame.bimFilterType = bimFilter.type;
   frame.bimStoreyFilterEnabled = bimFilter.storeyFilterEnabled;
   frame.bimFilterStorey = bimFilter.storey;
+  frame.bimFilterStoreyId = bimFilter.storeyId;
   frame.bimMaterialFilterEnabled = bimFilter.materialFilterEnabled;
   frame.bimFilterMaterial = bimFilter.material;
   frame.bimDisciplineFilterEnabled =
@@ -10592,6 +10598,7 @@ bool RendererFrontend::depthVisibilityFrameMatchesCurrentState() const {
       frame->bimStoreyFilterEnabled !=
           currentBimFilter.storeyFilterEnabled ||
       frame->bimFilterStorey != currentBimFilter.storey ||
+      frame->bimFilterStoreyId != currentBimFilter.storeyId ||
       frame->bimMaterialFilterEnabled !=
           currentBimFilter.materialFilterEnabled ||
       frame->bimFilterMaterial != currentBimFilter.material ||
@@ -10664,8 +10671,10 @@ BimDrawFilter RendererFrontend::currentBimDrawFilter(bool includeTransientVisibi
     if (includeTransientVisibility)
       filter.componentVisibility = bimRevisionVisibility(std::move(filter.componentVisibility), revision);
   }
-  filter.storey = effectiveBimStoreyFilter();
-  filter.storeyFilterEnabled = !filter.storey.empty();
+  const auto storey = effectiveBimStoreyFilter();
+  filter.storey = storey.label;
+  filter.storeyId = storey.id;
+  filter.storeyFilterEnabled = !filter.storey.empty() || !filter.storeyId.empty();
   if (captureBimHiddenObject_) {
     filter.hideSelection = true;
     filter.selectedObjectIndex = *captureBimHiddenObject_;
@@ -10887,7 +10896,8 @@ RendererFrontend::currentViewpointSnapshot(bool includeTransientVisibility) cons
   }
   if (captureBimStoreyFilter_) {
     snapshot.bimFilter.storey = *captureBimStoreyFilter_;
-    snapshot.bimFilter.storeyFilterEnabled = !snapshot.bimFilter.storey.empty();
+    snapshot.bimFilter.storeyId = captureBimStoreyIdFilter_;
+    snapshot.bimFilter.storeyFilterEnabled = !snapshot.bimFilter.storey.empty() || !snapshot.bimFilter.storeyId.empty();
   }
 
   auto &clipPlanes = snapshot.clippingPlanes.emplace();
@@ -11048,6 +11058,7 @@ bool RendererFrontend::restoreViewpointSnapshot(
     captureBimAnnotations_.reset();
     captureBimHiddenObject_.reset();
     captureBimStoreyFilter_.reset();
+    captureBimStoreyIdFilter_.clear();
   }
   invalidateDepthVisibilityFrames();
   if (subs_.temporalManager)
@@ -13297,7 +13308,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
     if (const auto *floorPlan = effectiveBimFloorPlanSettings()) {
       p.bim.floorPlanDrawCommands =
           &bimFloorPlanDrawCommands(*subs_.bimManager, floorPlan->elevationMode,
-                                   bimFilter.storey);
+                                    {.label = bimFilter.storey, .id = bimFilter.storeyId});
       p.bim.floorPlan = bimFloorPlanFrameStyle(*floorPlan, !p.bim.floorPlanDrawCommands->empty());
     }
 
@@ -13691,6 +13702,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
       const std::pair<bool, std::string_view> textFilters[]{
           {filter.typeFilterEnabled, filter.type},
           {filter.storeyFilterEnabled, filter.storey},
+          {filter.storeyFilterEnabled, filter.storeyId},
           {filter.materialFilterEnabled, filter.material},
           {filter.disciplineFilterEnabled, filter.discipline},
           {filter.phaseFilterEnabled, filter.phase},

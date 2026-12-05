@@ -3731,6 +3731,14 @@ bool selectableAssetName(const char* id, std::string_view label, bool selected,
   return chosen;
 }
 
+bool selectableBimStorey(const std::string &label, std::string_view id, bool selected) {
+  if (id.empty()) return ImGui::Selectable(label.c_str(), selected);
+  ImGui::PushID(static_cast<int>(ImHashData(id.data(), id.size())));
+  const bool chosen = selectableAssetName("##exact-storey", label, selected);
+  ImGui::PopID();
+  return chosen;
+}
+
 } // namespace
 
 void GuiManager::drawGltfSceneSelector() {
@@ -5434,6 +5442,7 @@ void GuiManager::applyViewpointBimFilters(const BimFilterState &filter,
                                         const BimPhaseTimelineUiState &timeline) {
   bimFilterState_ = filter;
   bimPhaseTimelineUiState_ = timeline;
+  selectedBimStoreyRangeIndex_ = -1;
 }
 
 void GuiManager::setSectionPlaneVisualEditable(bool editable) {
@@ -11937,11 +11946,58 @@ void GuiManager::drawSceneControls(
         }
       };
 
-      auto applyStoreyFilter =
-          [&](const container::renderer::BimStoreyRange &storeyRange) {
-            bimFilterState_.storeyFilterEnabled = true;
-            bimFilterState_.storey = storeyRange.label;
-          };
+      const auto storeyRanges = bimInspection.elementStoreyRanges;
+      const auto bimStoreyDisplayName = [&](std::string_view name, std::string_view id) {
+        if (id.empty()) return std::string(name);
+        if (name.empty()) name = "Storey";
+        const auto identity = container::geometry::ifc::SplitIfcFederationSourceId(id);
+        if (!identity) return std::format("{} ({})", name, id);
+        const auto source = ifcSourceLabel(id);
+        if (std::ranges::count(ifcSourcesUiState_.rows, source, &IfcSourcesUiRow::name) > 1)
+          return std::format("{} ({} [{}] / {})", name, source, identity->sourceKey, identity->rawSourceId);
+        return std::format("{} ({} / {})", name, source, identity->rawSourceId);
+      };
+      const auto bimStoreyRangeLabel = [&](const renderer::BimStoreyRange &range) {
+        return std::format("{} ({:.2f}..{:.2f})",
+                           bimStoreyDisplayName(range.label, range.storeyId),
+                           range.minElevation, range.maxElevation);
+      };
+      const auto findStoreyRange = [&](std::string_view name, std::string_view id) {
+        return std::ranges::find_if(storeyRanges, [&](const auto &range) {
+          return range.storeyId == id && (!id.empty() || range.label == name);
+        });
+      };
+      const auto clearStoreyFilter = [&] {
+        bimFilterState_.storeyFilterEnabled = false;
+        bimFilterState_.storey.clear();
+        bimFilterState_.storeyId.clear();
+      };
+      const auto selectStoreyFilter = [&](std::string_view name, std::string_view id = {}) {
+        bimFilterState_.storeyFilterEnabled = true;
+        bimFilterState_.storey = name;
+        bimFilterState_.storeyId = id;
+        if (selectedBimStoreyRangeIndex_ >= 0 &&
+            static_cast<size_t>(selectedBimStoreyRangeIndex_) < storeyRanges.size()) {
+          const auto &planned = storeyRanges[selectedBimStoreyRangeIndex_];
+          if (planned.storeyId != id || (id.empty() && planned.label != name))
+            selectedBimStoreyRangeIndex_ = -1;
+        }
+      };
+      const auto selectedStoreyName = !bimInspection.storeyName.empty()
+          ? std::string_view(bimInspection.storeyName) : std::string_view(bimInspection.storeyId);
+      const auto selectedStoreyId = [&]() -> std::string_view {
+        if (bimInspection.storeyId.empty() ||
+            findStoreyRange(selectedStoreyName, bimInspection.storeyId) == storeyRanges.end())
+          return {};
+        return bimInspection.storeyId;
+      };
+      const auto storeyFilterMatches = [&](std::string_view name, std::string_view id = {}) {
+        return bimFilterState_.storeyFilterEnabled && bimFilterState_.storeyId == id &&
+               (!id.empty() || bimFilterState_.storey == name);
+      };
+      const auto applyStoreyFilter = [&](const renderer::BimStoreyRange &range) {
+        selectStoreyFilter(range.label, range.storeyId);
+      };
       auto applyStoreyPlanSlice =
           [&](const container::renderer::BimStoreyRange &storeyRange,
               bool enableFloorPlanOverlay) {
@@ -11960,8 +12016,7 @@ void GuiManager::drawSceneControls(
             }
           };
       auto clearStoreyPlanPreset = [&]() {
-        bimFilterState_.storeyFilterEnabled = false;
-        bimFilterState_.storey.clear();
+        clearStoreyFilter();
         sectionPlaneState_ = {};
         sectionPlaneAxis_ = 1;
         selectedBimStoreyRangeIndex_ = -1;
@@ -11970,8 +12025,7 @@ void GuiManager::drawSceneControls(
           [&](const container::renderer::BimStoreyRange &storeyRange) {
             return sectionPlaneState_.enabled && sectionPlaneAxis_ == 1 &&
                    sectionPlaneState_.normal.y < 0.0f &&
-                   bimFilterState_.storeyFilterEnabled &&
-                   bimFilterState_.storey == storeyRange.label;
+                   storeyFilterMatches(storeyRange.label, storeyRange.storeyId);
           };
 
       const auto requestElevationView = [&](CameraViewPreset preset) {
@@ -12138,14 +12192,8 @@ void GuiManager::drawSceneControls(
             bimFilterState_.type = bimInspection.type;
           }
           ImGui::SameLine();
-          const std::string selectedStorey = !bimInspection.storeyName.empty()
-                                                 ? bimInspection.storeyName
-                                                 : bimInspection.storeyId;
-          if (ImGui::SmallButton("Use selected storey") &&
-              !selectedStorey.empty()) {
-            bimFilterState_.storeyFilterEnabled = true;
-            bimFilterState_.storey = selectedStorey;
-          }
+          if (ImGui::SmallButton("Use selected storey") && !selectedStoreyName.empty())
+            selectStoreyFilter(selectedStoreyName, selectedStoreyId());
           ImGui::SameLine();
           const std::string selectedMaterial =
               !bimInspection.materialName.empty()
@@ -12173,39 +12221,45 @@ void GuiManager::drawSceneControls(
           ImGui::TableSetupColumn("Action");
           ImGui::TableSetupScrollFreeze(0, 1);
           ImGui::TableHeadersRow();
-          size_t visibleMatches = 0u;
           size_t totalMatches = 0u;
+          auto drawFilterMatch = [&](const char *category, const std::string &value,
+                                     const std::string &id, auto use) {
+            if (!ContainsCaseInsensitive(value, bimQuickFilterSearch_)) return;
+            ++totalMatches;
+            ImGui::PushID(category);
+            ImGui::PushID(static_cast<int>(ImHashData(id.data(), id.size())));
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(category);
+            ImGui::TableNextColumn();
+            ImGui::TextWrapped("%s", value.c_str());
+            ImGui::TableNextColumn();
+            if (ImGui::SmallButton("Use")) use();
+            ImGui::PopID();
+            ImGui::PopID();
+          };
           auto drawFilterMatches =
               [&](const char *category, std::span<const std::string> values,
                   bool &filterEnabled, std::string &filterValue) {
                 for (const std::string &value : values) {
-                  if (!ContainsCaseInsensitive(value, bimQuickFilterSearch_)) {
-                    continue;
-                  }
-                  ++totalMatches;
-                  ImGui::PushID(category);
-                  ImGui::PushID(static_cast<int>(visibleMatches));
-                  ImGui::TableNextRow();
-                  ImGui::TableNextColumn();
-                  ImGui::TextUnformatted(category);
-                  ImGui::TableNextColumn();
-                  ImGui::TextWrapped("%s", value.c_str());
-                  ImGui::TableNextColumn();
-                  if (ImGui::SmallButton("Use")) {
+                  drawFilterMatch(category, value, value, [&] {
                     filterEnabled = true;
                     filterValue = value;
-                  }
-                  ImGui::PopID();
-                  ImGui::PopID();
-                  ++visibleMatches;
+                  });
                 }
               };
           drawFilterMatches("Type", bimInspection.elementTypes,
                             bimFilterState_.typeFilterEnabled,
                             bimFilterState_.type);
-          drawFilterMatches("Storey", bimInspection.elementStoreys,
-                            bimFilterState_.storeyFilterEnabled,
-                            bimFilterState_.storey);
+          for (const auto &storey : bimInspection.elementStoreys)
+            drawFilterMatch("Storey", storey, storey, [&] { selectStoreyFilter(storey); });
+          ImGui::PushID("Exact storeys");
+          for (const auto &range : storeyRanges) {
+            if (range.storeyId.empty()) continue;
+            drawFilterMatch("Storey", bimStoreyDisplayName(range.label, range.storeyId),
+                            range.storeyId, [&] { applyStoreyFilter(range); });
+          }
+          ImGui::PopID();
           drawFilterMatches("Material", bimInspection.elementMaterials,
                             bimFilterState_.materialFilterEnabled,
                             bimFilterState_.material);
@@ -12710,13 +12764,14 @@ void GuiManager::drawSceneControls(
             ImGui::TableSetupColumn("Current element");
             ImGui::TableSetupColumn("Action");
             ImGui::TableHeadersRow();
-            drawRelationshipRow("Spatial containment", selectedStorey,
+            const auto storeyId = selectedStoreyId();
+            const auto storeyDisplay = bimStoreyDisplayName(selectedStorey, storeyId);
+            drawRelationshipRow("Spatial containment", storeyDisplay,
                                 "Filter related storey", [&]() {
-                                  bimFilterState_.storeyFilterEnabled = true;
-                                  bimFilterState_.storey = selectedStorey;
+                                  selectStoreyFilter(selectedStorey, storeyId);
                                   statusMessage_ =
                                       "Filtered BIM relationship storey: " +
-                                      selectedStorey;
+                                      storeyDisplay;
                                 });
             drawRelationshipRow("Material assignment", selectedMaterial,
                                 "Filter related material", [&]() {
@@ -12888,12 +12943,10 @@ void GuiManager::drawSceneControls(
           if (selectedBimStoreyRangeIndex_ >= storeyRangeCount) {
             selectedBimStoreyRangeIndex_ = storeyRangeCount - 1;
           }
-          if (selectedBimStoreyRangeIndex_ < 0 &&
-              bimFilterState_.storeyFilterEnabled &&
-              !bimFilterState_.storey.empty()) {
-            selectedBimStoreyRangeIndex_ =
-                bimRelationshipBrowserCache_.storeyIndexForLabel(
-                    bimInspection.elementStoreyRanges, bimFilterState_.storey);
+          if (selectedBimStoreyRangeIndex_ < 0 && bimFilterState_.storeyFilterEnabled) {
+            const auto active = findStoreyRange(bimFilterState_.storey, bimFilterState_.storeyId);
+            if (active != storeyRanges.end())
+              selectedBimStoreyRangeIndex_ = static_cast<int>(active - storeyRanges.begin());
           }
           auto selectRelativePlanStorey = [&](int delta) {
             if (storeyRangeCount <= 0) {
@@ -12907,13 +12960,12 @@ void GuiManager::drawSceneControls(
             selectedBimStoreyRangeIndex_ = std::clamp(
                 selectedBimStoreyRangeIndex_ + delta, 0, storeyRangeCount - 1);
           };
-          const char *planStoreyPreview =
-              selectedBimStoreyRangeIndex_ >= 0
-                  ? bimInspection
-                        .elementStoreyRanges[static_cast<size_t>(
-                            selectedBimStoreyRangeIndex_)]
-                        .label.c_str()
-                  : "Select storey";
+          std::string planStoreyPreviewLabel = "Select storey";
+          if (selectedBimStoreyRangeIndex_ >= 0) {
+            const auto &range = storeyRanges[selectedBimStoreyRangeIndex_];
+            planStoreyPreviewLabel = bimStoreyDisplayName(range.label, range.storeyId);
+          }
+          const char *planStoreyPreview = planStoreyPreviewLabel.c_str();
           if (ImGui::BeginCombo("Plan storey", planStoreyPreview)) {
             if (ImGui::Selectable("Select storey",
                                   selectedBimStoreyRangeIndex_ < 0)) {
@@ -12932,19 +12984,13 @@ void GuiManager::drawSceneControls(
                 const auto &storeyRange =
                     bimInspection.elementStoreyRanges[static_cast<size_t>(i)];
                 const bool selected = selectedBimStoreyRangeIndex_ == i;
-                char elevation[80]{};
-                std::snprintf(elevation, sizeof(elevation), " (%.2f..%.2f)",
-                              storeyRange.minElevation,
-                              storeyRange.maxElevation);
-                const std::string label = storeyRange.label + elevation;
-                ImGui::PushID(i);
-                if (ImGui::Selectable(label.c_str(), selected)) {
+                if (selectableBimStorey(bimStoreyRangeLabel(storeyRange),
+                                       storeyRange.storeyId, selected)) {
                   selectedBimStoreyRangeIndex_ = i;
                 }
                 if (selected) {
                   ImGui::SetItemDefaultFocus();
                 }
-                ImGui::PopID();
               }
             }
             ImGui::EndCombo();
@@ -12965,7 +13011,8 @@ void GuiManager::drawSceneControls(
                 bimInspection.elementStoreyRanges[static_cast<size_t>(
                     selectedBimStoreyRangeIndex_)];
             ImGui::Text("Plan navigation storey: %s  %.2f..%.2f",
-                        storeyRange.label.c_str(), storeyRange.minElevation,
+                        bimStoreyDisplayName(storeyRange.label, storeyRange.storeyId).c_str(),
+                        storeyRange.minElevation,
                         storeyRange.maxElevation);
           }
           if (!hasPlanStorey) {
@@ -12977,7 +13024,8 @@ void GuiManager::drawSceneControls(
                     selectedBimStoreyRangeIndex_)];
             applyStoreyFilter(storeyRange);
             statusMessage_ =
-                "Applied storey visibility preset: " + storeyRange.label;
+                "Applied storey visibility preset: " +
+                bimStoreyDisplayName(storeyRange.label, storeyRange.storeyId);
           }
           ImGui::SameLine();
           if (ImGui::SmallButton("Plan slice preset")) {
@@ -12985,7 +13033,8 @@ void GuiManager::drawSceneControls(
                 bimInspection.elementStoreyRanges[static_cast<size_t>(
                     selectedBimStoreyRangeIndex_)];
             applyStoreyPlanSlice(storeyRange, true);
-            statusMessage_ = "Applied storey plan preset: " + storeyRange.label;
+            statusMessage_ = "Applied storey plan preset: " +
+                bimStoreyDisplayName(storeyRange.label, storeyRange.storeyId);
           }
           if (!hasPlanStorey) {
             ImGui::EndDisabled();
@@ -13020,10 +13069,15 @@ void GuiManager::drawSceneControls(
                  i < storeysPage.end(bimInspection.elementStoreyRanges.size());
                  ++i) {
               const auto &storeyRange = bimInspection.elementStoreyRanges[i];
-              ImGui::PushID(static_cast<int>(i));
+              if (storeyRange.storeyId.empty())
+                ImGui::PushID(static_cast<int>(i));
+              else
+                ImGui::PushID(static_cast<int>(ImHashData(storeyRange.storeyId.data(),
+                                                         storeyRange.storeyId.size())));
               ImGui::TableNextRow();
               ImGui::TableNextColumn();
-              ImGui::TextWrapped("%s", storeyRange.label.c_str());
+              ImGui::TextWrapped("%s",
+                  bimStoreyDisplayName(storeyRange.label, storeyRange.storeyId).c_str());
               ImGui::TableNextColumn();
               ImGui::Text("%.2f..%.2f", storeyRange.minElevation,
                           storeyRange.maxElevation);
@@ -13061,8 +13115,7 @@ void GuiManager::drawSceneControls(
                  ++i) {
               ImGui::PushID(static_cast<int>(i));
               if (ImGui::SmallButton("Filter")) {
-                bimFilterState_.storeyFilterEnabled = true;
-                bimFilterState_.storey = bimInspection.elementStoreys[i];
+                selectStoreyFilter(bimInspection.elementStoreys[i]);
               }
               ImGui::SameLine();
               ImGui::TextWrapped("%s", bimInspection.elementStoreys[i].c_str());
@@ -13111,23 +13164,25 @@ void GuiManager::drawSceneControls(
         }
         ImGui::EndCombo();
       }
-      std::string currentStoreyLabel =
-          bimFilterState_.storeyFilterEnabled && !bimFilterState_.storey.empty()
-              ? bimFilterState_.storey
-              : "All storeys";
-      const bool currentStoreyKnown =
-          !bimFilterState_.storeyFilterEnabled ||
-          std::ranges::contains(bimInspection.elementStoreys,
-                                bimFilterState_.storey);
-      if (!currentStoreyKnown) {
+      std::string currentStoreyLabel = "All storeys";
+      if (bimFilterState_.storeyFilterEnabled) {
+        if (bimFilterState_.storeyId.empty()) {
+          if (!bimFilterState_.storey.empty()) currentStoreyLabel = bimFilterState_.storey;
+        } else {
+          const auto active = findStoreyRange({}, bimFilterState_.storeyId);
+          const auto &name = active == storeyRanges.end() ? bimFilterState_.storey : active->label;
+          currentStoreyLabel = bimStoreyDisplayName(name, bimFilterState_.storeyId);
+        }
+      }
+      if (bimFilterState_.storeyFilterEnabled && bimFilterState_.storeyId.empty() &&
+          !std::ranges::contains(bimInspection.elementStoreys, bimFilterState_.storey)) {
         const bool floorSliceUsesStoreyFilter =
             sectionPlaneState_.enabled && sectionPlaneAxis_ == 1 &&
             sectionPlaneState_.normal.y < 0.0f &&
             bimFilterState_.storeyFilterEnabled &&
             !bimFilterState_.storey.empty();
         currentStoreyLabel = "All storeys";
-        bimFilterState_.storeyFilterEnabled = false;
-        bimFilterState_.storey.clear();
+        clearStoreyFilter();
         if (floorSliceUsesStoreyFilter) {
           sectionPlaneState_ = {};
           sectionPlaneAxis_ = 1;
@@ -13136,22 +13191,27 @@ void GuiManager::drawSceneControls(
       if (ImGui::BeginCombo("Storey filter", currentStoreyLabel.c_str())) {
         const bool allSelected = !bimFilterState_.storeyFilterEnabled;
         if (ImGui::Selectable("All storeys", allSelected)) {
-          bimFilterState_.storeyFilterEnabled = false;
-          bimFilterState_.storey.clear();
+          clearStoreyFilter();
         }
         if (allSelected) {
           ImGui::SetItemDefaultFocus();
         }
         for (const std::string &storey : bimInspection.elementStoreys) {
-          const bool selected = bimFilterState_.storeyFilterEnabled &&
-                                bimFilterState_.storey == storey;
+          const bool selected = storeyFilterMatches(storey);
           if (ImGui::Selectable(storey.c_str(), selected)) {
-            bimFilterState_.storeyFilterEnabled = true;
-            bimFilterState_.storey = storey;
+            selectStoreyFilter(storey);
           }
           if (selected) {
             ImGui::SetItemDefaultFocus();
           }
+        }
+        for (const auto &range : storeyRanges) {
+          if (range.storeyId.empty()) continue;
+          const bool selected = storeyFilterMatches(range.label, range.storeyId);
+          if (selectableBimStorey(bimStoreyDisplayName(range.label, range.storeyId),
+                                range.storeyId, selected))
+            applyStoreyFilter(range);
+          if (selected) ImGui::SetItemDefaultFocus();
         }
         ImGui::EndCombo();
       }
@@ -13160,8 +13220,8 @@ void GuiManager::drawSceneControls(
         if (sectionPlaneState_.enabled && sectionPlaneAxis_ == 1 &&
             sectionPlaneState_.normal.y < 0.0f &&
             bimFilterState_.storeyFilterEnabled &&
-            !bimFilterState_.storey.empty()) {
-          currentFloorSliceLabel = bimFilterState_.storey;
+            (!bimFilterState_.storey.empty() || !bimFilterState_.storeyId.empty())) {
+          currentFloorSliceLabel = currentStoreyLabel;
         }
         if (ImGui::BeginCombo("Floor slice", currentFloorSliceLabel.c_str())) {
           const bool noSliceSelected = !sectionPlaneState_.enabled ||
@@ -13175,26 +13235,10 @@ void GuiManager::drawSceneControls(
           }
           for (const container::renderer::BimStoreyRange &storeyRange :
                bimInspection.elementStoreyRanges) {
-            char label[256]{};
-            std::snprintf(label, sizeof(label), "%s (%.2f..%.2f)",
-                          storeyRange.label.c_str(), storeyRange.minElevation,
-                          storeyRange.maxElevation);
-            const bool selected = sectionPlaneState_.enabled &&
-                                  sectionPlaneAxis_ == 1 &&
-                                  sectionPlaneState_.normal.y < 0.0f &&
-                                  bimFilterState_.storeyFilterEnabled &&
-                                  bimFilterState_.storey == storeyRange.label;
-            if (ImGui::Selectable(label, selected)) {
-              const float height =
-                  storeyRange.maxElevation - storeyRange.minElevation;
-              const float margin = std::max(0.05f, height * 0.03f);
-              bimFilterState_.storeyFilterEnabled = true;
-              bimFilterState_.storey = storeyRange.label;
-              sectionPlaneState_.enabled = true;
-              sectionPlaneAxis_ = 1;
-              sectionPlaneState_.normal = {0.0f, -1.0f, 0.0f};
-              sectionPlaneState_.offset = -(storeyRange.maxElevation + margin);
-            }
+            const bool selected = floorSliceMatchesStorey(storeyRange);
+            if (selectableBimStorey(bimStoreyRangeLabel(storeyRange),
+                                   storeyRange.storeyId, selected))
+              applyStoreyPlanSlice(storeyRange, false);
             if (selected) {
               ImGui::SetItemDefaultFocus();
             }
@@ -13344,17 +13388,13 @@ void GuiManager::drawSceneControls(
             bimFilterState_.type = bimInspection.type;
           }
         }
-        const std::string selectedStorey = !bimInspection.storeyName.empty()
-                                               ? bimInspection.storeyName
-                                               : bimInspection.storeyId;
         if (bimFilterState_.storeyFilterEnabled &&
-            bimFilterState_.storey != selectedStorey) {
-          if (selectedStorey.empty()) {
-            bimFilterState_.storeyFilterEnabled = false;
-            bimFilterState_.storey.clear();
-          } else {
-            bimFilterState_.storey = selectedStorey;
-          }
+            (bimFilterState_.storeyId.empty() ? bimFilterState_.storey != selectedStoreyName
+                                             : bimFilterState_.storeyId != bimInspection.storeyId)) {
+          if (selectedStoreyName.empty())
+            clearStoreyFilter();
+          else
+            selectStoreyFilter(selectedStoreyName, selectedStoreyId());
         }
         const std::string selectedMaterial =
             !bimInspection.materialName.empty()
@@ -13403,8 +13443,8 @@ void GuiManager::drawSceneControls(
         bimFilterState_.typeFilterEnabled = false;
       }
       if (bimFilterState_.storeyFilterEnabled &&
-          bimFilterState_.storey.empty()) {
-        bimFilterState_.storeyFilterEnabled = false;
+          bimFilterState_.storey.empty() && bimFilterState_.storeyId.empty()) {
+        clearStoreyFilter();
       }
       if (bimFilterState_.materialFilterEnabled &&
           bimFilterState_.material.empty()) {

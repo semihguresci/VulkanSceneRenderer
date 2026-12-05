@@ -1004,7 +1004,9 @@ uses the chosen color and opacity without scene exposure or tone mapping.
 
 **Storey filter** limits both elevation modes and SVG drawing export to the
 selected storey. **Show storey only** and **Plan slice preset** apply that same
-filter. If the floor-plan controls report no linework for the current
+filter. When several floors have the same name, choose a source-qualified
+entry to inspect one floor or the plain name to include them together.
+If the floor-plan controls report no linework for the current
 selection, switch elevations or choose **All storeys** to check the full plan.
 
 Enable **BIM → Service route overlay** to review authored pipe, cable, and cable

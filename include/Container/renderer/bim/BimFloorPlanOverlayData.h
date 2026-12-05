@@ -15,10 +15,14 @@ namespace container::renderer {
 
 class BimFloorPlanOverlayData {
  public:
+  using StoreyDrawCommands =
+      std::map<std::string, std::vector<DrawCommand>, std::less<>>;
+
   std::vector<DrawCommand> drawCommands{};
   // Storey commands address the same vertices and overlay object as the
   // aggregate command. Prepared scenes fill in the object index on install.
-  std::map<std::string, std::vector<DrawCommand>, std::less<>> storeyDrawCommands;
+  StoreyDrawCommands storeyDrawCommands;
+  StoreyDrawCommands storeyIdDrawCommands;
   uint32_t firstIndex{0};
   uint32_t indexCount{0};
   uint32_t objectIndex{std::numeric_limits<uint32_t>::max()};
@@ -30,13 +34,14 @@ class BimFloorPlanOverlayData {
   }
 
   [[nodiscard]] const std::vector<DrawCommand> &
-  commands(std::string_view storey) const {
-    if (storey.empty()) {
+  commands(std::string_view storey, std::string_view storeyId = {}) const {
+    if (storey.empty() && storeyId.empty()) {
       return drawCommands;
     }
     static const std::vector<DrawCommand> empty;
-    const auto found = storeyDrawCommands.find(storey);
-    return found == storeyDrawCommands.end() ? empty : found->second;
+    const auto &byStorey = storeyId.empty() ? storeyDrawCommands : storeyIdDrawCommands;
+    const auto found = byStorey.find(storeyId.empty() ? storey : storeyId);
+    return found == byStorey.end() ? empty : found->second;
   }
 };
 

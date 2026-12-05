@@ -812,6 +812,7 @@ struct BimFilterState {
   bool hideSelection{false};
   container::renderer::BimDisciplinePreset disciplinePreset{
       static_cast<container::renderer::BimDisciplinePreset>(0u)};
+  std::string storeyId{};
 };
 
 struct BimPhaseTimelineUiState {
