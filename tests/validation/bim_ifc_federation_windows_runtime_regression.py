@@ -3189,18 +3189,25 @@ def exercise_site_map_terrain_provenance(probe, work, expected_revision):
         ground_layer, surface_layer = registered['site']['layers']
         ground_key, surface_key = ground_layer['key'], surface_layer['key']
         assert visible_terrain(registered) == {ground_key, surface_key}, registered
-        wait_operation(editor, 'add-site-layer', **{**registration, 'horizontalReference': 'EPSG:25832'},
-                       name='Survey control', path=str(MAP_FIXTURES / 'survey-control.geojson'), map={'kind': 'vector'})
+        terrain_map = registered['siteMap']
+        assert not terrain_map['layers'] and terrain_map['pick'] is None, terrain_map
+        assert terrain_map['boundsMetres'] and len(terrain_map['terrainOutlines']) == 2, terrain_map
 
         picked = terrain_pick_at(editor, expected_project)
         terrain = picked['terrainPick']
+        assert picked['gpuPickId'] is not None, picked
         assert terrain and terrain['key'] == surface_key and terrain['heightVerified'], picked
         point(terrain['projectMetres'], expected_project, tolerance=3e-4)
         point(terrain['siteMetres'], expected_site, tolerance=3e-4)
         close_number(terrain['rawElevation'], 29.625, tolerance=3e-4)
         east_north = terrain['siteMetres'][:2]
-        check_linked_surface(picked['siteMap']['pick'], east_north)
+        linked = picked['siteMap']['pick']
+        assert linked is not None, 'The first viewport terrain pick did not link to the terrain-only Site Map.'
+        check_linked_surface(linked, east_north)
 
+        overlaid = wait_operation(editor, 'add-site-layer', **{**registration, 'horizontalReference': 'EPSG:25832'},
+                                  name='Survey control', path=str(MAP_FIXTURES / 'survey-control.geojson'), map={'kind': 'vector'})
+        check_linked_surface(overlaid['siteMap']['pick'], east_north)
         check_ground_at(east_north, locate_site_map(editor, east_north))
         linked_again = terrain_pick_at(editor, expected_project)['siteMap']['pick']
         check_linked_surface(linked_again, east_north)
