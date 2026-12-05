@@ -1090,7 +1090,7 @@ private:
     bool bimPointCloudVisible{true};
     bool bimCurvesVisible{true};
     BimServiceRouteOverlaySettings bimServiceRoutes{};
-    bool serviceRoutesInOverview{false};
+    bool overviewTilePicking{false};
     bool sectionPlaneEnabled{false};
     glm::vec4 sectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
     container::gpu::SceneClipState boxClip{};

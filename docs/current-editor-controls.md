@@ -993,6 +993,9 @@ shadow. Use the heatmap legend and click a cell to read its hours, toggle the
 grid in the viewport, or export cell centers, hours, and study settings to CSV.
 Loading another model or changing its placement clears the current study.
 
+In **Overview**, select BIM and mesh objects in the **Lit** tile. The
+other tiles show rendering diagnostics.
+
 For models with plan linework, **Floor plan overlay** shows it in Deferred raster,
 Forward rendering, Vulkan ray tracing, and Path tracing. Choose the projection,
 depth test, color, opacity, and line width in the BIM panel.
