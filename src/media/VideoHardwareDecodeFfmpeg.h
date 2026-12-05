@@ -69,14 +69,15 @@ class HardwareDecode {
     return backend_ == VideoHardwareBackend::Software && device_.reference;
   }
 
-  void resumeVulkan(AVCodecContext& context) {
+  void attachExistingVulkan(AVCodecContext& context) {
     attachCodec(context);
+    if (backend_ != VideoHardwareBackend::Vulkan) nextCandidate_ = candidates_.size();
     backend_ = VideoHardwareBackend::Vulkan;
-    nextCandidate_ = candidates_.size();
   }
 
   const VideoHardwareInfo& info() const noexcept { return info_; }
   bool enabled() const noexcept { return backend_ != VideoHardwareBackend::Software; }
+  bool usesVulkan() const noexcept { return backend_ == VideoHardwareBackend::Vulkan; }
 
   std::string vulkanProfileRejection(const HardwareVideoProfile& profile) const {
     if (backend_ != VideoHardwareBackend::Vulkan && !hasSuspendedVulkan()) return {};
@@ -289,10 +290,16 @@ class HardwareDecode {
       recordFailure(failure("The device cannot allocate decode surfaces for this stream profile.", parameters));
       return false;
     }
-    const auto* data = reinterpret_cast<const AVHWFramesContext*>(frames->data);
+    auto* data = reinterpret_cast<AVHWFramesContext*>(frames->data);
     if (data->initial_pool_size > static_cast<int>(kSurfaceLimit)) {
       recordFailure(failure("The stream's initial hardware decode pool exceeds the surface limit."));
       return false;
+    }
+    if (backend_ == VideoHardwareBackend::Vulkan) {
+      if (const auto problem = configureVulkanDecodeImageFlags(*data); !problem.empty()) {
+        recordFailure(failure(problem));
+        return false;
+      }
     }
     if (const int result = av_hwframe_ctx_init(frames.get()); result < 0) {
       recordFailure(failure("Could not initialize the hardware decode surface pool.", result));

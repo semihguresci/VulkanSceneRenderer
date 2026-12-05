@@ -406,7 +406,8 @@ struct RtspCameraDecoder::Impl {
     std::string reason;
   };
 
-  explicit Impl(const RtspCameraOptions& options, std::stop_token stop) : timeout(options.readTimeout) {
+  explicit Impl(const RtspCameraOptions& options, std::stop_token stop)
+      : timeout(options.readTimeout), startupTimeout((std::max)(options.openTimeout, timeout)) {
     checkOptions(options);
     watch.begin(stop, options.openTimeout);
     const auto* demuxer = av_find_input_format("rtsp");
@@ -419,8 +420,7 @@ struct RtspCameraDecoder::Impl {
     native.set("protocol_whitelist", "tcp");
     native.set("reorder_queue_size", "0");
     native.set("buffer_size", "262144");
-    const auto socketTimeout = std::chrono::duration_cast<std::chrono::microseconds>(
-        (std::max)(options.openTimeout, options.readTimeout));
+    const auto socketTimeout = std::chrono::duration_cast<std::chrono::microseconds>(startupTimeout);
     native.set("timeout", std::to_string(socketTimeout.count()).c_str());
     auto* opened = avformat_alloc_context();
     if (!opened) throw RtspCameraError(Error::Connection);
@@ -459,17 +459,18 @@ struct RtspCameraDecoder::Impl {
     }
     if (options.packetTap || hardware.enabled() || hardware.hasSuspendedVulkan())
       tap.emplace(decoder, parameters, options.packetTap);
+    awaitStartupIdr = hardware.usesVulkan();
   }
 
   void openCodec(const VideoHardwareOptions* options, const std::vector<uint8_t>* decoderSeed = nullptr,
-                 bool resumeVulkan = false) {
+                 bool reuseVulkanDevice = false) {
     codec.reset(avcodec_alloc_context3(decoder));
     if (!codec) throw RtspCameraError(Error::Connection);
     // A resumed codec discovers its format from the saved parameter tables
     // and IDR. The original SDP can still describe the first format.
-    if (!resumeVulkan)
+    if (!reuseVulkanDevice)
       watch.require(avcodec_parameters_to_context(codec.get(), stream->codecpar), Error::Unsupported);
-    if (awaitIdr && tap) {
+    if (decoderSeed || (awaitIdr && tap)) {
       const auto* seed = decoderSeed ? decoderSeed : tap->decoderSeedBeforePacket().get();
       if (seed) setH264Extradata(*codec, *seed);
     }
@@ -481,7 +482,7 @@ struct RtspCameraDecoder::Impl {
 #ifdef AV_CODEC_FLAG_COPY_OPAQUE
     codec->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
 #endif
-    if (resumeVulkan) hardware.resumeVulkan(*codec);
+    if (reuseVulkanDevice) hardware.attachExistingVulkan(*codec);
     else if (options) hardware.configure(*codec, *decoder, *options, true);
     const auto opened = avcodec_open2(codec.get(), decoder, nullptr);
     watch.check();
@@ -609,7 +610,7 @@ struct RtspCameraDecoder::Impl {
       }
       if (read == AVERROR_EOF) {
         inputEnded = true;
-        if (awaitIdr) return false;
+        if (awaitIdr || awaitStartupIdr) return false;
         const auto sent = avcodec_send_packet(codec.get(), nullptr);
         hardware.check(sent, "Could not drain the hardware decoder.");
         watch.require(sent, Error::Connection);
@@ -633,6 +634,23 @@ struct RtspCameraDecoder::Impl {
           tap->publish(*packet, *stream, codec.get(), arrival);
         } catch (...) {
           // A recorder queue or allocation failure must not stop camera review.
+        }
+      }
+      if (awaitStartupIdr) {
+        // A live subscription can start between IDRs. An empty Vulkan DPB
+        // cannot supply references for those pictures. The tap still receives
+        // every access unit and tracks parameter sets before the first IDR.
+        if (!tap->idr()) {
+          av_packet_unref(packet.get());
+          continue;
+        }
+        awaitStartupIdr = false;
+        const auto* seed = tap->decoderSeedBeforePacket().get();
+        try {
+          openCodec(nullptr, seed, true);
+        } catch (const detail::HardwareDecodeFailure& error) {
+          hardware.useSoftware(error.what());
+          openCodec(nullptr, seed);
         }
       }
       if (awaitIdr) {
@@ -745,7 +763,7 @@ struct RtspCameraDecoder::Impl {
     ScopedRtspLogs quiet;
     if (!format) return std::nullopt;
     try {
-      watch.begin(stop, timeout);
+      watch.begin(stop, awaitStartupIdr ? startupTimeout : timeout);
       int bytes{};
       unsigned packets{};
       for (;;) {
@@ -797,6 +815,7 @@ struct RtspCameraDecoder::Impl {
   }
 
   std::chrono::milliseconds timeout;
+  std::chrono::milliseconds startupTimeout;
   Watchdog watch;
   std::unique_ptr<AVFormatContext, FormatCloser> format{nullptr, {&watch}};
   detail::HardwareDecode hardware;
@@ -813,7 +832,7 @@ struct RtspCameraDecoder::Impl {
   AVStream* stream{};
   const AVCodec* decoder{};
   int retryBytes{};
-  bool draining{}, awaitIdr{}, presented{}, inputEnded{};
+  bool draining{}, awaitIdr{}, awaitStartupIdr{}, presented{}, inputEnded{};
 };
 
 RtspCameraDecoder::RtspCameraDecoder(const RtspCameraOptions& options, std::stop_token stop)

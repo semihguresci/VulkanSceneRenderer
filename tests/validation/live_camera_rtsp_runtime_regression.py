@@ -7,10 +7,13 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import re
 import socket
 from statistics import median
 import subprocess
 import time
+
+from display_capture_test_support import validation_log_error
 
 
 CAMERA_A = ("robot-a", "rgb")
@@ -22,6 +25,7 @@ FPS_A = 12
 FPS_B = 24
 FPS_NEW_A = 16
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation"
 
 
 def require(condition, message):
@@ -265,13 +269,49 @@ def check_decode_hardware(feed, expected):
                 f"The native decoding stream did not report a bounded device: {hardware}")
 
 
+def native_validation_environment(args):
+    settings = args.output / "vk_layer_settings.txt"
+    settings.write_text("khronos_validation.validate_sync = true\n", encoding="ascii")
+    env = dict(os.environ, CONTAINER_VIDEO_DECODE="vulkan", VK_LAYER_PATH=str(args.validation_layer_dir),
+               VK_INSTANCE_LAYERS=VALIDATION_LAYER, VK_LOADER_LAYERS_DISABLE="~implicit~",
+               VK_LAYER_SETTINGS_PATH=str(settings.parent), VK_LOADER_DEBUG="layer",
+               VK_KHRONOS_VALIDATION_VALIDATE_SYNC="true")
+    # Keep a caller's loader override or VUID filter out of the strict run.
+    for key in ("VK_LOADER_LAYERS_ENABLE", "VK_LAYER_DISABLES", "VK_LAYER_MESSAGE_ID_FILTER",
+                "VK_KHRONOS_VALIDATION_MESSAGE_ID_FILTER", "VK_VALIDATION_MESSAGE_ID_FILTER", "VK_MESSAGE_ID_FILTER"):
+        env.pop(key, None)
+    return env
+
+
+def inspect_native_validation(log, layer_directory, expected_library):
+    messages = log.read_text(encoding="utf-8", errors="replace")
+    insertions = re.findall(
+        rf'Insert(?:ed)? (instance|device) layer "{VALIDATION_LAYER}" \(([^\r\n]+)\)\s*$',
+        messages, re.MULTILINE,
+    )
+    roles = {role for role, library in insertions if Path(library).resolve() == expected_library}
+    errors = validation_log_error(messages)
+    return {
+        "passed": roles == {"instance", "device"} and not errors,
+        "layerDirectory": str(layer_directory),
+        "layerLibrary": str(expected_library),
+        "instanceLayerLoaded": "instance" in roles,
+        "deviceLayerLoaded": "device" in roles,
+        "synchronizationValidationRequested": True,
+        "validationErrors": errors,
+        "uniqueVuids": sorted(set(re.findall(r"\bVUID-[\w-]+", messages))),
+        "nativeLog": str(log),
+    }
+
+
 def native_regression(stack, args, config, front, front_url):
     config_path = args.output / "live-cameras.json"
     telemetry = args.output / "native-telemetry.jsonl"
     write_json(config_path, config)
+    env = native_validation_environment(args) if args.validation_layer_dir is not None else None
     probe = start(stack, args.output, "native", [
         args.renderer, "--probe-live-cameras", config_path, "22", telemetry,
-    ])
+    ], env=env)
     before_elapsed, before = await_telemetry(
         probe, telemetry, lambda row: live(row[1][CAMERA_A], LAYOUT_A) and live(row[1][CAMERA_B], LAYOUT_B)
         and all(type(feed["pts"]) is int for feed in row[1].values()),
@@ -343,7 +383,7 @@ def native_regression(stack, args, config, front, front_url):
 
     require(probe.wait(timeout=24) == 0, "Native camera probe returned an error")
     rows = read_telemetry(telemetry)
-    return {
+    result = {
         "firstConcurrentLiveMs": before_elapsed,
         "firstFrontDisconnectedMs": down_elapsed,
         "firstFrontRecoveredMs": recovered_elapsed,
@@ -356,6 +396,11 @@ def native_regression(stack, args, config, front, front_url):
         "frontSenderReportSamples": sender_report_samples(rows, CAMERA_A),
         "rearSenderReportSamples": sender_report_samples(rows, CAMERA_B),
     }
+    if args.validation_layer_dir is not None:
+        result["vulkanValidation"] = inspect_native_validation(
+            args.output / "native.log", args.validation_layer_dir, args.validation_layer_library,
+        )
+    return result
 
 
 def verify_credentials(stack, args, config, port):
@@ -400,7 +445,22 @@ def main():
     parser.add_argument("--renderer", type=Path, help="Omit to verify the relay and publishers only")
     parser.add_argument("--expected-decode-backend", choices=("software", "vulkan", "cuda"),
                         help="Require this native decoder on both feeds across the resize and reconnect")
+    parser.add_argument("--validation-layer-dir", type=Path,
+                        help="Require Vulkan decode with Khronos validation and synchronization checks from this SDK layer directory")
     args = parser.parse_args()
+    if args.validation_layer_dir is not None:
+        if args.renderer is None or args.expected_decode_backend not in (None, "vulkan"):
+            parser.error("--validation-layer-dir requires --renderer and the Vulkan decode backend")
+        args.expected_decode_backend = "vulkan"
+        try:
+            args.validation_layer_dir = args.validation_layer_dir.resolve(strict=True)
+            manifest = args.validation_layer_dir / "VkLayer_khronos_validation.json"
+            layer = json.loads(manifest.read_bytes())["layer"]
+            args.validation_layer_library = (args.validation_layer_dir / layer["library_path"]).resolve(strict=True)
+            if layer["name"] != VALIDATION_LAYER or not args.validation_layer_library.is_file():
+                raise ValueError(f"Invalid Khronos validation layer manifest: {manifest}")
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            parser.error(f"Could not select the Khronos validation layer: {error}")
     args.output = args.output.resolve()
     for name in ["mediamtx", "ffmpeg", "ffprobe", "renderer"]:
         executable = getattr(args, name)
@@ -432,6 +492,9 @@ def main():
             report.update(frontReconnected=front_result.result(), rearAfterReconnect=rear_result.result())
         require(rear.poll() is None, "Rear publisher exited during the front publisher restart")
     write_json(args.output / "result.json", report)
+    if args.validation_layer_dir is not None:
+        validation = report["native"]["vulkanValidation"]
+        require(validation["passed"], f"Vulkan decoder validation failed: {validation}")
     print(f"Live RTSP camera regression passed. Evidence written to {args.output}")
 
 
