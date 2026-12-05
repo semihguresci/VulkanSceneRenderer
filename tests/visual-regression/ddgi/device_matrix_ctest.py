@@ -18,6 +18,7 @@ CPU_TESTS = (
 )
 SPIRV_TESTS = (
     "ddgi_lookup_spirv_validation", "ddgi_transport_spirv_validation",
+    "ddgi_extended_material_spirv_validation",
     "ray_surface_spirv_validation", "ray_query_contract_spirv_validation",
 )
 GPU_TESTS = (
@@ -28,6 +29,58 @@ GPU_TESTS = (
 DEVICE_UUID_ENV = "CONTAINER_VULKAN_DEVICE_UUID"
 DEVICE_UUID_SELECTION = re.compile(r"Vulkan device UUID selected:[ \t]*([^\r\n]*)")
 VALIDATION_ERROR = re.compile(r"VUID-|SYNC-HAZARD|\bValidation Error\b", re.IGNORECASE)
+
+
+def _working_directory(properties, build):
+    build = Path(build).resolve()
+    value = properties.get("WORKING_DIRECTORY", str(build))
+    if not isinstance(value, (str, Path)):
+        raise ValueError("CTest WORKING_DIRECTORY must be a path")
+    directory = Path(value)
+    return (directory if directory.is_absolute() else build / directory).resolve()
+
+
+def _required_files(properties, directory):
+    values = properties.get("REQUIRED_FILES", [])
+    if not isinstance(values, list) or any(not isinstance(value, str) or not value for value in values):
+        raise ValueError("CTest REQUIRED_FILES must be a list of paths")
+    paths = []
+    for value in values:
+        path = Path(value)
+        path = (path if path.is_absolute() else directory / path).resolve()
+        if not path.is_file():
+            raise ValueError(f"CTest required input is not a file: {path}")
+        paths.append(path)
+    return paths
+
+
+def registered_shader_inputs(names, inventory, build):
+    """Resolve SPIR-V arguments and baked shader inputs declared by CTest.
+
+    GPU contracts declare their runtime-loaded shaders through REQUIRED_FILES.
+    These paths belong to the test build, which can differ from a staged
+    renderer's shader directory. Missing registrations remain runner failures.
+    """
+    paths = []
+    for name in names:
+        spec = inventory.get(name)
+        if not spec or not spec.get("command"):
+            continue
+        properties = {row["name"]: row["value"] for row in spec.get("properties", [])}
+        directory = _working_directory(properties, build)
+        declared = [path for path in _required_files(properties, directory) if path.suffix.lower() == ".spv"]
+        if name in GPU_TESTS and not declared:
+            raise ValueError(f"{name}: CTest REQUIRED_FILES must declare the runtime shader inputs")
+        paths.extend(declared)
+        for argument in spec["command"][1:]:
+            if not argument.lower().endswith(".spv"):
+                continue
+            path = Path(argument)
+            path = (path if path.is_absolute() else directory / path).resolve()
+            if not path.is_file():
+                raise ValueError(f"{name}: shader input is not a file: {path}")
+            paths.append(path)
+    return list(dict.fromkeys(paths))
 
 
 def read_gtest_xml(path):
@@ -61,9 +114,15 @@ def run_registered_tests(names, inventory, build, output, invoke, fingerprint, e
             results.append(dict(name=name, status="failed", reason="CTest registration or command is missing"))
             continue
         properties = {row["name"]: row["value"] for row in spec.get("properties", [])}
-        directory = Path(properties.get("WORKING_DIRECTORY", build))
         if properties.get("DISABLED") or properties.get("FIXTURES_REQUIRED") or properties.get("ENVIRONMENT_MODIFICATION"):
             results.append(dict(name=name, status="failed", reason="This CTest command requires additional runner semantics"))
+            continue
+        try:
+            directory = _working_directory(properties, build)
+            shaders = registered_shader_inputs((name,), inventory, build)
+            shader_inputs = [fingerprint(path) for path in shaders]
+        except (OSError, ValueError) as error:
+            results.append(dict(name=name, status="failed", reason=f"Missing or invalid CTest shader inputs: {error}"))
             continue
         env = environment.copy()
         for pair in properties.get("ENVIRONMENT", []):
@@ -80,13 +139,18 @@ def run_registered_tests(names, inventory, build, output, invoke, fingerprint, e
                 command[index] = f"--gtest_output=xml:{xml_path}"
                 break
         result = invoke(command, output / f"{name}.log", cwd=directory, environment=env)
-        result.update(name=name)
+        result.update(name=name, shaderInputs=shader_inputs)
         tool = Path(command[0])
         if tool.is_file():
             result["commandBinary"] = fingerprint(tool)
-        for shader in (Path(arg) for arg in command[1:] if arg.endswith(".spv")):
-            if shader.is_file():
-                result["shader"] = fingerprint(shader)
+        if len(shader_inputs) == 1:
+            result["shader"] = shader_inputs[0]
+        try:
+            if (registered_shader_inputs((name,), inventory, build) != shaders or
+                    [fingerprint(path) for path in shaders] != shader_inputs):
+                raise ValueError("Shader inputs changed during the registered test")
+        except (OSError, ValueError) as error:
+            result.update(status="failed", reason=str(error))
         if xml_path:
             result["gtestXml"] = str(xml_path)
             try:

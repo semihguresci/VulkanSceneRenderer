@@ -1,7 +1,9 @@
+from base64 import b64encode
 from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -61,7 +63,181 @@ VALIDATION_STATUS = ('Validation Information: [ CURRENT-VALIDATION-ENABLED ] | M
 SYNC_STATUS = VALIDATION_STATUS + '  - Synchronization\n'
 
 
+def write_external_scene(root, suffix, *, image_uri="assets/albedo%20tile.png"):
+    assets = root / "assets"
+    assets.mkdir()
+    coordinates = assets / "texture coordinates.bin"
+    albedo = assets / "albedo tile.png"
+    positions = struct.pack("<9f", 0, 0, 0, 1, 0, 0, 0, 1, 0)
+    coordinates.write_bytes(struct.pack("<6f", 0, 0, 1, 0, 0, 1))
+    Image.new("RGB", (2, 2), (40, 80, 120)).save(albedo)
+    document = {
+        "asset": {"version": "2.0"},
+        "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "material": 0}]}],
+        "buffers": [{"byteLength": len(positions)},
+                    {"uri": "assets/texture%20coordinates.bin", "byteLength": 24}],
+        "bufferViews": [{"buffer": 0, "byteLength": len(positions)}, {"buffer": 1, "byteLength": 24}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                       "min": [0, 0, 0], "max": [1, 1, 0]},
+                      {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}],
+        "images": [{"uri": image_uri}],
+        "textures": [{"source": 0}],
+        "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+    }
+    scene = root / f"scene{suffix}"
+    if suffix == ".gltf":
+        document["buffers"][0]["uri"] = "data:application/octet-stream;base64," + b64encode(positions).decode("ascii")
+        scene.write_text(json.dumps(document), encoding="utf-8")
+    else:
+        contents = json.dumps(document).encode("utf-8")
+        contents += b" " * (-len(contents) % 4)
+        json_chunk = struct.pack("<I4s", len(contents), b"JSON") + contents
+        bin_chunk = struct.pack("<I4s", len(positions), b"BIN\0") + positions
+        header = struct.pack("<4sII", b"glTF", 2, 12 + len(json_chunk) + len(bin_chunk))
+        scene.write_bytes(header + json_chunk + bin_chunk)
+    return scene, coordinates, albedo
+
+
 class DeviceMatrixTests(unittest.TestCase):
+    def test_scene_dependencies_include_external_resources_in_gltf_and_glb(self):
+        for suffix in (".gltf", ".glb"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                scene, coordinates, albedo = write_external_scene(Path(directory), suffix)
+                self.assertEqual(matrix.dependencies(scene), [scene, coordinates.resolve(), albedo.resolve()])
+
+    def test_scene_dependencies_reject_missing_external_resources_in_gltf_and_glb(self):
+        for suffix in (".gltf", ".glb"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                scene, _, albedo = write_external_scene(Path(directory), suffix)
+                albedo.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    matrix.dependencies(scene)
+
+    def test_scene_dependencies_reject_remote_resources_in_gltf_and_glb(self):
+        for suffix in (".gltf", ".glb"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                scene, _, _ = write_external_scene(Path(directory), suffix,
+                                                    image_uri="https://example.invalid/albedo.png")
+                with self.assertRaisesRegex(ValueError, "local glTF dependencies"):
+                    matrix.dependencies(scene)
+
+    def test_cpu_matrix_rechecks_input_files_after_the_last_phase(self):
+        for mutation in ("unchanged", "rewrite coordinates", "remove albedo"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                exe = root / "renderer"
+                exe.write_bytes(b"fixture")
+                scene, coordinates, albedo = write_external_scene(root, ".gltf")
+                initial_assets = {str(path.resolve()): fingerprint(path.resolve()) for path in (coordinates, albedo)}
+
+                def invoke(command, log, **_):
+                    self.assertEqual(command[0], "ctest")
+                    log.write_text(json.dumps({"tests": []}), encoding="utf-8")
+                    return {"status": "passed", "log": str(log)}
+
+                def production_spirv(*_):
+                    if mutation == "rewrite coordinates":
+                        contents = coordinates.read_bytes()
+                        coordinates.write_bytes(bytes([contents[0] ^ 1]) + contents[1:])
+                    elif mutation == "remove albedo":
+                        albedo.unlink()
+                    return {"status": "passed"}
+
+                args = SimpleNamespace(output=root / "output", mode="cpu", build_dir=root, exe=exe,
+                                       configuration="Release", scene=scene, timeout=1, ctest="ctest",
+                                       spirv_val="spirv-val")
+                with patch.multiple(matrix, invoke=invoke, production_spirv=production_spirv,
+                                    run_registered_tests=lambda *args: {"status": "passed"},
+                                    environment_for_run=lambda: {}, CPU_TESTS=(), SPIRV_TESTS=()):
+                    exit_code = matrix.run_matrix(args)
+                report = json.loads((args.output / "matrix.json").read_bytes())
+                recorded = {entry["path"]: entry for entry in report["inputFiles"]}
+                self.assertEqual({name: recorded[name] for name in initial_assets}, initial_assets)
+                self.assertEqual(report["phaseCounts"], {"passed": 3})
+                self.assertEqual(exit_code, 0 if mutation == "unchanged" else 1)
+                self.assertEqual(report["status"], "passed" if mutation == "unchanged" else "failed")
+                if mutation != "unchanged":
+                    self.assertTrue(report["failure"])
+
+    def test_correctness_matrix_tracks_cornell_scene_even_with_custom_scene(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            exe = root / "renderer"
+            exe.write_bytes(b"fixture")
+            scene, coordinates, albedo = write_external_scene(root, ".gltf")
+
+            def invoke(command, log, **_):
+                tool = command[0]
+                self.assertIn(tool, {"ctest", "vulkaninfo"})
+                log.write_text('{"tests": []}' if tool == "ctest" else GPU, encoding="utf-8")
+                return {"status": "passed", "log": str(log)}
+
+            def correctness(_exe, output, *_args, **_kwargs):
+                output.mkdir()
+                capture = output / "capture.json"
+                capture.write_text(json.dumps(TELEMETRY), encoding="utf-8")
+                return {"passed": True, "captures": [str(capture)]}
+
+            args = SimpleNamespace(output=root / "output", mode="correctness", build_dir=root, exe=exe,
+                                   configuration="Release", scene=scene, timeout=1, ctest="ctest",
+                                   spirv_val="spirv-val", vulkaninfo="vulkaninfo", validation_layer=root,
+                                   select_device=None, device=None)
+            with patch.multiple(matrix, invoke=invoke, production_spirv=lambda *_: {"status": "passed"},
+                                run_registered_tests=lambda *_, **_kwargs: {"status": "passed", "tests": []},
+                                probe_renderer=lambda *_: ({"status": "passed"}, TELEMETRY),
+                                run_correctness=correctness, read_validation_manifest=lambda _: (root, {}),
+                                environment_for_run=lambda: {}, CPU_TESTS=(), SPIRV_TESTS=(), GPU_TESTS=()):
+                self.assertEqual(matrix.run_matrix(args), 0)
+            report = json.loads((args.output / "matrix.json").read_bytes())
+            self.assertEqual(report["phases"]["native-correctness"]["matchedCaptures"], 1)
+            inputs = {record["path"]: record for record in report["inputFiles"]}
+            for path in (scene, coordinates, albedo, correctness_lane.CORNELL):
+                path = path.resolve()
+                self.assertEqual(inputs.get(str(path)), fingerprint(path))
+
+    def test_matrix_rejects_registered_shader_different_from_initial_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            exe = root / "renderer"
+            exe.write_bytes(b"fixture")
+            scene, _, _ = write_external_scene(root, ".gltf")
+            shader = root / "spv_shaders" / "ddgi_update.comp.spv"
+            shader.parent.mkdir()
+            original, replacement = b"initial shader", b"shader used by the registered contract"
+            shader.write_bytes(original)
+            expected = fingerprint(shader)
+            cpu_contract = "ddgi_python_regressions"
+            contract = "ddgi_lookup_spirv_validation"
+
+            def invoke(command, log, **_):
+                if command[0] == "ctest":
+                    shader.write_bytes(replacement)
+                    log.write_text(json.dumps({"tests": [
+                        {"name": cpu_contract, "command": ["cpu-tests"]},
+                        {"name": contract, "command": ["spirv-val", str(shader)]},
+                    ]}), encoding="utf-8")
+                elif command[0] != "cpu-tests":
+                    self.assertEqual(command, ["spirv-val", str(shader)])
+                    self.assertEqual(shader.read_bytes(), replacement)
+                return {"status": "passed", "log": str(log)}
+
+            def production_spirv(*_):
+                shader.write_bytes(original)
+                return {"status": "passed"}
+
+            args = SimpleNamespace(output=root / "output", mode="cpu", build_dir=root, exe=exe,
+                                   configuration="Release", scene=scene, timeout=1, ctest="ctest",
+                                   spirv_val="spirv-val")
+            with patch.multiple(matrix, invoke=invoke, production_spirv=production_spirv,
+                                environment_for_run=lambda: {}, CPU_TESTS=(cpu_contract,), SPIRV_TESTS=(contract,)):
+                exit_code = matrix.run_matrix(args)
+            report = json.loads((args.output / "matrix.json").read_bytes())
+            self.assertEqual(fingerprint(shader), expected)
+            self.assertIn(expected, report["inputFiles"])
+            self.assertEqual(report["phases"]["contract-spirv"]["status"], "failed")
+            self.assertEqual((exit_code, report["status"]), (1, "failed"))
+
     def startup_capture(self, root, mutate=None, log_text=LAYER_LOG + SYNC_STATUS):
         state = dict(TELEMETRY, resolution=[160, 120], ddgi={"active": True, "supported": True})
 
@@ -427,13 +603,21 @@ class DeviceMatrixTests(unittest.TestCase):
 
     def test_matrix_pins_the_second_adapter_for_every_gpu_lane(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            exe, scene, manifest = [root / name for name in ("renderer", "scene.bim", "validation.json")]
+            root = Path(directory).resolve()
+            exe = root / "staged" / "renderer"
+            exe.parent.mkdir()
+            scene, manifest = root / "scene.bim", root / "validation.json"
             for path in (exe, scene, manifest):
                 path.write_bytes(b"fixture")
+            build_shader = root / "spv_shaders" / "ddgi_update.comp.spv"
+            staged_shader = exe.parent / "spv_shaders" / build_shader.name
+            for path, content in ((build_shader, b"GPU contract shader"), (staged_shader, b"staged shader")):
+                path.parent.mkdir()
+                path.write_bytes(content)
             observed = []
             gpu_test = "ddgi_gpu_tests"
-            ctest = [{"name": gpu_test, "command": [gpu_test]}]
+            ctest = [{"name": gpu_test, "command": [gpu_test],
+                      "properties": [{"name": "REQUIRED_FILES", "value": [str(build_shader)]}]}]
             second = GPU.replace("GPU0:", "GPU1:").replace(FIRST_UUID, SECOND_UUID)
 
             def invoke(command, log, *, environment, **_):
@@ -485,6 +669,10 @@ class DeviceMatrixTests(unittest.TestCase):
             self.assertEqual(report["device"]["deviceIndex"], 1)
             self.assertEqual(report["otherEnumeratedAdapters"][0]["status"], "untested")
             self.assertEqual(report["phases"]["gpu-contracts"]["status"], "passed")
+            contract = report["phases"]["gpu-contracts"]["tests"][0]
+            self.assertEqual(contract["shaderInputs"], [fingerprint(build_shader)])
+            for shader in (build_shader, staged_shader):
+                self.assertIn(fingerprint(shader), report["inputFiles"])
             self.assertEqual(observed, [(name, SECOND_UUID) for name in ("startup", "gpu-contract", "correctness", "timing")])
 
     def test_unsupported_timing_and_mixed_coverage_are_explicit(self):
