@@ -3112,10 +3112,10 @@ TEST(RenderingConventionTests, BimFloorPlanOverlayCanBeEnabledInViewer) {
                         "return floorPlanSourceElevation_.commands(storey, storeyId); }"));
   EXPECT_TRUE(contains(bimManagerHeader, "hasFloorPlanOverlay()"));
   EXPECT_TRUE(containsIgnoringWhitespace(
-      bimManager, "floorPlanGround_ = prepared->floorPlanGround;"));
+      bimManager, "floorPlanGround_ = std::move(prepared->floorPlanGround);"));
   EXPECT_TRUE(containsIgnoringWhitespace(
       bimManager,
-      "floorPlanSourceElevation_ = prepared->floorPlanSourceElevation;"));
+      "floorPlanSourceElevation_ = std::move(prepared->floorPlanSourceElevation);"));
   EXPECT_TRUE(containsIgnoringWhitespace(
       bimManager,
       "appendFloorPlanOverlays(model, localUploadVertices, localUploadIndices,"
