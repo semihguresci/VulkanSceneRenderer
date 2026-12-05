@@ -16,11 +16,24 @@ from ifc_area_profiles_runtime_regression import StepFixture, require, save_json
 
 OPT_IN = "CONTAINER_RUN_GPU_BIM_DRAWING_EXPORT"
 SITE = (17.25, 8., -12.75)
+PLAN_TRANSLATION = (.75, 0., .125)
+VIEWPORT = (768, 576)
 STANDARD_SHEET = (146, 78)
 CUT_SHEET = (93, 77)
 NARROW_SHEET = (86, 78)
 SVG = "{http://www.w3.org/2000/svg}"
 TOLERANCE_MM = .025
+PLAN_CLIP_RANGES = {
+    "plan-clip-control": ((-3., 3.),),
+    "plan-clip-section": ((.5, 3.),),
+    "plan-clip-box": ((-1.25, 1.75),),
+    "plan-clip-invert-box": ((-3., -1.), (1., 3.)),
+    "plan-clip-source-removed": (),
+    "plan-clip-ground-retained": ((-3., 3.),),
+}
+REJECTIONS = {"section-disabled": "Enable a BIM section plane",
+              "perspective": "Choose an orthographic view",
+              "plan-clip-source-removed": "No BIM linework is available"}
 
 
 def write_ifc(path):
@@ -103,14 +116,25 @@ def write_cameras(path):
         dict(name="Oblique cut", camera=0, translation=[x + 4.8, center_y, z + 6.4],
              rotation=[0., math.sin(half_turn), 0., math.cos(half_turn)]),
         dict(name="Perspective", camera=2, translation=[x, center_y, z + 8.]),
+        dict(name="Top", camera=0, translation=[x, y + 12., z],
+             rotation=[-(2 ** -.5), 0., 0., 2 ** -.5]),
     ])
-    asset.model["scenes"][0]["nodes"].extend(range(1, 6))
+    asset.model["scenes"][0]["nodes"].extend(range(1, 7))
     asset.write(path)
 
 
-def write_sequence(path):
-    x, _, z = SITE
+def write_sequence(path, *, expect_unclipped_plan=False):
+    x, y, z = SITE
     plane = [.6, 0., .8, -(.6 * x + .8 * z)]
+    world_x = x + PLAN_TRANSLATION[0]
+    world_z = z + PLAN_TRANSLATION[2]
+    source_style = dict(enabled=True, elevation="source-elevation", depthTest=False,
+                        color=[1., 0., 1.], opacity=1., lineWidth=3.)
+
+    def clip_box(left, right, *, invert=False, enabled=True):
+        return dict(enabled=enabled, invert=invert, min=[world_x + left, y - .5, world_z - .5],
+                    max=[world_x + right, y + .5, world_z + .5])
+
     cases = [
         ("front", "elevation", STANDARD_SHEET, dict(bimStoreyFilter="Lower")),
         ("front-zoom", "elevation", STANDARD_SHEET, dict(cameraSelection=dict(sourceNode=2))),
@@ -124,7 +148,20 @@ def write_sequence(path):
         ("legacy-plan", "plan", STANDARD_SHEET, {}),
         ("viewport-front", "elevation", STANDARD_SHEET, dict(cameraSelection=dict(viewport=True), orthographic=True)),
         ("perspective", "elevation", STANDARD_SHEET, dict(cameraSelection=dict(sourceNode=5))),
+        ("plan-clip-control", "plan", STANDARD_SHEET,
+         dict(cameraSelection=dict(sourceNode=6), bimFloorPlan=source_style)),
+        ("plan-clip-section", "plan", STANDARD_SHEET, dict(sectionPlane=[1., 0., 0., -(world_x + .5)])),
+        ("legacy-plan-clip-section", "plan", STANDARD_SHEET, {}),
+        ("plan-clip-box", "plan", STANDARD_SHEET, dict(sectionPlaneEnabled=False, bimBoxClip=clip_box(-1.25, 1.75))),
+        ("plan-clip-invert-box", "plan", STANDARD_SHEET, dict(bimBoxClip=clip_box(-1., 1., invert=True))),
+        ("plan-clip-source-removed", "plan", STANDARD_SHEET,
+         dict(sectionPlane=[0., -1., 0., 4.], bimBoxClip=clip_box(-1., 1., enabled=False))),
+        ("plan-clip-ground-retained", "plan", STANDARD_SHEET,
+         dict(bimFloorPlan={**source_style, "elevation": "projected-ground"})),
     ]
+    rejections = dict(REJECTIONS)
+    if expect_unclipped_plan:
+        del rejections["plan-clip-source-removed"]
     sheets, events, samples = {}, [], {}
     for index, (name, mode, sheet, settings) in enumerate(cases):
         frame = 1 + index * 3
@@ -132,22 +169,25 @@ def write_sequence(path):
             events.append(dict(frame=frame, **settings))
         request = dict(path=str(path.parent / f"{name}.svg"), mode=mode, paperWidthMm=sheet[0],
                        paperHeightMm=sheet[1])
-        if name == "legacy-plan":
+        if name.startswith("legacy-plan"):
             request["modelUnitsPerPaperMm"] = 1.
         else:
             request["scaleDenominator"] = 50.
-        if name in ("section-disabled", "perspective"):
+        if name in rejections:
             request["expectRejection"] = True
         else:
             sheets[name] = (mode, sheet)
         events.append(dict(frame=frame + 1, bimDrawingExport=request))
-        if name in ("front", "front-zoom", "viewport-front", "perspective"):
+        if name in ("front", "front-zoom", "viewport-front", "perspective") or name in PLAN_CLIP_RANGES:
             samples[name] = frame + 2
     target = [x, SITE[1] + 1., z]
     camera = [dict(frame=1, position=[x, target[1], z + 8.], target=target)]
+    bim_translation = [dict(frame=1, translation=[0., 0., 0.]),
+                       dict(frame=samples["perspective"], translation=[0., 0., 0.]),
+                       dict(frame=samples["plan-clip-control"] - 2, translation=PLAN_TRANSLATION)]
     save_json(path, dict(schemaVersion=1, frames=max(samples.values()), sampleFrames=list(samples.values()),
-                         camera=camera, events=events))
-    return sheets, samples
+                         camera=camera, events=events, bimTranslation=bim_translation))
+    return sheets, samples, rejections
 
 
 def read_svg(path, mode, sheet, *, metric):
@@ -223,11 +263,11 @@ def intersects_interior(segment, bounds):
     return enter < exit
 
 
-def verify_drawings(output, sheets):
+def verify_drawings(output, sheets, rejections, *, expect_unclipped_plan):
     files = {name: output / f"{name}.svg" for name in sheets}
-    drawings = {name: read_svg(files[name], mode, sheet, metric=name != "legacy-plan")
+    drawings = {name: read_svg(files[name], mode, sheet, metric=not name.startswith("legacy-plan"))
                 for name, (mode, sheet) in sheets.items()}
-    for rejected in ("section-disabled", "perspective"):
+    for rejected in rejections:
         require(not (output / f"{rejected}.svg").exists(), f"An invalid {rejected} drawing was saved")
 
     # Front looks along -Z, with up +Y. At 1:50 the 2 m vertical edges are 40 mm.
@@ -267,8 +307,41 @@ def verify_drawings(output, sheets):
     measurements["legacyPlanBoundsMm"] = require_bounds(legacy, (87.25, 51.45, 93.25, 52.05), "Legacy floor plan")
     require_rectangle(plan, measurements["planBoundsMm"], "metric plan outline")
     require_rectangle(legacy, measurements["legacyPlanBoundsMm"], "legacy plan outline")
+    measurements["planClipCases"] = verify_plan_clip_drawings(drawings, expect_unclipped_plan)
     measurements["svgSha256"] = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in files.items()}
     return measurements
+
+
+def verify_plan_clip_drawings(drawings, expect_unclipped_plan):
+    uncut = (13., 33., 133., 45.)
+    bounds = {"plan-clip-control": uncut, "plan-clip-section": (48., 33., 98., 45.),
+              "plan-clip-box": (43., 33., 103., 45.), "plan-clip-invert-box": uncut,
+              "plan-clip-ground-retained": uncut}
+    if expect_unclipped_plan:
+        bounds = dict.fromkeys((*bounds, "plan-clip-source-removed"), uncut)
+    evidence = {}
+    for name, target in bounds.items():
+        layer = "floor-plan-ground" if name == "plan-clip-ground-retained" else "floor-plan-source-elevation"
+        require(set(drawings[name]) == {layer}, f"Wrong plan elevation in {name}: {set(drawings[name])}")
+        lines = drawings[name][layer]
+        evidence[name] = {"boundsMm": require_bounds(lines, target, name)}
+        spans = ((13., 53.), (93., 133.)) if name == "plan-clip-invert-box" and not expect_unclipped_plan else (
+            (target[0], target[2]),)
+        for y in (target[1], target[3]):
+            for start, end in spans:
+                require_edge(lines, 1, y, start, end, name)
+        if len(spans) == 2:
+            require(all(any(all(lo - TOLERANCE_MM <= x <= hi + TOLERANCE_MM for x, _ in line)
+                            for lo, hi in spans) for line in lines), "Inverted plan box joined the gap")
+        evidence[name]["horizontalSpansMm"] = spans
+    name = "legacy-plan-clip-section"
+    # Legacy sheets keep the authored coordinate frame after world-space clipping.
+    expected = (87.25, 51.45, 93.25, 52.05) if expect_unclipped_plan else (90.75, 51.45, 93.25, 52.05)
+    lines = drawings[name]["floor-plan-source-elevation"]
+    evidence[name] = {"boundsMm": require_bounds(lines, expected, name)}
+    for y in (expected[1], expected[3]):
+        require_edge(lines, 1, y, expected[0], expected[2], name)
+    return evidence
 
 
 def verify_camera_captures(target, frames, model):
@@ -279,7 +352,7 @@ def verify_camera_captures(target, frames, model):
         scene = state["scene"]
         require(state["validationEnabled"] and Path(scene["auxiliary"]).resolve() == model
                 and scene["import"]["importedProducts"] == 2, f"Fixture import or validation failed: {image}")
-        source_node = {"front": 1, "front-zoom": 2, "viewport-front": -1, "perspective": 5}[mode]
+        source_node = {"front": 1, "front-zoom": 2, "viewport-front": -1, "perspective": 5}.get(mode, 6)
         require(state["gltfAnimation"]["selectedCameraNode"] == source_node, f"Wrong active camera: {image}")
         columns = state["camera"]["unjitteredViewProjColumns"]
         projections[mode] = columns
@@ -293,9 +366,40 @@ def verify_camera_captures(target, frames, model):
         elif mode == "viewport-front":
             require([column[3] for column in columns] == [0., 0., 0., 1.],
                     f"Editor viewport did not use its orthographic camera: {image}")
-        else:
+        elif mode == "perspective":
             require(abs(columns[2][3]) > .9, f"Perspective camera was not selected: {image}")
+        else:
+            require([column[3] for column in columns] == [0., 0., 0., 1.]
+                    and abs(columns[0][0] - .25) < 1e-6 and abs(columns[2][1] + 1. / 3.) < 1e-6,
+                    f"Plan did not retain the fixed Top orthographic camera: {image}")
     return projections
+
+
+def verify_clipped_plan_viewport(target, frames):
+    import numpy as np
+    from PIL import Image
+
+    evidence = {}
+    for name, intervals in PLAN_CLIP_RANGES.items():
+        frame = frames[name]
+        file = target if frame == max(frames.values()) else target.with_name(f"{target.stem}.frame-{frame:04d}.png")
+        image = np.asarray(Image.open(file).convert("RGB"))
+        require(image.shape == (*reversed(VIEWPORT), 3), f"Unexpected plan capture size: {file}")
+        ink = (image[:, :, 0] > 230) & (image[:, :, 1] < 35) & (image[:, :, 2] > 230)
+        columns = np.flatnonzero(np.any(ink, axis=0)).tolist()
+        runs = []
+        for column in columns:
+            if runs and column == runs[-1][1] + 1:
+                runs[-1][1] = column
+            else:
+                runs.append([column, column])
+        expected = [[round((1. + (x + PLAN_TRANSLATION[0]) / 4.) * VIEWPORT[0] / 2.) for x in span]
+                    for span in intervals]
+        require(len(runs) == len(expected) and all(abs(a - b) <= 3 for run, span in zip(runs, expected)
+                                                   for a, b in zip(run, span, strict=True)),
+                f"Wrong fixed-camera plan columns for {name}: expected {expected}, got {runs}")
+        evidence[name] = {"coloredPixels": int(np.count_nonzero(ink)), "inkColumnRuns": runs}
+    return evidence
 
 
 def main():
@@ -303,6 +407,8 @@ def main():
     parser.add_argument("--renderer", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--layer-dir", type=Path)
+    parser.add_argument("--technique", choices=("deferred-raster", "forward-raster"), default="deferred-raster")
+    parser.add_argument("--expect-unclipped-plan", action="store_true", help="Verify the pre-fix SVG defect")
     parser.add_argument("--managed-output", action="store_true")
     parser.add_argument("--generate-only", action="store_true")
     args = parser.parse_args()
@@ -319,16 +425,17 @@ def main():
     target, log = output / "drawing.png", output / "renderer.log"
     write_ifc(model)
     write_cameras(camera)
-    sheets, samples = write_sequence(sequence)
+    sheets, samples, rejections = write_sequence(sequence, expect_unclipped_plan=args.expect_unclipped_plan)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
     command = [str(renderer), "--model", str(camera), "--gltf-camera-node", "1", "--bim-model", str(model),
-               "--import-scale", "1", "--hidden", "--validation", "--width", "768", "--height", "576",
+               "--import-scale", "1", "--hidden", "--validation", "--width", str(VIEWPORT[0]), "--height", str(VIEWPORT[1]),
                "--msaa", "1", "--no-taa", "--no-bloom", "--no-ddgi", "--no-ray-query",
-               "--render-technique", "deferred-raster", "--display-mode", "lit", "--tone-map", "neutral",
+               "--render-technique", args.technique, "--display-mode", "lit", "--tone-map", "neutral",
                "--sky", "plain", "--fixed-dt", ".016666667", "--capture-sequence", str(sequence),
                "--screenshot", str(target), "--screenshot-viewport"]
     save_json(output / "command.json", command)
-    report = dict(passed=False, generatedOnly=args.generate_only)
+    report = dict(passed=False, generatedOnly=args.generate_only, technique=args.technique,
+                  expectedUnclippedPlan=args.expect_unclipped_plan)
     try:
         if args.generate_only:
             return 0
@@ -344,13 +451,15 @@ def main():
         messages = log.read_text(encoding="utf-8", errors="replace")
         require(process.returncode == 0 and not validation_log_error(messages)
                 and 'Insert instance layer "VK_LAYER_KHRONOS_validation"' in messages, f"Vulkan capture failed: {log}")
-        for diagnostic in ("Enable a BIM section plane", "Choose an orthographic view"):
+        for diagnostic in rejections.values():
             require(f"Expected BIM drawing export rejection: {diagnostic}" in messages,
                     f"Missing export diagnostic containing {diagnostic!r}: {log}")
         report["cameraProjectionColumns"] = verify_camera_captures(target, samples, model)
-        report["measurements"] = verify_drawings(output, sheets)
+        report["planViewport"] = verify_clipped_plan_viewport(target, samples)
+        report["measurements"] = verify_drawings(output, sheets, rejections, expect_unclipped_plan=args.expect_unclipped_plan)
         report["passed"] = True
         print("Physical sheet size, 40 mm elevation, oblique IFC void, clipping, zoom and plan output verified.")
+        print("Unclipped SVG defect reproduced." if args.expect_unclipped_plan else "Viewport and SVG plan clipping verified.")
         return 0
     finally:
         save_json(output / "results.json", report)

@@ -4189,20 +4189,21 @@ void RendererFrontend::exportBimDrawingSvg(
     projection.metersPerModelUnit = *meters;
   }
 
+  glm::vec4 plane{};
+  const bool planeEnabled = effectiveSectionPlaneEquation(plane);
+  const auto boxClip = effectiveSceneBoxClip();
+  const auto filter = currentBimDrawFilter();
   if (mode == BimDrawingExportMode::Plan) {
     const container::ui::BimFloorPlanOverlayState defaultFloorPlan{};
     const auto *floorPlan = effectiveBimFloorPlanSettings();
     if (!floorPlan)
       floorPlan = &defaultFloorPlan;
-    const auto filter = currentBimDrawFilter();
-    bool sourceElevation = floorPlan->elevationMode ==
-        container::ui::BimFloorPlanElevationMode::SourceElevation;
+    const bool sourceElevation = floorPlan->elevationMode ==
+        container::ui::BimFloorPlanElevationMode::SourceElevation &&
+        !bim->floorPlanDraws(true, filter).commands.empty();
     request.lines = bim->floorPlanDrawingExportLines(
-        sourceElevation, floorPlan->color, 0.18f, filter);
-    if (request.lines.empty() && sourceElevation) {
-      sourceElevation = false;
-      request.lines = bim->floorPlanDrawingExportLines(false, floorPlan->color, 0.18f, filter);
-    }
+        sourceElevation, floorPlan->color, 0.18f, filter,
+        planeEnabled ? std::optional{plane} : std::nullopt, boxClip);
     request.viewName = bimFloorPlanDrawingViewName(sourceElevation);
     if (!legacyPlan && !request.lines.empty()) {
       glm::dvec3 min = request.lines.front().a, max = min;
@@ -4239,10 +4240,6 @@ void RendererFrontend::exportBimDrawingSvg(
     const glm::dvec3 cameraUp{view[0][1], view[1][1], view[2][1]};
     const auto cameraBack = glm::normalize(glm::cross(projection.right, cameraUp));
     projection.up = glm::cross(cameraBack, projection.right);
-    glm::vec4 plane{};
-    const bool planeEnabled = effectiveSectionPlaneEquation(plane);
-    const auto boxClip = effectiveSceneBoxClip();
-    const auto filter = currentBimDrawFilter();
     if (mode == BimDrawingExportMode::Section) {
       if (!planeEnabled)
         throw std::invalid_argument("Enable a BIM section plane before exporting an active section");
