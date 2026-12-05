@@ -476,13 +476,17 @@ def main():
                         help="Gracefully stop live capture with a targeted console interrupt instead of a source limit")
     parser.add_argument("--verify-locked-live-input", action="store_true",
                         help="Also verify recovery from a Windows sharing lock and reject a malformed live packet")
+    parser.add_argument("--cancellation-probe", type=Path,
+                        help="Run the native cancellation probe against the generated calibrated capture")
     args = parser.parse_args()
     if args.verify_locked_live_input and os.name != "nt":
         parser.error("--verify-locked-live-input requires a native Windows filesystem")
-    if args.backend_overrides and (args.skip_h264 or args.interrupt_live or args.verify_locked_live_input):
+    if args.backend_overrides and (args.skip_h264 or args.interrupt_live or args.verify_locked_live_input
+                                   or args.cancellation_probe):
         parser.error("--backend-overrides runs a separate suite with H.264 enabled")
     renderer = args.renderer.resolve(strict=True)
     ffmpeg, ffprobe = args.ffmpeg.resolve(strict=True), args.ffprobe.resolve(strict=True)
+    cancellation_probe = args.cancellation_probe.resolve(strict=True) if args.cancellation_probe else None
     work = args.output.resolve()
     work.mkdir(parents=True, exist_ok=False)
     if args.backend_overrides:
@@ -491,6 +495,12 @@ def main():
         return
     report, pngs = encode_render_queue(renderer, ffmpeg, ffprobe, work, not args.skip_h264)
     report["recordedCamera"] = encode_recorded(renderer, ffmpeg, ffprobe, work, pngs)
+    if cancellation_probe:
+        dataset = work / "recorded-sensor"
+        before = hashes(dataset.iterdir())
+        report["recordedCancellation"] = json.loads(cli(cancellation_probe, work / "recorded-vfr-job.json",
+                                                        work / "cancelled-recorded-video"))
+        assert hashes(dataset.iterdir()) == before, "Cancellation changed the recorded camera source"
     report["liveRgb"] = encode_live(renderer, ffmpeg, ffprobe, work, pngs, args.interrupt_live)
     if args.verify_locked_live_input:
         lock_output = work / "locked-live"

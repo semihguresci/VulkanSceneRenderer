@@ -125,8 +125,7 @@ class CalibratedSource final : public VideoFrameSource {
   explicit CalibratedSource(const VideoExportJob& job) : reader_(job.input, job.sourceTimeBase) {}
 
   std::optional<VideoSourceFrame> next(const std::function<bool()>& stop) override {
-    if (stop && stop()) return std::nullopt;
-    auto frame = reader_.next();
+    auto frame = reader_.nextCancellable(stop);
     if (!frame) return std::nullopt;
     return VideoSourceFrame{.tick = frame->tick, .frameIndex = frame->sampleIndex,
                             .width = frame->width, .height = frame->height, .rgba = std::move(frame->rgba)};
