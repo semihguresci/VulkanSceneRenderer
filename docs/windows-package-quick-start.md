@@ -35,6 +35,9 @@ the new version omits when the installed bytes still match the old package.
 When upgrading from the robotics preview to the ordinary package, Setup
 also removes omitted preview tools, the preview guide, and the example IFC
 when their installed bytes match the previous package inventory.
+During a robotics preview upgrade, Setup stops if an incoming preview file
+would replace a file whose contents do not match the previous package inventory.
+The error names the file. Move it to your project folder before trying again.
 Use **Settings → Apps → Installed apps → VulkanSceneRenderer → Uninstall**
 to remove the application. For a portable upgrade, extract the newer ZIP
 into a separate folder and open your existing project from there.
