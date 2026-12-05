@@ -1558,6 +1558,14 @@ set_tests_properties(bim_sun_hours_overview_gpu_regression PROPERTIES
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
     LABELS "bim;requires-vulkan;requires-display;visual-regression")
 
+add_test(NAME bim_sun_hours_oit_diagnostics_gpu_regression
+    COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/bim_sun_hours_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+            --output "${TEST_RESULTS_DIR}/bim-sun-hours-oit-diagnostics" --managed-output --oit-diagnostics-only)
+set_tests_properties(bim_sun_hours_oit_diagnostics_gpu_regression PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+    LABELS "bim;requires-vulkan;requires-display;visual-regression")
+
 add_test(NAME render_setup_gpu_regression
     COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/render_setup_runtime_regression.py"
             --renderer "$<TARGET_FILE:VulkanSceneRenderer>"

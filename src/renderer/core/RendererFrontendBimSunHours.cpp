@@ -219,12 +219,14 @@ void RendererFrontend::prepareBimSunHoursOverlay(BimSunHoursOverlay& overlay,
 
 void recordBimSunHoursOverlay(VkCommandBuffer cmd, const FrameRecordParams& frame, VkExtent2D extent) {
   const auto& overlay = frame.bim.sunHours;
-  if (frame.screenshot.sceneLinear || !overlay.vertexCount || overlay.vertices.buffer == VK_NULL_HANDLE) return;
+  const auto displayMode = static_cast<ui::GBufferViewMode>(frame.debug.displayMode);
+  if (frame.screenshot.sceneLinear || ui::isOitDiagnosticView(displayMode) ||
+      !overlay.vertexCount || overlay.vertices.buffer == VK_NULL_HANDLE) return;
   // The two raster paths and Path Tracing share the same display scope format.
   const auto pipeline = frame.pipelineHandle(RenderTechniqueId::DeferredRaster, kBimSunHoursPipeline);
   const auto layout = frame.pipelineLayout(RenderTechniqueId::DeferredRaster, kBimSunHoursPipeline);
   if (pipeline == VK_NULL_HANDLE || layout == VK_NULL_HANDLE) return;
-  const bool overview = frame.debug.displayMode == static_cast<uint32_t>(ui::GBufferViewMode::Overview);
+  const bool overview = displayMode == ui::GBufferViewMode::Overview;
   if (overview && !recordOverviewLitTileViewport(cmd, extent)) return;
   const BimSunHoursOverlayPushConstants constants{overlay.viewProjection, frame.postProcess.encodeSrgbOutput ? 1u : 0u};
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);

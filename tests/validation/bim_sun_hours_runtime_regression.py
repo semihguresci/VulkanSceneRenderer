@@ -37,7 +37,7 @@ FRAMES = {label: frame for frame, label in enumerate((
     "night", "night_pick", "night_csv", "cancel_start", "cancel", "drain", "before_reload", "before_reload_pick",
     "reloaded", "replacement", "replacement_pick", "replacement_csv"), start=1)}
 PICTURES = ("day_csv", "overlay_off", "overlay_restored", "rotated")
-OVERVIEW_CASES = (
+RASTER_SWITCH_CASES = (
     (3, "deferred-raster", False),
     (4, "deferred-raster", True),
     (5, "forward-raster", True),
@@ -47,6 +47,13 @@ OVERVIEW_CASES = (
     (9, "deferred-raster", True),
     (10, "deferred-raster", True),
 )
+OIT_DIAGNOSTIC_MODES = {
+    "transparency": 6,
+    "revealage": 7,
+    "capture-coverage": 15,
+    "capture-overlap": 16,
+    "capture-occlusion": 17,
+}
 CSV_SETTINGS = {
     "min_x": "minX", "max_x": "maxX", "min_z": "minZ", "max_z": "maxZ",
     "columns": "columns", "rows": "rows", "latitude": "latitude", "longitude": "longitude",
@@ -117,8 +124,8 @@ def write_sequence(path, replacement, csv_files):
     path.write_text(json.dumps(sequence, indent=2) + "\n", encoding="utf-8")
 
 
-def write_overview_sequence(path):
-    frames = [frame for frame, _, _ in OVERVIEW_CASES]
+def write_raster_switch_sequence(path):
+    frames = [frame for frame, _, _ in RASTER_SWITCH_CASES]
     events = [
         {"frame": 1, "bimSunHours": {"action": "start", "settings": SETTINGS, "wait": True}},
         {"frame": 2, "bimSunHours": {"action": "select", "column": 0, "row": 0}},
@@ -250,24 +257,49 @@ def check_heatmap(base, states):
     return changed
 
 
+def read_raster_switch_captures(base, display_mode):
+    states, pictures = {}, {}
+    last_frame = RASTER_SWITCH_CASES[-1][0]
+    for frame, _, _ in RASTER_SWITCH_CASES:
+        path = capture_path(base, frame, last_frame)
+        states[frame] = json.loads(path.with_suffix(".telemetry.json").read_bytes())
+        pictures[frame] = read_picture(path, display_mode=display_mode)
+    return states, pictures
+
+
+def check_raster_switch_study(states, model):
+    import numpy as np
+
+    first_frame = RASTER_SWITCH_CASES[0][0]
+    matrix = states[first_frame]["camera"]["unjitteredViewProjColumns"]
+    selected = states[first_frame]["bimSunHours"]["selected"]
+    require(selected and (selected["column"], selected["row"]) == SELECTED["day"], selected)
+    for frame, engine, visible in RASTER_SWITCH_CASES:
+        state = states[frame]
+        require(state["validationEnabled"] and state["technique"] == engine and state["resolution"] == [WIDTH, HEIGHT]
+                and state["msaaSamples"] == 1 and not state["taa"]["enabled"]
+                and Path(state["scene"]["auxiliary"]).resolve() == model, f"Wrong render state at frame {frame}")
+        np.testing.assert_allclose(state["camera"]["unjitteredViewProjColumns"], matrix, atol=1e-6, rtol=0,
+                                   err_msg=f"Camera changed at frame {frame}")
+        study = state["bimSunHours"]
+        check_study("day", study)
+        require(study["selected"] == selected and study["overlayVisible"] == visible,
+                f"Sun Hours study changed at frame {frame}: {study}")
+
+
 def check_overview(base, model):
     import numpy as np
 
-    states, pictures = {}, {}
-    last_frame = OVERVIEW_CASES[-1][0]
-    for frame, _, _ in OVERVIEW_CASES:
-        path = capture_path(base, frame, last_frame)
-        states[frame] = json.loads(path.with_suffix(".telemetry.json").read_bytes())
-        pictures[frame] = read_picture(path, display_mode=8)
+    states, pictures = read_raster_switch_captures(base, display_mode=8)
     # The first panel of the 3-by-4 Overview grid in post_process.slang. Count
     # fragment centers in its inset so borders belong to the unchanged area.
     left, top, right, bottom = (math.ceil(edge * size - .5)
                                 for edge, size in ((.026, WIDTH), (.046, HEIGHT), (.334, WIDTH), (.264, HEIGHT)))
     lit_tile = np.zeros((HEIGHT, WIDTH), dtype=bool)
     lit_tile[top:bottom, left:right] = True
-    off_frames = {engine: frame for frame, engine, visible in OVERVIEW_CASES if not visible}
+    off_frames = {engine: frame for frame, engine, visible in RASTER_SWITCH_CASES if not visible}
     regions, masks = {}, {}
-    for frame, engine, visible in OVERVIEW_CASES:
+    for frame, engine, visible in RASTER_SWITCH_CASES:
         if visible:
             difference = np.max(np.abs(pictures[frame] - pictures[off_frames[engine]]), axis=2)
             masks[frame] = (difference > 5) & lit_tile
@@ -278,20 +310,7 @@ def check_overview(base, model):
     evidence.write_text(json.dumps({"litTile": [left, top, right, bottom], "changedPixels": regions},
                                    indent=2) + "\n", encoding="utf-8")
 
-    matrix = states[3]["camera"]["unjitteredViewProjColumns"]
-    selected = states[3]["bimSunHours"]["selected"]
-    require(selected and (selected["column"], selected["row"]) == SELECTED["day"], selected)
-    for frame, engine, visible in OVERVIEW_CASES:
-        state = states[frame]
-        require(state["validationEnabled"] and state["technique"] == engine and state["resolution"] == [WIDTH, HEIGHT]
-                and state["msaaSamples"] == 1 and not state["taa"]["enabled"]
-                and Path(state["scene"]["auxiliary"]).resolve() == model, f"Wrong Overview state at frame {frame}")
-        np.testing.assert_allclose(state["camera"]["unjitteredViewProjColumns"], matrix, atol=1e-6, rtol=0,
-                                   err_msg=f"Overview camera changed at frame {frame}")
-        study = state["bimSunHours"]
-        check_study("day", study)
-        require(study["selected"] == selected and study["overlayVisible"] == visible,
-                f"Sun Hours study changed at frame {frame}: {study}")
+    check_raster_switch_study(states, model)
     for frame, counts in regions.items():
         require(counts["insideLitTile"] > 250 and counts["outsideLitTile"] == 0,
                 f"Sun Hours escaped or missed the Overview Lit tile at frame {frame}: {counts}; see {evidence}")
@@ -301,13 +320,60 @@ def check_overview(base, model):
     print(f"PASS Sun Hours in Overview's Lit tile on both raster switch frames ({evidence})", flush=True)
 
 
+def run_oit_diagnostics(renderer, output, model, sequence):
+    import numpy as np
+
+    off_frames = {engine: frame for frame, engine, visible in RASTER_SWITCH_CASES if not visible}
+    comparisons = {}
+    for mode, display_mode in OIT_DIAGNOSTIC_MODES.items():
+        base = output / f"sun-hours-{mode}.png"
+        record(renderer, model, sequence, base, mode)
+        states, pictures = read_raster_switch_captures(base, display_mode)
+        check_raster_switch_study(states, model)
+        comparisons[mode] = [
+            {"frame": frame, "technique": engine, "offFrame": off_frames[engine],
+             "changedPixels": int(np.count_nonzero(np.any(pictures[frame] != pictures[off_frames[engine]], axis=2)))}
+            for frame, engine, visible in RASTER_SWITCH_CASES if visible
+        ]
+    evidence = output / "oit-diagnostic-results.json"
+    evidence.write_text(json.dumps(comparisons, indent=2) + "\n", encoding="utf-8")
+    failures = {mode: [sample for sample in samples if sample["changedPixels"]]
+                for mode, samples in comparisons.items()}
+    require(not any(failures.values()), f"Sun Hours changed OIT diagnostic pixels: {failures}; see {evidence}")
+    print(f"PASS Sun Hours leaves every OIT diagnostic unchanged in both raster engines ({evidence})", flush=True)
+
+
+def record(renderer, model, sequence, base, display_mode):
+    command = [str(renderer), "--model", str(model), "--import-scale", "1",
+               "--hidden", "--no-ui", "--validation", "--msaa", "1", "--no-taa", "--no-bloom",
+               "--no-ray-query", "--no-ddgi", "--render-technique", TECHNIQUE,
+               "--display-mode", display_mode, "--width", str(WIDTH), "--height", str(HEIGHT),
+               "--camera-position", "-4", "7.5", "7.5", "--camera-target", "1.3", "0", "1.3", "--camera-fov", "43",
+               "--sky", "plain", "--sky-horizon", "0", "0", "0", "--environment-intensity", "0",
+               "--directional-intensity", "2", "--directional-direction", "-.3", "-.2", "-1", "--bounce-intensity", "0",
+               "--fixed-dt", ".016666667", "--screenshot-viewport", "--capture-sequence", str(sequence),
+               "--screenshot", str(base)]
+    log = base.with_suffix(".log")
+    with log.open("w", encoding="utf-8") as stream:
+        process = subprocess.run(command, cwd=renderer.parent, stdout=stream, stderr=subprocess.STDOUT,
+                                 env=dict(os.environ, VK_LAYER_SETTINGS_PATH=str(base.parent)), timeout=180,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    text = log.read_text(encoding="utf-8", errors="replace")
+    require(process.returncode == 0 and not validation_log_error(text), f"Vulkan capture failed: {log}")
+    if os.environ.get("VK_LOADER_DEBUG") == "layer":
+        require('Insert instance layer "VK_LAYER_KHRONOS_validation"' in text, f"Missing validation layer: {log}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--generate-only", action="store_true")
-    parser.add_argument("--overview-only", action="store_true",
-                        help="Check the Lit tile on the first frame after each raster engine switch.")
+    focused = parser.add_mutually_exclusive_group()
+    focused.add_argument("--overview-only", action="store_true",
+                         help="Check the Lit tile on the first frame after each raster engine switch.")
+    focused.add_argument("--oit-diagnostics-only", action="store_true",
+                         help="Check that the completed study does not change any OIT diagnostic pixels.")
     parser.add_argument("--managed-output", action="store_true", help="Make a fresh run directory beneath the output.")
     args = parser.parse_args()
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_SUN_HOURS") != "1":
@@ -326,34 +392,19 @@ def main():
     csv_files = {study: output / f"{study}.csv" for study in STUDIES}
     base = output / "sun-hours.png"
     write_fixture(model, replacement=False)
-    if args.overview_only:
-        write_overview_sequence(sequence)
+    if args.overview_only or args.oit_diagnostics_only:
+        write_raster_switch_sequence(sequence)
     else:
         write_fixture(replacement, replacement=True)
         write_sequence(sequence, replacement, csv_files)
     if args.generate_only:
         return 0
 
-    command = [str(renderer), "--model", str(model), "--import-scale", "1",
-               "--hidden", "--no-ui", "--validation", "--msaa", "1", "--no-taa", "--no-bloom",
-               "--no-ray-query", "--no-ddgi", "--render-technique", TECHNIQUE,
-               "--display-mode", "overview" if args.overview_only else "lit",
-               "--width", str(WIDTH), "--height", str(HEIGHT),
-               "--camera-position", "-4", "7.5", "7.5", "--camera-target", "1.3", "0", "1.3", "--camera-fov", "43",
-               "--sky", "plain", "--sky-horizon", "0", "0", "0", "--environment-intensity", "0",
-               "--directional-intensity", "2", "--directional-direction", "-.3", "-.2", "-1", "--bounce-intensity", "0",
-               "--fixed-dt", ".016666667", "--screenshot-viewport", "--capture-sequence", str(sequence),
-               "--screenshot", str(base)]
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
-    log = base.with_suffix(".log")
-    with log.open("w", encoding="utf-8") as stream:
-        process = subprocess.run(command, cwd=renderer.parent, stdout=stream, stderr=subprocess.STDOUT,
-                                 env=dict(os.environ, VK_LAYER_SETTINGS_PATH=str(output)), timeout=180,
-                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    text = log.read_text(encoding="utf-8", errors="replace")
-    require(process.returncode == 0 and not validation_log_error(text), f"Vulkan capture failed: {log}")
-    if os.environ.get("VK_LOADER_DEBUG") == "layer":
-        require('Insert instance layer "VK_LAYER_KHRONOS_validation"' in text, f"Missing validation layer: {log}")
+    if args.oit_diagnostics_only:
+        run_oit_diagnostics(renderer, output, model, sequence)
+        return 0
+    record(renderer, model, sequence, base, "overview" if args.overview_only else "lit")
     if args.overview_only:
         check_overview(base, model)
         return 0
