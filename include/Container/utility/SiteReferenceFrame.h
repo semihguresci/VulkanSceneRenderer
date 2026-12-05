@@ -77,6 +77,8 @@ struct SiteMapSelection {
   // A feature key retains the JSON identifier type. Both keys are empty for
   // a point in the map with no vector feature selected.
   std::string layerKey, featureKey;
+  // The raster selected in the 3D viewport, independent of vector attribution.
+  std::string terrainLayerKey;
   bool operator==(const SiteMapSelection&) const = default;
 };
 

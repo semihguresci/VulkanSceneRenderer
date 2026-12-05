@@ -1619,7 +1619,8 @@ private:
   void stopIfcFederation(bool duringShutdown = false);
   void retireIfcSiteMapPreview();
   void refreshIfcSiteMapDrapeViews();
-  void locateIfcSiteMapFromViewport(glm::dvec3 project, uint32_t objectIndex);
+  void locateIfcSiteMapFromViewport(glm::dvec3 project, uint32_t objectIndex,
+                                   std::string_view terrainLayerKey = {});
   [[nodiscard]] std::string_view ifcFederationWorkspaceKey() const noexcept;
   [[nodiscard]] std::filesystem::path savedIfcWorkspacePath() const;
   [[nodiscard]] std::vector<IfcCameraCoverageLayer> ifcCameraCoverageLayers() const;

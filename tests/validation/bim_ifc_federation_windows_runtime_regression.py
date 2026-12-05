@@ -602,10 +602,13 @@ OBSERVATION = r'''
           {"projectMetres", pick.projectMetres ? Json(*pick.projectMetres) : Json(nullptr)},
           {"elevationMetres", pick.elevationMetres ? Json(*pick.elevationMetres) : Json(nullptr)},
           {"elevationQualified", pick.elevationQualified}, {"terrainStatus", pick.terrainStatus},
+          {"terrainLayerName", pick.terrainLayerName},
           {"imageryStatus", pick.imageryStatus}, {"imageryName", pick.imageryName},
           {"featureName", pick.featureName}, {"featureLayer", pick.featureLayer},
           {"regionalGeology", pick.regionalGeology},
           {"imagePixel", pick.imagePixel ? Json(*pick.imagePixel) : Json(nullptr)}, {"attributes", pick.attributes}};
+      if (!pick.selection.terrainLayerKey.empty())
+        mapPick["selection"]["terrainLayerKey"] = pick.selection.terrainLayerKey;
     }
     const auto& survey = state.survey;
     Json surveyStatus{{"sourceKey", survey.sourceKey}, {"registrationPath", survey.registrationPath},
@@ -3150,6 +3153,77 @@ def write_regional_budget_overlay(path):
     path.write_text(json.dumps(document, separators=(',', ':')), encoding='utf-8')
 
 
+def exercise_site_map_terrain_provenance(probe, work, expected_revision):
+    work.mkdir(parents=True)
+    ground = TERRAIN_FIXTURES / 'ramp-cross-tile.tif'
+    surface = TERRAIN_FIXTURES / 'point-rotated.tif'
+    workspace = work / 'overlapping-terrain.vsrfederation'
+    ground_name, surface_name = 'Surveyed ground DTM', 'Converted surface DSM'
+    registration = {'horizontalReference': '', 'verticalReference': '', 'axisOrder': 'ENH', 'metresPerUnit': 1}
+    expected_project = (11., 7.125, 13.)
+    expected_site = (450011., 5409987., 32.125)
+    settings = editor_settings(work)
+
+    def check_linked_surface(pick, east_north):
+        # Check the numerical regression before consuming fields absent from older native probes.
+        assert pick and pick['elevationMetres'] is not None, pick
+        close_number(pick['elevationMetres'], expected_site[2], tolerance=3e-4)
+        assert pick['elevationQualified'], pick
+        check_map_location(pick, east_north, tolerance=3e-4)
+        point(pick['projectMetres'], expected_project, tolerance=3e-4)
+        assert pick['selection']['terrainLayerKey'] == surface_key and pick['terrainLayerName'] == surface_name, pick
+
+    def check_ground_at(east_north, pick):
+        check_map_location(pick, east_north)
+        close_number(pick['elevationMetres'], 29., tolerance=3e-4)
+        assert not pick['elevationQualified'] and pick['terrainLayerName'] == ground_name, pick
+        assert 'terrainLayerKey' not in pick['selection'], pick
+
+    with running_editor(probe, work / 'editor-map-terrain-provenance', settings, expected_revision) as editor:
+        wait_operation(editor, 'set-site-frame', **SITE_FRAME)
+        wait_operation(editor, 'add-site-layer', **registration, name=ground_name, path=str(ground),
+                       terrain={'role': 'ground', 'window': [0, 0, 12, 12]})
+        registered = wait_operation(editor, 'add-site-layer', **registration, name=surface_name, path=str(surface),
+                                    heightOffsetMetres=2.5, heightMethod='Surveyed benchmark BM-27',
+                                    terrain={'role': 'surface', 'window': [2, 2, 8, 8]})
+        ground_layer, surface_layer = registered['site']['layers']
+        ground_key, surface_key = ground_layer['key'], surface_layer['key']
+        assert visible_terrain(registered) == {ground_key, surface_key}, registered
+        wait_operation(editor, 'add-site-layer', **{**registration, 'horizontalReference': 'EPSG:25832'},
+                       name='Survey control', path=str(MAP_FIXTURES / 'survey-control.geojson'), map={'kind': 'vector'})
+
+        picked = terrain_pick_at(editor, expected_project)
+        terrain = picked['terrainPick']
+        assert terrain and terrain['key'] == surface_key and terrain['heightVerified'], picked
+        point(terrain['projectMetres'], expected_project, tolerance=3e-4)
+        point(terrain['siteMetres'], expected_site, tolerance=3e-4)
+        close_number(terrain['rawElevation'], 29.625, tolerance=3e-4)
+        east_north = terrain['siteMetres'][:2]
+        check_linked_surface(picked['siteMap']['pick'], east_north)
+
+        check_ground_at(east_north, locate_site_map(editor, east_north))
+        linked_again = terrain_pick_at(editor, expected_project)['siteMap']['pick']
+        check_linked_surface(linked_again, east_north)
+        wait_operation(editor, 'save', path=str(workspace))
+        saved = json.loads(workspace.read_bytes())
+        assert saved['site']['mapSelection'] == linked_again['selection'], saved
+
+    with running_editor(probe, work / 'editor-map-terrain-reopen', settings, expected_revision) as editor:
+        reopened = wait_operation(editor, 'open', path=str(workspace))
+        assert reopened['siteMap']['pick']['selection'] == linked_again['selection'], reopened
+        check_linked_surface(reopened['siteMap']['pick'], east_north)
+
+        hidden = wait_operation(editor, 'terrain-visibility', sourceKey=surface_key, visible=False)['siteMap']['pick']
+        assert hidden['selection']['terrainLayerKey'] == surface_key and 'unavailable' in hidden['terrainStatus'].lower(), hidden
+        assert hidden['projectMetres'] is None and hidden['elevationMetres'] is None and not hidden['elevationQualified'], hidden
+        shown = wait_operation(editor, 'terrain-visibility', sourceKey=surface_key, visible=True)['siteMap']['pick']
+        check_linked_surface(shown, east_north)
+        removed = wait_operation(editor, 'remove-site-layer', sourceKey=surface_key)['siteMap']['pick']
+        check_ground_at(east_north, removed)
+
+    print('Linked Site Map terrain provenance, direct ground picks, reopen, hide and removal verified.', flush=True)
+
+
 def exercise_site_map_budget(probe, work, expected_revision):
     models = work / 'models'
     models.mkdir(parents=True)
@@ -3776,6 +3850,8 @@ def main():
     workflow.add_argument('--survey-section-only', action='store_true', help='Run only registered observations in site sections')
     workflow.add_argument('--geology-only', action='store_true', help='Run only geology evidence in site sections')
     workflow.add_argument('--site-map-only', action='store_true', help='Run only the linked offline site map replay')
+    workflow.add_argument('--site-map-terrain-provenance-only', action='store_true',
+                          help='Run only the linked overlapping DTM and DSM Site Map replay')
     workflow.add_argument('--site-map-budget-only', action='store_true',
                           help='Run only the regional Site Map budget fallback replay')
     workflow.add_argument('--neural-capture-only', action='store_true', help='Run only the georeferenced Gaussian capture replay')
@@ -3812,6 +3888,9 @@ def main():
     if args.site_map_budget_only:
         exercise_site_map_budget(executable, work / 'site-map-budget', args.expected_revision)
         return
+    if args.site_map_terrain_provenance_only:
+        exercise_site_map_terrain_provenance(executable, work / 'site-map-terrain-provenance', args.expected_revision)
+        return
     if args.survey_deviation_only:
         exercise_survey_deviation(executable, work / 'survey-deviation', args.expected_revision)
         return
@@ -3836,6 +3915,7 @@ def main():
         exercise_section_geology(executable, work / 'section-geology', args.expected_revision)
     if not (args.site_only or args.terrain_only or args.section_only):
         exercise_site_map(executable, work / 'site-map', args.expected_revision)
+        exercise_site_map_terrain_provenance(executable, work / 'site-map-terrain-provenance', args.expected_revision)
         exercise_site_map_budget(executable, work / 'site-map-budget', args.expected_revision)
 
 

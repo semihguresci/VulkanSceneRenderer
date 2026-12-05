@@ -36,6 +36,7 @@ constexpr uint32_t kRadianceFieldPlacementVersion = 8;
 constexpr uint32_t kGaussianTilesVersion = 9;
 constexpr uint32_t kCaptureExclusionRegionsVersion = 10;
 constexpr uint32_t kCaptureViewVersion = 11;
+constexpr uint32_t kTerrainMapSelectionVersion = 12;
 constexpr size_t kMaxLegacyWorkspaceBytes = 2 * 1024 * 1024;
 constexpr size_t kMaxNeuralWorkspaceBytes = 16 * 1024 * 1024;
 constexpr size_t kMaxNeuralMetadataBytes = 8 * 1024 * 1024;
@@ -347,6 +348,7 @@ template <size_t Count>
     if (const auto& pick = site.mapSelection) {
       result["mapSelection"] = {{"eastNorthMetres", pick->eastNorthMetres},
           {"layerKey", pick->layerKey}, {"featureKey", pick->featureKey}};
+      if (!pick->terrainLayerKey.empty()) result["mapSelection"]["terrainLayerKey"] = pick->terrainLayerKey;
     } else {
       result["mapSelection"] = nullptr;
     }
@@ -358,6 +360,7 @@ template <size_t Count>
   const bool includeTerrain = edition >= kTerrainVersion;
   const bool includeMap = edition >= kMapVersion;
   const bool includeNeuralCapture = edition >= kNeuralCaptureVersion;
+  const bool includeTerrainMapSelection = edition >= kTerrainMapSelectionVersion;
   Fields(value, includeMap ? 5 : edition >= kSectionVersion ? 4 : 3);
   const auto& frame = value.at("frame");
   Fields(frame, 4);
@@ -382,10 +385,13 @@ template <size_t Count>
   }
   if (includeMap && !value.at("mapSelection").is_null()) {
     const auto& pick = value.at("mapSelection");
-    Fields(pick, 3);
+    Fields(pick, includeTerrainMapSelection ? 4 : 3);
     site.mapSelection = SiteMapSelection{.eastNorthMetres = ReadNumbers<2>(pick.at("eastNorthMetres")),
-        .layerKey = pick.at("layerKey").get<std::string>(), .featureKey = pick.at("featureKey").get<std::string>()};
+        .layerKey = pick.at("layerKey").get<std::string>(), .featureKey = pick.at("featureKey").get<std::string>(),
+        .terrainLayerKey = includeTerrainMapSelection ? pick.at("terrainLayerKey").get<std::string>() : std::string{}};
   }
+  if (includeTerrainMapSelection && (!site.mapSelection || site.mapSelection->terrainLayerKey.empty()))
+    Invalid("the workspace version requires a linked terrain map selection");
   const auto& layers = value.at("layers");
   const auto& checks = value.at("checks");
   if (!layers.is_array() || !checks.is_array() ||
@@ -584,12 +590,13 @@ IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
         !version.is_number_unsigned())
       Invalid("unsupported format or version");
     const auto edition = version.get<uint64_t>();
-    if (edition < kFederationVersion || edition > kCaptureViewVersion)
+    if (edition < kFederationVersion || edition > kTerrainMapSelectionVersion)
       Invalid("unsupported format or version");
     if (edition < kNeuralCaptureVersion && byteSize > kMaxLegacyWorkspaceBytes)
       Invalid("the workspace file exceeds the 2 MiB limit");
     const bool hasSiteReferences = edition >= kSiteVersion;
-    const bool hasCaptureView = edition >= kCaptureViewVersion;
+    const bool hasCaptureView = edition == kCaptureViewVersion ||
+        (edition >= kTerrainMapSelectionVersion && root.contains("captureView"));
     Fields(root, hasCaptureView ? 7 : hasSiteReferences ? 6 : 5);
     const auto& sources = root.at("sources");
     if (!sources.is_array() || sources.size() > kMaxIfcFederationSources)
@@ -604,6 +611,9 @@ IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
       workspace.site = ReadSite(root.at("site"), file.parent_path(), edition);
     if (edition >= kSectionVersion && !workspace.site)
       Invalid("the workspace version requires a site frame");
+    if (edition >= kTerrainMapSelectionVersion && byteSize > kMaxLegacyWorkspaceBytes &&
+        std::ranges::none_of(workspace.site->layers, [](const auto& layer) { return layer.neuralCapture.has_value(); }))
+      Invalid("the workspace file exceeds the 2 MiB limit");
     if (hasCaptureView) {
       const auto& view = root.at("captureView");
       Fields(view, 2);
@@ -628,6 +638,8 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
       [](const auto& layer) { return layer.terrain.has_value(); });
   const bool includeMap = workspace.site && (workspace.site->mapSelection ||
       std::ranges::any_of(workspace.site->layers, [](const auto& layer) { return layer.map.has_value(); }));
+  const bool includeTerrainMapSelection = workspace.site && workspace.site->mapSelection &&
+      !workspace.site->mapSelection->terrainLayerKey.empty();
   const bool includeGeology = workspace.site &&
       ((workspace.site->section && workspace.site->section->geologyHalfWidthMetres != kDefaultGeologySectionHalfWidthMetres) ||
        std::ranges::any_of(workspace.site->layers, [](const auto& layer) {
@@ -648,7 +660,8 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
       [](const auto& layer) {
         return layer.neuralCapture && layer.neuralCapture->representation == NeuralCaptureRepresentation::GaussianTiles;
       });
-  const auto version = workspace.captureView ? kCaptureViewVersion :
+  const auto version = includeTerrainMapSelection ? kTerrainMapSelectionVersion :
+      workspace.captureView ? kCaptureViewVersion :
       includeExclusionRegions ? kCaptureExclusionRegionsVersion : includeGaussianTiles ? kGaussianTilesVersion :
       includeRadiancePlacement ? kRadianceFieldPlacementVersion :
       includeNeuralCapture ? kNeuralCaptureVersion : includeGeology ? kGeologyVersion : includeMap ? kMapVersion :
