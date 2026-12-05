@@ -885,7 +885,8 @@ struct RendererFrontend::LiveCamerasState {
   }
 
   void seekFilePlayback(Tile& tile, Tick timeNs, video::TimeBase timeBase) {
-    if (const auto pts = reviewCameraPtsAt(timeNs, timeBase); pts && tile.file->seek(*pts)) {
+    if (const auto target = reviewCameraSeekAt(timeNs, timeBase);
+        target && tile.file->seek(target->pts, target->nanosecondsAfterPts)) {
       tile.positionNs = timeNs;
       tile.fileSeekNs = timeNs;
     }
