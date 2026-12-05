@@ -1067,7 +1067,14 @@ struct RendererFrontend::LiveCamerasState {
         settings.robotId = tile->robot;
         settings.cameraId = tile->camera;
         settings.sessionTime = tile->follow;
-        if (settings.sessionTime) settings.positionNs = tile->presentedSessionTime.value_or(group.cursor);
+        if (settings.sessionTime) {
+          const auto& frame = tile->presentedArchiveFrame;
+          settings.positionNs = group.cursor;
+          // A buffering tile can still show the last frame it presented.
+          if (frame && frame->sessionNs && frame->sessionEndNs &&
+              (group.cursor < *frame->sessionNs || group.cursor >= *frame->sessionEndNs))
+            settings.positionNs = *frame->sessionNs;
+        }
       }
       const auto& view = tile->view;
       const bool hasSize = view.width && view.height;

@@ -510,7 +510,9 @@ with your local `--live-cameras FILE` configuration to reconnect them. A tile
 whose profile is missing keeps its identity and shows **Disconnected**.
 
 Once a recording tile is displaying a frame, choose **Place in scene**.
-The panel starts with the recording's display aspect ratio. In
+A tile following the session starts its panel at the shared cursor when the
+displayed frame covers that time. During buffering the panel starts at the
+displayed frame. The panel uses the recording's display aspect ratio. In
 **View → Authored objects**, adjust its size and placement or use
 **Occurrence attachment** to bind it to a selected model occurrence.
 Use **Recorded video** to play, pause, or seek the panel independently of
