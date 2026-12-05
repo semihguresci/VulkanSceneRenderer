@@ -15,6 +15,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -525,25 +526,33 @@ TEST(CameraArchivePlayback, PlayStartsAtTheRequestedMediaOrSessionTimeWithinTheF
   }
 }
 
+struct ArchiveMediaGap {
+  video::CameraSessionFrameRef previous, next;
+};
+
+std::optional<ArchiveMediaGap> firstArchiveMediaGap(const video::CameraSessionReader& catalog) {
+  for (std::size_t i = 1; i < catalog.tracks().front().frameCount; ++i) {
+    const auto previous = catalog.frame(0, i - 1);
+    const auto next = catalog.frame(0, i);
+    if (previous && next && previous->mediaEndNs && next->mediaNs && *previous->mediaEndNs < *next->mediaNs) {
+      return ArchiveMediaGap{*previous, *next};
+    }
+  }
+  return std::nullopt;
+}
+
 TEST(CameraArchivePlayback, ResumesFromAnIndependentMediaGap) {
   if (!video::VideoDecoder::backendAvailable()) GTEST_SKIP() << "The FFmpeg backend is disabled.";
   const auto* path = std::getenv("CONTAINER_CAMERA_SESSION_TEST_ARCHIVE");
   if (!path || !*path) GTEST_SKIP() << "Set CONTAINER_CAMERA_SESSION_TEST_ARCHIVE to a finalized camera recording.";
   const auto catalog = std::make_shared<const video::CameraSessionReader>(std::filesystem::u8path(path));
   ASSERT_FALSE(catalog->tracks().empty());
-  std::optional<int64_t> cursor;
-  for (std::size_t i = 1; i < catalog->tracks()[0].frameCount; ++i) {
-    const auto previous = catalog->frame(0, i - 1);
-    const auto next = catalog->frame(0, i);
-    if (previous && next && previous->mediaEndNs && next->mediaNs && *previous->mediaEndNs < *next->mediaNs) {
-      cursor = std::max(*previous->mediaEndNs, *next->mediaNs - 100'000'000);
-      break;
-    }
-  }
-  if (!cursor) GTEST_SKIP() << "The first archive track needs a gap between indexed frames.";
+  const auto gap = firstArchiveMediaGap(*catalog);
+  if (!gap) GTEST_SKIP() << "The first archive track needs a gap between indexed frames.";
+  const auto cursor = std::max(*gap->previous.mediaEndNs, *gap->next.mediaNs - 100'000'000);
   video::CameraArchivePlayback player;
   player.open(catalog, 0);
-  player.seekMedia(*cursor);
+  player.seekMedia(cursor);
   const auto saved = player.snapshot();
   EXPECT_EQ(saved.status, video::PlaybackStatus::Paused);
   EXPECT_EQ(saved.availability, video::CameraTimelineStatus::Gap);
@@ -553,10 +562,77 @@ TEST(CameraArchivePlayback, ResumesFromAnIndependentMediaGap) {
 
   player.togglePlayback();
   const auto resumed = waitForPlayback(player, [&](const auto& state) {
-    return state.frame && state.index && state.index->mediaNs && *state.index->mediaNs > *cursor;
+    return state.frame && state.index && state.index->mediaNs && *state.index->mediaNs > cursor;
   });
   ASSERT_TRUE(resumed.frame) << resumed.message;
   EXPECT_FALSE(resumed.requestedMediaNs);
+}
+
+TEST(CameraArchivePlayback, StepsToTheAdjacentFramesFromAnIndependentMediaGap) {
+  if (!video::VideoDecoder::backendAvailable()) GTEST_SKIP() << "The FFmpeg backend is disabled.";
+  const auto* path = std::getenv("CONTAINER_CAMERA_SESSION_TEST_ARCHIVE");
+  if (!path || !*path) GTEST_SKIP() << "Set CONTAINER_CAMERA_SESSION_TEST_ARCHIVE to a finalized camera recording.";
+  const auto catalog = std::make_shared<const video::CameraSessionReader>(std::filesystem::u8path(path));
+  ASSERT_FALSE(catalog->tracks().empty());
+  const auto gap = firstArchiveMediaGap(*catalog);
+  if (!gap) GTEST_SKIP() << "The first archive track needs a gap between indexed frames.";
+  const auto cursor = std::midpoint(*gap->previous.mediaEndNs, *gap->next.mediaNs);
+
+  using Status = video::PlaybackStatus;
+  using Availability = video::CameraTimelineStatus;
+  const auto gapStart = catalog->atMedia(0, *gap->previous.mediaEndNs);
+  EXPECT_EQ(gapStart.status, Availability::Gap);
+  EXPECT_FALSE(gapStart.frame);
+  EXPECT_EQ(gapStart.mediaGapPreviousFrameIndex, gap->previous.frameIndex);
+  const auto gapEnd = catalog->atMedia(0, *gap->next.mediaNs);
+  ASSERT_EQ(gapEnd.status, Availability::Available);
+  ASSERT_TRUE(gapEnd.frame);
+  EXPECT_EQ(gapEnd.frame->frameIndex, gap->next.frameIndex);
+  EXPECT_FALSE(gapEnd.mediaGapPreviousFrameIndex);
+
+  video::CameraArchivePlayback player;
+  player.open(catalog, 0);
+  enum class Cursor { Seek, Playing, Paused };
+  const auto checkStep = [&](bool previous, Cursor source) {
+    SCOPED_TRACE(previous ? "Previous frame" : "Next frame");
+    SCOPED_TRACE(static_cast<int>(source));
+    const auto& expected = previous ? gap->previous : gap->next;
+    player.seekMedia(cursor);
+    const auto blank = player.snapshot();
+    ASSERT_EQ(blank.status, Status::Paused);
+    ASSERT_EQ(blank.availability, Availability::Gap);
+    EXPECT_EQ(blank.requestedMediaNs, cursor);
+    EXPECT_FALSE(blank.frame || blank.index || blank.requestedSessionNs);
+
+    if (source != Cursor::Seek) {
+      player.togglePlayback();
+      EXPECT_FALSE(player.snapshot().requestedMediaNs);
+      if (source == Cursor::Paused) {
+        player.togglePlayback();
+        const auto paused = player.snapshot();
+        ASSERT_TRUE(paused.pausedMediaNs);
+        EXPECT_GE(*paused.pausedMediaNs, cursor);
+        EXPECT_LT(*paused.pausedMediaNs, *gap->next.mediaNs);
+      }
+    }
+
+    if (previous) player.stepBackward();
+    else player.stepForward();
+    const auto frame = waitForPlayback(player, [](const auto& state) { return state.status == Status::Paused; });
+    ASSERT_TRUE(frame.frame && frame.index) << frame.message;
+    EXPECT_EQ(frame.index->frameId, expected.frameId);
+    EXPECT_EQ(frame.index->frameIndex, expected.frameIndex);
+    EXPECT_EQ(frame.frame->pts, expected.outputPts);
+    EXPECT_EQ(frame.requestedMediaNs, expected.mediaNs);
+    EXPECT_FALSE(frame.requestedSessionNs);
+  };
+  for (const bool previous : {true, false}) {
+    checkStep(previous, Cursor::Seek);
+    if (*gap->next.mediaNs - cursor >= 500'000'000) {
+      checkStep(previous, Cursor::Playing);
+      checkStep(previous, Cursor::Paused);
+    }
+  }
 }
 
 TEST(CameraArchivePlayback, BackwardStepFromBlankMediaEndSelectsTheLastFrame) {

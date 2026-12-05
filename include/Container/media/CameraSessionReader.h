@@ -58,6 +58,8 @@ struct CameraSessionFrameRef {
 struct CameraSessionTimelineSample {
   CameraTimelineStatus status{CameraTimelineStatus::Empty};
   std::optional<CameraSessionFrameRef> frame;
+  // Track-wide index before an independent media gap. The gap has no image.
+  std::optional<std::size_t> mediaGapPreviousFrameIndex{};
 };
 
 class CameraSessionReader;

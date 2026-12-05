@@ -677,7 +677,8 @@ CameraSessionTimelineSample CameraSessionReader::atMedia(std::size_t trackIndex,
   });
   auto selected = frameRef(*segment, static_cast<std::size_t>(segment - track.segments.begin()),
                            static_cast<std::size_t>(afterFrame - frames.begin() - 1));
-  if (!selected.mediaEndNs || mediaNanoseconds >= *selected.mediaEndNs) return {CameraTimelineStatus::Gap, {}};
+  if (!selected.mediaEndNs || mediaNanoseconds >= *selected.mediaEndNs)
+    return {CameraTimelineStatus::Gap, {}, selected.frameIndex};
   return {CameraTimelineStatus::Available, selected};
 }
 

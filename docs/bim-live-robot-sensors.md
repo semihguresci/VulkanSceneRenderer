@@ -171,9 +171,10 @@ Enter signed nanoseconds to seek. A local file selects the latest frame
 at or before the requested time on its rounded nanosecond timeline. A request
 before the first frame shows the first frame. The tile displays the original
 request separately when it differs from the frame time. An independent archive
-tile uses the continuous duration of its playable segments. **Follow session**
-uses the authored session clock and preserves gaps, late starts, and
-unsynchronized tracks.
+tile uses the media timeline of its playable segments. In a gap, **Previous
+frame** and **Next frame** select the frames immediately before and after the
+gap. **Follow session** uses the authored session clock and preserves gaps,
+late starts, and unsynchronized tracks.
 Use the shared **Session timeline** to scrub, play, or seek all following
 archive tiles. A linked live tile keeps presenting its newest frame and
 reports skew against the timeline when its robot/camera identity and ROS or
