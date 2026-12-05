@@ -196,6 +196,54 @@ class DeviceMatrixTests(unittest.TestCase):
                 path = path.resolve()
                 self.assertEqual(inputs.get(str(path)), fingerprint(path))
 
+    def test_timing_matrix_rejects_malformed_startup_ddgi_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            exe = root / "renderer"
+            exe.write_bytes(b"fixture")
+            scene, _, _ = write_external_scene(root, ".gltf")
+
+            def invoke(command, log, **_):
+                self.assertEqual(command, ["vulkaninfo", "--text", "--show-formats"])
+                log.write_text(GPU, encoding="utf-8")
+                return {"status": "passed", "log": str(log)}
+
+            args = SimpleNamespace(output=root / "output", mode="timing", build_dir=root, exe=exe,
+                                   configuration="Release", scene=scene, timeout=1,
+                                   vulkaninfo="vulkaninfo", select_device=None, device=None,
+                                   warmup=1, samples=1, repeats=1, width=160, height=120)
+            malformed = dict(TELEMETRY, validationEnabled=False, ddgi=None)
+            escaped, exit_code = None, None
+            with patch.multiple(matrix, invoke=invoke,
+                                probe_renderer=lambda *_: ({"status": "passed"}, malformed),
+                                environment_for_run=lambda: {}), patch.object(matrix, "run_timing") as timing:
+                try:
+                    exit_code = matrix.run_matrix(args)
+                except (TypeError, AttributeError) as error:
+                    # Preserve the legacy exception only long enough to inspect
+                    # its durable receipt, which must never claim a pass.
+                    escaped = error
+            report = json.loads((args.output / "matrix.json").read_bytes())
+            self.assertEqual(report["status"], "failed", "Malformed startup telemetry produced a passing matrix receipt")
+            self.assertIn("DDGI support or activity", report["failure"])
+            self.assertIsNone(escaped, f"The matrix did not handle malformed startup telemetry: {escaped}")
+            self.assertEqual(exit_code, 1)
+            timing.assert_not_called()
+
+            reason = "DDGI fallback: Ray surface buffers exceed current memory heap headroom"
+            limited = dict(malformed, ddgi={"enabled": True, "supported": True, "active": False, "status": reason,
+                                            "updatedProbes": 0, "tracedRays": 0, "updateFrame": 0,
+                                            "asyncSubmittedUpdates": 0, "asyncPublishedUpdates": 0})
+            args.output = root / "limited"
+            with patch.multiple(matrix, invoke=invoke,
+                                probe_renderer=lambda *_: ({"status": "passed"}, limited),
+                                environment_for_run=lambda: {}), patch.object(matrix, "run_timing") as timing:
+                self.assertEqual(matrix.run_matrix(args), 2)
+            report = json.loads((args.output / "matrix.json").read_bytes())
+            self.assertEqual(report["status"], "unsupported")
+            self.assertEqual(report["phases"]["release-timing"]["reason"], reason)
+            timing.assert_not_called()
+
     def test_matrix_rejects_registered_shader_different_from_initial_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

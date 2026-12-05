@@ -429,6 +429,38 @@ TEST_F(RayShadowSurfaceGpu, EmptySceneRetiresSurfaceGenerationsAndReloads) {
   verifyUnloadAndReload(true);
 }
 
+TEST_F(RayShadowSurfaceGpu, AdaptiveBudgetUsesLiveHeapBudgetWhenAvailable) {
+  // Two minimum-size buffers fit the fixed cap. The triangle's surface
+  // attributes do not, so admission depends on the selected budget policy.
+  constexpr uint64_t fixedBytes = 32;
+  manager->settings().mode = RayShadowMode::Hard;
+  manager->requestSurfaceScene(true, fixedBytes, false);
+  ASSERT_NO_THROW(build(0));
+  ASSERT_TRUE(manager->active());
+  ASSERT_FALSE(manager->surfaceBindings(0));
+  EXPECT_NE(manager->surfaceUnsupportedReason().find("configured surface budget"),
+            std::string::npos);
+
+  manager->requestSurfaceScene(true, fixedBytes, true);
+  ASSERT_NO_THROW(build(1));
+  ASSERT_TRUE(manager->active());
+  if (device->memoryBudgetEnabled()) {
+    EXPECT_TRUE(manager->surfaceBindings(1));
+    EXPECT_TRUE(manager->surfaceUnsupportedReason().empty());
+  } else {
+    EXPECT_FALSE(manager->surfaceBindings(1));
+    EXPECT_NE(manager->surfaceUnsupportedReason().find("configured surface budget"),
+              std::string::npos);
+  }
+
+  manager->requestSurfaceScene(true, fixedBytes, false);
+  ASSERT_NO_THROW(build(0));
+  EXPECT_TRUE(manager->active());
+  EXPECT_FALSE(manager->surfaceBindings(0));
+  EXPECT_NE(manager->surfaceUnsupportedReason().find("configured surface budget"),
+            std::string::npos);
+}
+
 TEST_F(RayShadowSurfaceGpu, ReplacementAssetInvalidatesRayHistoryWithSameArenaAndRevision) {
   assetId = container::scene::SceneAssetId::mint();
   ASSERT_NO_THROW(build(0));
