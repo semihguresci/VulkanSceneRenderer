@@ -21,11 +21,18 @@ previewable, reversible, and understandable.
 
 ## UI Framework Direction
 
-The editor should use open source libraries with permissive licenses. The user
-selected this direction on 26 October 2026, superseding the earlier Qt proposal.
-Use Dear ImGui docking and the existing GLFW and Vulkan integration for the
-application shell. The detailed component, workspace, feature coverage and
-license requirements are in [UI UX Design Guide](ui-ux-design-guide.md).
+Use Dear ImGui docking for the professional desktop editor. Its C++ controls and
+dockable panels fit a Vulkan workspace where engineers pick geometry, enter
+dimensions and monitor cameras beside the scene. Budget the entire shell,
+panels, input, accessibility and viewport integration as a full UI rewrite.
+Existing controls document behavior. All three designs were considered on that basis.
+
+The first release targets panels docked inside one application window. RmlUi
+is the alternative for a bespoke retained layout. Flutter is the alternative
+when desktop semantics, complex international text or its first-party A2UI
+renderer drive the choice. The design decision is tracked in
+[#540](https://github.com/semihguresci/VulkanSceneRenderer/issues/540).
+See the [framework rationale and validation plan](ui-ux-design-guide.md#2-permissive-library-architecture).
 
 Follow the guide's established editor patterns: top workspace tabs, a left Scene
 tree, a central viewport, a right contextual Inspector and task panels below.
@@ -37,15 +44,11 @@ tools, and Fusion contextual tool options to active tasks. Keep one shared
 selection and command history. These are proposed UI requirements; the detailed
 guide preserves each capability's implementation status.
 
-Recommended stack:
+Application components:
 
-- Dear ImGui (MIT): menus, toolbars, inspectors, virtualized tables and the
-  docking shell, using a pinned docking revision.
-- GLFW (Zlib): application windows, input, DPI and Vulkan surface integration.
+- Dear ImGui docking shell: panel layout, input, focus, DPI, menus, toolbars and inspectors.
 - Application-owned workspace state: dockable and tabbed panels, saved layouts
-  and workspace presets; floating windows require lifecycle validation.
-- Optional ImGuizmo (MIT), ImPlot (MIT) and Native File Dialog Extended (Zlib):
-  adopt for a specific need, with exact pins and packaged license notices.
+  and workspace presets inside the main window.
 - Vulkan renderer: central and secondary realtime viewports, player mode
   viewports, editor overlays, picking, gizmos, render targets, and final render
   output.
@@ -59,8 +62,8 @@ Recommended stack:
 The ownership boundaries should stay clear:
 
 ```text
-Dear ImGui and GLFW own the desktop application shell.
-ImGui docking and application workspace state own panel layout and presets.
+Dear ImGui owns panel presentation in the desktop shell.
+Application workspace state owns layout and presets.
 Vulkan owns viewport rendering.
 The viewport manager owns view instances, targets, and view configuration.
 The scene engine owns scene data.
@@ -158,9 +161,10 @@ workspace preset.
 
 ## Multi-View Window Support
 
-The editor should support multiple view windows, not only one central viewport.
-Each view should be dockable, tabbed, split, or floating through the advanced
-docking system.
+The editor should support multiple docked, tabbed or split views inside the
+main application window. Detaching a view into a separate OS window is a
+later platform-specific capability. Upstream Dear ImGui multi-viewports do
+not support Wayland. [Platform limitations](https://github.com/ocornut/imgui/wiki/Multi-Viewports)
 
 Each view window should have its own view configuration:
 
@@ -188,8 +192,8 @@ Example view layouts:
 - Current scene beside an AI proposal preview before applying changes.
 - Building model view beside a floor plan, section view, or elevation view.
 - Asset preview dock beside the main scene.
-- Final render preview floating on a second monitor while editing continues in
-  the main window.
+- On platforms validated for detachable windows, a final render preview on a
+  second monitor while editing continues in the main window.
 
 Multi-view support should be handled through a dedicated viewport manager. The
 renderer should receive explicit view descriptors instead of assuming a single
@@ -273,7 +277,18 @@ Switching to player mode should be immediate.
 
 ## AI Assistant UX
 
-AI should behave like a contextual editor assistant, not just a chat window.
+Start with a panel that answers a question about the active renderer. Replay the
+[A2UI GPU timing fixture](../tests/fixtures/a2ui/gpu-timing.jsonl) through the
+application-owned, typed Dear ImGui binding planned in
+[#543](https://github.com/semihguresci/VulkanSceneRenderer/issues/543).
+Three messages create a surface, define components with stable IDs and update
+a bound value. The sample uses synthetic numbers. A live panel must read
+timings from the renderer.
+
+To validate the fixture offline, use Python with `jsonschema >= 4.18` and a local
+[A2UI source checkout pinned to the fixture](https://github.com/a2ui-project/a2ui/tree/36725eee042da90c526f469f94246f96e16fdc35).
+From the VulkanSceneRenderer repository root, run
+`python tests/validation/a2ui_gpu_timing_fixture.py /path/to/a2ui`.
 
 Example workflow:
 
@@ -342,11 +357,11 @@ or hiding essential mode controls.
 
 ### Phase 1: Mode Foundation
 
-- Create the Dear ImGui and GLFW application shell using permissive libraries.
-- Integrate a pinned Dear ImGui docking revision and application workspace state.
+- Build the Dear ImGui shell and workspace state in one dockspace.
+- Validate the BIM, measurement and camera interaction in
+  [#542](https://github.com/semihguresci/VulkanSceneRenderer/issues/542).
 - Embed the Vulkan renderer as the central viewport.
-- Add a viewport manager that can create one or more docked/floating view
-  windows.
+- Add a viewport manager for docked views inside the main window.
 - Store per-view camera, target, render mode, and quality configuration.
 - Add explicit Editor and Player modes.
 - Add a visible mode switch.
@@ -394,7 +409,7 @@ or hiding essential mode controls.
   modes, add content, select it, inspect it, modify it, and return to player
   mode without losing context.
 - A technical user can still access renderer debugging and performance tools.
-- Users can open multiple docked or floating view windows with different
+- Users can open multiple docked views in the main window with different
   targets, cameras, render modes, overlays, and quality settings.
 - Large scenes remain manageable through hierarchy, search, organization,
   metadata, and subscene composition.

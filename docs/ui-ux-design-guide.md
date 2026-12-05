@@ -1,6 +1,6 @@
 # VulkanSceneRenderer UI UX Design Guide
 
-Version 1.1 | 28 October 2026 | Audience: designers and application contributors
+Version 1.3 | 29 November 2026 | Audience: designers and application contributors
 
 ## 1 Purpose and authority
 
@@ -8,7 +8,7 @@ Design one professional desktop application that makes the renderer's existing s
 
 This guide is the design reference for future UI work. It specifies the intended experience, component rules, feature placement and acceptance gates. It does not claim that a redesigned shell, docking, multiple views or the remaining authoring features already ship. The repository and recorded runtime validation remain authoritative for implementation status.
 
-**User requirements:** cover previously developed features and UI elements; adopt familiar designs from successful editor software; use open source libraries with permissive licenses; do not use Qt. This framework decision supersedes the earlier Qt direction in [Player and Editor UX Plan](player-editor-ux-plan.md). Preserve that plan's shared engine, Editor and Player modes, reversible commands and future view ownership model.
+The desktop redesign uses Dear ImGui docking. All three designs were evaluated as full UI rewrites with commercially usable permissive frontend dependencies. Preserve the workflows, shared engine, Editor and Player modes, reversible commands and viewport ownership described in the [Player and Editor UX Plan](player-editor-ux-plan.md).
 
 The earlier in-chat mockup was an HTML/CSS/JavaScript interaction concept for materials. It was neither a screenshot nor a replacement UI implementation. Its narrow feature coverage and simulated rendering must not become the specification for this redesign.
 
@@ -23,22 +23,19 @@ Use these status labels in design reviews:
 
 ## 2 Permissive library architecture
 
-Retain the existing C++ Vulkan application and its GLFW and Dear ImGui integration. Build the professional shell with a pinned Dear ImGui docking revision, application-owned panels and a shared command layer. Keep the renderer independent from the panel layout. A modern appearance comes from consistent components, typography, spacing, behavior and information hierarchy.
+Choose Dear ImGui docking for a desktop editor centered on a native Vulkan viewport, docked inspectors, precise numeric fields and adjacent camera views. Its immediate-mode C++ controls fit short edit, inspect and undo cycles. This is a product-fit decision. All three designs require a new shell, workspace layout, input routing, accessible controls, A2UI integration and packaging. Existing panels describe user workflows. [Decision record #540](https://github.com/semihguresci/VulkanSceneRenderer/issues/540)
 
-| Library | Role | Verified upstream license | Adoption rule |
-| --- | --- | --- | --- |
-| Dear ImGui | Main shell, docking, menus, tables, inspector and toolbars | MIT | Reuse existing integration; audit docking support before enabling it. |
-| GLFW | Windows, input, DPI and Vulkan surface integration | Zlib | Reuse the current dependency and input ownership. |
-| ImGuizmo | Optional transform gizmo implementation | MIT | Adopt only if it preserves existing picking, snapping and history contracts. |
-| ImPlot | Optional frame timing and performance plots | MIT | Use for real measurements; do not introduce decorative metrics. |
-| Native File Dialog Extended | Optional native open and save dialogs | Zlib | Return typed requests to the application; dialogs do not mutate scene state. |
-| Lucide | Optional coherent icon assets | ISC plus retained MIT notices for Feather-derived icons | Preserve the complete upstream license and inherited notices. |
+| Frontend | Fit for this editor |
+| --- | --- |
+| **Dear ImGui docking — selected** | Build the dockspace, tables, numeric editors and overlays around the native viewport. The application owns keyboard workflows, accessibility exposure and a typed A2UI binding. |
+| RmlUi | Prefer for bespoke retained-mode layouts styled in RML/RCSS. Budget the docking workspace, integration with the viewport and a project-owned A2UI binding. |
+| Flutter | Prefer when built-in semantics, complex international text and the first-party `a2ui_flutter` renderer dominate. Budget the native Vulkan texture and input bridge, docking and desktop packaging. |
 
-Licenses were checked against upstream files on 26 October 2026. Before adding a dependency, pin an exact version or commit, recheck that revision's license and transitive dependencies, record it in third-party notices and package the required notices. Do not introduce GPL, LGPL, AGPL, source-available, paid-only or proprietary UI dependencies into this stack. This constraint concerns the proposed UI stack; it does not relabel existing engine dependencies.
+Use the MIT-licensed `v1.93.0-docking` release. The repository's vcpkg overlay already pins commit `b916186e66aa3c02b72c6ca17455516512ed8049` with GLFW and Vulkan backends. Record licenses and notices for the shipped dependencies, fonts and assets. [Overlay pin](../cmake/vcpkg-overlay-ports/imgui/portfile.cmake) · [Dear ImGui license](https://github.com/ocornut/imgui/blob/v1.93.0-docking/LICENSE.txt) · [RmlUi](https://github.com/mikke89/RmlUi) · [Flutter accessibility](https://docs.flutter.dev/ui/accessibility) · [Flutter A2UI renderer](https://github.com/a2ui-project/a2ui/tree/main/dart/a2ui_flutter)
 
-Prefer application-owned small components over a large collection of unmaintained widget packages. Every optional library needs a concrete role and a fallback. Use system-installed fonts without redistributing them; a bundled font requires its own recorded redistribution license. No runtime web service is required for the shell.
+Validate the shell on Windows and Linux in one application window. Open an IFC fixture in the real Vulkan viewport, pick an occurrence, place and undo a measurement, and inspect camera textures beside it. Resize the dock, return focus to the viewport and repeat by keyboard at 100% and 150% DPI. Record focus order, text entry, picking accuracy, texture copies, frame time, input latency, cold start, memory and offline installed size. Document the tested configuration and remaining accessibility gaps. These are planned checks. [Shell workflow #542](https://github.com/semihguresci/VulkanSceneRenderer/issues/542)
 
-Upstream license sources: [Dear ImGui](https://github.com/ocornut/imgui/blob/master/LICENSE.txt), [GLFW](https://github.com/glfw/glfw/blob/master/LICENSE.md), [ImGuizmo](https://github.com/CedricGuillemet/ImGuizmo/blob/master/LICENSE), [ImPlot](https://github.com/epezent/implot/blob/master/LICENSE), [Native File Dialog Extended](https://github.com/btzy/nativefiledialog-extended/blob/master/LICENSE), [Lucide](https://github.com/lucide-icons/lucide/blob/main/LICENSE). See the official [Dear ImGui docking guide](https://github.com/ocornut/imgui/wiki/Docking) for integration details.
+Replay the shared offline A2UI 1.0 timing fixture through an application-owned binding. Map declared catalog components to Dear ImGui controls, key widget state by stable surface and component IDs and dispatch validated actions through typed editor commands. The fixture supplies synthetic timings. Validate live values against renderer measurements and exercise preview, apply and undo for a lighting edit separately. [GPU timing fixture](../tests/fixtures/a2ui/gpu-timing.jsonl) · [A2UI catalog #543](https://github.com/semihguresci/VulkanSceneRenderer/issues/543)
 
 ### Current editor validation
 
@@ -330,7 +327,7 @@ Use familiar, consistent icons with text for primary actions. An unlabeled icon 
 
 Use logical Tab and Shift Tab navigation, arrow navigation inside lists and menus, visible focus and predictable Enter and Escape behavior. Keep application shortcuts inactive while a text field or numeric editor owns the same input. Provide explicit controls for actions otherwise available only by dragging.
 
-Adopt WCAG 2.2 as a measurable design benchmark: normal text contrast at least 4.5 to 1; large text at least 3 to 1; pointer targets at least 24 by 24 logical pixels or adequate separation, with 44 by 44 targets preferred for touch-focused layouts. Native desktop accessibility still requires explicit testing. ImGui keyboard support alone does not establish screen-reader or Windows UI Automation support; plan an accessibility adapter and test it before making a compliance claim.
+Adopt WCAG 2.2 as a measurable design benchmark: normal text contrast at least 4.5 to 1; large text at least 3 to 1; pointer targets at least 24 by 24 logical pixels or adequate separation, with 44 by 44 targets preferred for touch-focused layouts. Native desktop accessibility still requires explicit testing. Test focus, screen-reader semantics and Windows UI Automation in the new shell. Record the platform integration required to expose each workflow.
 
 Sources: [W3C contrast guidance](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html), [W3C target size guidance](https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum.html), [Microsoft keyboard interactions](https://learn.microsoft.com/en-us/windows/apps/develop/input/keyboard-interactions).
 
@@ -359,12 +356,12 @@ UI requests carry stable graph, asset, selection, binding and revision identity 
 
 Large scene trees, material lists, BIM elements, relationships, properties and job results use virtualized or paged views. Cache compact presentation snapshots by relevant revision. Do not clone full glTF models, animation libraries or volume data just to draw a panel. Keep filtering and background work bounded, and make main-thread publication explicit.
 
-Floating ImGui tool windows and multiple independent Vulkan scene views are different features. Add tool-window platform support only after lifecycle and DPI tests. Add independent scene views through a Viewport Manager with stable view IDs, owned targets, per-view camera and explicit shared versus per-view settings. Both capabilities require implementation and validation; a split visual mockup proves neither.
+Dock panels in one main window. Upstream Dear ImGui multi-viewports cannot detach OS windows on Wayland. On other platforms, validate window lifetime, focus and DPI changes before enabling detachable windows. Independent scene views need a Viewport Manager with stable view IDs, owned targets, per-view cameras and explicit shared and per-view settings. [Upstream platform limitations](https://github.com/ocornut/imgui/wiki/Multi-Viewports)
 
 ## 9 Implementation sequence
 
 1. Inventory every current control and assign it a destination using this map. Record the source route, command, persistence scope and capability status.
-2. Establish permissive dependency pins, theme tokens and reusable field, row, section, status and toolbar components. Preserve existing behavior.
+2. Validate the Dear ImGui design described in section 2. Record dependency pins, theme tokens and reusable field, row, section, status and toolbar components.
 3. Add one editor dockspace with the current single Vulkan viewport, Scene, Inspector and a tabbed lower dock. Keep a temporary route to unmigrated controls.
 4. Move scene loading, hierarchy, transforms, history and save workflows first. Validate input ownership and selection synchronization.
 5. Migrate Materials, Lights, Shadows, DDGI, exposure, TAA, bloom and overlays without dropping advanced settings.
@@ -379,7 +376,7 @@ Do not combine a shell migration with a renderer rewrite. Keep forward and defer
 ## 10 Acceptance checklist
 
 - [ ] Every feature in the preservation map has a visible home, command route and tested capability state.
-- [ ] The UI dependency graph uses the approved permissive licenses, exact pins and packaged notices; no Qt dependency is introduced.
+- [ ] The Dear ImGui editor passes the section 2 workflow on the documented configurations. Its distributed dependency graph records commercially usable permissive licenses, exact pins and required notices.
 - [ ] Scene replacement, merge, rename, create, duplicate, delete, reparent, flags, transforms, undo and save retain their current behavior.
 - [ ] Both raster paths show consistent selection strokes, material appearance, transparency and shadow behavior after edits.
 - [ ] Shared material scope, animation-controlled values and texture import failure states are understandable and correct.
