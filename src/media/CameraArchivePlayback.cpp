@@ -208,6 +208,8 @@ class CameraArchivePlayback::Impl {
     // A seek to the end clears the preview, but Play still restarts the track.
     if (state_.status == Status::Ended) return 0;
     if (pausedMediaNs_) return pausedMediaNs_;
+    if (state_.status == Status::Paused && state_.availability == Availability::Gap && state_.requestedMediaNs)
+      return state_.requestedMediaNs;
     if (!state_.frame || !state_.index || !state_.index->mediaNs) return std::nullopt;
     const auto &frame = *state_.index;
     const auto start = *frame.mediaNs;

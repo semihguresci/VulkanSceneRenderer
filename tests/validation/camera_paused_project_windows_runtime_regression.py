@@ -66,6 +66,8 @@ def make_fixture(args, work):
         # the same covering intervals used by local playback, not packet gaps.
         duration = (int(frames[index + 1]["pts"]) - int(frame["pts"]) if index + 1 < len(frames)
                     else int(frame["duration"]))
+        if index == 1:
+            duration //= 2  # Leave a gap after the second indexed sample.
         assert duration > 0
         rows.append({"frameId": index + 1, "sourcePts": int(frame["pts"]),
                      "sourceTimeBase": {"numerator": base.numerator, "denominator": base.denominator},

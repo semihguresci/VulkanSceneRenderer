@@ -525,6 +525,40 @@ TEST(CameraArchivePlayback, PlayStartsAtTheRequestedMediaOrSessionTimeWithinTheF
   }
 }
 
+TEST(CameraArchivePlayback, ResumesFromAnIndependentMediaGap) {
+  if (!video::VideoDecoder::backendAvailable()) GTEST_SKIP() << "The FFmpeg backend is disabled.";
+  const auto* path = std::getenv("CONTAINER_CAMERA_SESSION_TEST_ARCHIVE");
+  if (!path || !*path) GTEST_SKIP() << "Set CONTAINER_CAMERA_SESSION_TEST_ARCHIVE to a finalized camera recording.";
+  const auto catalog = std::make_shared<const video::CameraSessionReader>(std::filesystem::u8path(path));
+  ASSERT_FALSE(catalog->tracks().empty());
+  std::optional<int64_t> cursor;
+  for (std::size_t i = 1; i < catalog->tracks()[0].frameCount; ++i) {
+    const auto previous = catalog->frame(0, i - 1);
+    const auto next = catalog->frame(0, i);
+    if (previous && next && previous->mediaEndNs && next->mediaNs && *previous->mediaEndNs < *next->mediaNs) {
+      cursor = std::max(*previous->mediaEndNs, *next->mediaNs - 100'000'000);
+      break;
+    }
+  }
+  if (!cursor) GTEST_SKIP() << "The first archive track needs a gap between indexed frames.";
+  video::CameraArchivePlayback player;
+  player.open(catalog, 0);
+  player.seekMedia(*cursor);
+  const auto saved = player.snapshot();
+  EXPECT_EQ(saved.status, video::PlaybackStatus::Paused);
+  EXPECT_EQ(saved.availability, video::CameraTimelineStatus::Gap);
+  EXPECT_EQ(saved.requestedMediaNs, cursor);
+  EXPECT_FALSE(saved.frame);
+  ASSERT_TRUE(saved.canTogglePlayback);
+
+  player.togglePlayback();
+  const auto resumed = waitForPlayback(player, [&](const auto& state) {
+    return state.frame && state.index && state.index->mediaNs && *state.index->mediaNs > *cursor;
+  });
+  ASSERT_TRUE(resumed.frame) << resumed.message;
+  EXPECT_FALSE(resumed.requestedMediaNs);
+}
+
 TEST(CameraArchivePlayback, BackwardStepFromBlankMediaEndSelectsTheLastFrame) {
   if (!video::VideoDecoder::backendAvailable()) GTEST_SKIP() << "The FFmpeg backend is disabled.";
   const auto* path = std::getenv("CONTAINER_CAMERA_SESSION_TEST_ARCHIVE");
