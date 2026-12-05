@@ -734,8 +734,11 @@ struct RendererFrontend::LiveCamerasState {
       retired.push(std::move(*it));
     }
     tiles.erase(it);
+    if (controls.pinnedTile() == id) {
+      const auto previousPin = savedPin();
+      controls.setPinnedTile(previousPin && find(*previousPin) ? previousPin : std::nullopt);
+    }
     if (evidenceTileId == id) {
-      if (controls.pinnedTile() == id) controls.restoreLayout(controls.columns(), pinBeforeEvidence);
       evidenceTileId.reset();
       pinBeforeEvidence.reset();
     }

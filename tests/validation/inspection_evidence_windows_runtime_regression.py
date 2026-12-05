@@ -864,6 +864,125 @@ def exercise_supersession(args, probe, work, fixture):
     return report
 
 
+def exercise_pin_restoration(args, probe, work, fixture):
+    """Use native Pin/Open/Remove controls without modifying player state directly."""
+    from review_project_windows_runtime_regression import verify_validation
+
+    (work / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="ascii")
+    env = {**os.environ, "VK_LAYER_SETTINGS_PATH": str(work), "VK_LOADER_DEBUG": "layer",
+           "VK_LOADER_LAYERS_DISABLE": "~implicit~"}
+    flags = ["--hidden", "--validation", "--width", "1920", "--height", "1640", "--msaa", "1",
+             "--no-taa", "--no-bloom", "--no-ddgi", "--no-ray-query", "--no-native-ray-cache",
+             "--render-technique", "deferred-raster", "--sky", "plain", "--asset-cache-dir", str(work / "cache"),
+             "--camera-position", *map(str, CAMERA), "--camera-target", "4", "1", "-2",
+             "--review-project", str(fixture.project), "--review-recovery-dir", str(work / "review-recovery")]
+    editor = CaptureEditor(probe, work / "editor", env, flags)
+    print(f"Pin restoration native PID: {editor.process.pid}; log: {editor.log}", flush=True)
+    reviewer = Reviewer(editor)
+    report = {"passed": False, "probeExecutable": str(probe), "removals": [], "failure": None}
+    error = None
+
+    def ordinary_front(document):
+        return next((tile for tile in document["cameraPlayer"]["tiles"]
+                     if (tile["robotId"], tile["cameraId"]) == FRONT_ID and not tile["evidenceOnly"]
+                     and tile["frameId"] == fixture.front.indexed_id and tile["visible"] and not tile["playing"]), None)
+
+    def exact_paused_frame(tile):
+        return (tile["frameId"], tile.get("outputPts"), tile.get("outputTimeBase"), tile["playing"]) == (
+            fixture.front.indexed_id, fixture.front.output_pts, fixture.front.time_base, False)
+
+    try:
+        first = reviewer.wait("the inspection project loaded", lambda document:
+                              Path((document.get("reviewProject") or {}).get("path", "")) == fixture.project,
+                              timeout=35)
+        report["build"], report["gpu"] = first["build"], first["gpu"]
+        if args.expected_revision:
+            require(first["build"]["revision"] == args.expected_revision,
+                    f"Expected {args.expected_revision} but captured {first['build']['revision']}")
+        reviewer.start_inspection()
+        reviewer.results(fixture.inspection)
+        reviewer.result(fixture.inspection[OUT], "available")
+        _, initial = show_frame(reviewer, fixture.front, session_time=True, label="initial-evidence")
+        reviewer.click(f"Remove:{initial['id']}")
+        reviewer.wait("initial evidence removed", lambda document:
+                      not any(tile["id"] == initial["id"] for tile in document["cameraPlayer"]["tiles"]))
+        reviewer.set_sources(True)
+        reviewer.enter("##CameraSessionPath", fixture.archive)
+        reviewer.wait("ordinary archive opened", lambda document: document["cameraPlayer"]["session"]["loaded"])
+        reviewer.set_sources(False)
+        reviewer.enter("##CameraGroupTimeNs", fixture.front.time_ns)
+        paused = reviewer.wait("ordinary front paused at its indexed frame", ordinary_front)
+        front = ordinary_front(paused)
+        require(exact_paused_frame(front), "The ordinary camera did not pause at the expected exact PTS")
+        reviewer.click(f"Pin:{front['id']}")
+        reviewer.wait("ordinary front pinned", lambda document: document["cameraPlayer"]["pinnedTile"] == front["id"])
+        report["ordinaryTile"] = front
+        report["beforeCapture"] = reviewer.capture("ordinary-pin-before-evidence",
+            {"ordinary front": (front, {fixture.front.visible_id})})
+        before_path = work / "ordinary-pin-before-evidence.vsrproject"
+        before = reviewer.save_evidence_snapshot(before_path)
+        require(before["cameraLayout"]["pinnedTile"] == front["id"], "The ordinary pin was not saved before evidence")
+        report["savedBefore"] = str(before_path)
+
+        for name, expected, session_time, label in (
+                (OUT, fixture.front, True, "mapped"), (INDEPENDENT, fixture.survey, False, "independent")):
+            reviewer.result(fixture.inspection[name], "available")
+            preview_capture, evidence = show_frame(reviewer, expected, session_time=session_time, label=label + "-preview")
+            reviewer.click(f"Remove:{evidence['id']}")
+            state = reviewer.wait(label + " evidence removed", lambda document:
+                                  not any(tile["id"] == evidence["id"] for tile in document["cameraPlayer"]["tiles"]))
+            player = state["cameraPlayer"]
+            removal = {"evidence": evidence, "previewCapture": preview_capture, "playerAfterRemove": player,
+                       "afterCapture": reviewer.capture_inspection(label + "-after-remove")}
+            report["removals"].append(removal)
+            # Record the observed failure before asserting: removal itself must
+            # complete, and a null pin is a defect rather than a loading timeout.
+            write_json(work / "pin-restoration-results.json", report)
+            require(player["pinnedTile"] == front["id"],
+                    f"Removing {label} evidence lost the original ordinary pin: expected {front['id']}, got {player['pinnedTile']}")
+            restored_state = reviewer.wait("restored ordinary pin presented its same paused frame", lambda document:
+                                           document["cameraPlayer"]["pinnedTile"] == front["id"]
+                                           and ordinary_front(document)
+                                           and exact_paused_frame(ordinary_front(document)))
+            restored = ordinary_front(restored_state)
+            removal["restoredCapture"] = reviewer.capture(label + "-restored-ordinary-pin",
+                {"ordinary front": (restored, {fixture.front.visible_id})})
+            saved_path = work / (label + "-removed-evidence.vsrproject")
+            saved = reviewer.save_evidence_snapshot(saved_path)
+            require(saved["cameraLayout"]["pinnedTile"] == front["id"]
+                    and saved["cameraLayout"] == before["cameraLayout"],
+                    "Removing temporary evidence changed the persistent ordinary camera layout")
+            removal["savedProject"] = str(saved_path)
+
+        reviewer.click(f"Remove:{front['id']}")
+        ordinary_removed = reviewer.wait("ordinary pinned camera removed", lambda document:
+                                        not any(tile["id"] == front["id"] for tile in document["cameraPlayer"]["tiles"]))
+        require(ordinary_removed["cameraPlayer"]["pinnedTile"] is None,
+                "Removing the ordinary pinned camera retained a stale pin")
+        report["ordinaryRemoval"] = ordinary_removed["cameraPlayer"]
+    except BaseException as failure:
+        error = failure
+        report["failure"] = f"{type(failure).__name__}: {failure}"
+    finally:
+        try:
+            editor.close()
+            verify_validation(editor.log)
+            report["editorExitCode"] = editor.process.returncode
+        except BaseException as failure:
+            report["cleanupFailure"] = f"{type(failure).__name__}: {failure}"
+            if error is None:
+                error = failure
+        finally:
+            if editor.process.poll() is None:
+                editor.process.kill()
+                editor.process.wait(30)
+            report["passed"] = error is None
+            write_json(work / "pin-restoration-results.json", report)
+    if error is not None:
+        raise error
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for label in ("build-dir", "output-dir", "ffmpeg", "ffprobe"):
@@ -875,8 +994,10 @@ def main():
     parser.add_argument("--fixture-only", action="store_true", help="Prepare persisted measurements and check the recorded frame bytes")
     parser.add_argument("--link-smoke", action="store_true", help="Also link and unlink a manually paused archive tile through Inspection")
     parser.add_argument("--supersession-only", action="store_true", help="Open B while A's private Restore verification remains held")
+    parser.add_argument("--pin-restoration-only", action="store_true", help="Remove mapped and independent evidence and restore the ordinary native camera pin")
     parser.add_argument("--build-only", action="store_true", help="Link the private native probe without preparing or running fixtures")
     args = parser.parse_args()
+    require(not (args.supersession_only and args.pin_restoration_only), "Select only one focused evidence regression")
     require(args.build_only or args.archive_witness or args.mediamtx,
             "Provide --archive-witness or a loopback --mediamtx executable")
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -898,7 +1019,13 @@ def main():
                 "frontFrame": vars(fixture.front), "surveyFrame": vars(fixture.survey)}
     if not args.fixture_only:
         probe = args.probe_exe or build_inspection_probe(args.build_dir, work, supersession=args.supersession_only)
-        evidence.update((exercise_supersession if args.supersession_only else exercise)(args, probe, work, fixture))
+        if args.supersession_only:
+            run = exercise_supersession
+        elif args.pin_restoration_only:
+            run = exercise_pin_restoration
+        else:
+            run = exercise
+        evidence.update(run(args, probe, work, fixture))
     require(archive_inventory(fixture.project.parent) == fixture.digests,
             "Native inspection and evidence queries changed the saved project or its sources")
     write_json(work / "results.json", evidence)
