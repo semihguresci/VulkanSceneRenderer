@@ -22,6 +22,12 @@ enum class BimFloorPlanViewportRoute {
           !depthTest && (mode == ui::GBufferViewMode::Lit || mode == ui::GBufferViewMode::Overview));
 }
 
+[[nodiscard]] constexpr bool bimFloorPlanUsesRasterSceneOverlay(
+    RenderTechniqueId technique, ui::GBufferViewMode mode, bool depthTest) {
+  return !ui::isOitDiagnosticView(mode) &&
+         !bimFloorPlanUsesPresentationOverlay(technique, mode, depthTest);
+}
+
 [[nodiscard]] constexpr BimFloorPlanViewportRoute bimFloorPlanViewportRoute(
     RenderTechniqueId technique, ui::GBufferViewMode mode, bool depthTest) {
   using Route = BimFloorPlanViewportRoute;
