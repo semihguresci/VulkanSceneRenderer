@@ -2143,7 +2143,7 @@ void RendererFrontend::locateIfcSiteMapFromViewport(glm::dvec3 project, uint32_t
   if (!ifcFederation_ || !ifcFederation_->active.workspace.site) return;
   auto& document = ifcFederation_->active;
   auto& site = *document.workspace.site;
-  if (!site.mapSelection &&
+  if (!site.mapSelection && !hasVisibleIfcTerrain() &&
       !std::ranges::any_of(site.layers, [](const auto& layer) { return layer.map.has_value(); })) return;
   // The terrain picker calls again with its original double-precision hit.
   if (objectIndex != UINT32_MAX && subs_.bimManager) {
