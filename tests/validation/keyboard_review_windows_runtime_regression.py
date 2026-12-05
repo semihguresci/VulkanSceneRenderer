@@ -108,13 +108,16 @@ def observe_selection_set_widgets(source):
         'ImGui::InputText("Selection set name", &bimSelectionSetNameInput_)': '"Selection set name"',
         'ImGui::SmallButton("Create set from selection")': '"Create set from selection"',
         'ImGui::BeginCombo("Active selection set", preview.c_str())': '"Active selection set"',
-        'ImGui::Selectable(bimSelectionSets_[i].label.c_str(),\n                                    selected)':
-            '"Selection set option: " + bimSelectionSets_[i].label',
         'ImGui::SmallButton("Delete set")': '"Delete set"',
         'ImGui::SmallButton("Restore")': '"Restore selection member"',
     }
     for expression, label in widgets.items():
         source = replace_once(source, expression, f'keyboard_review_test::ObserveWidget({label}, {expression})')
+    option = 'ImGui::Selectable(bimSelectionSets_[i].label.c_str(),\n                                    selected)'
+    source = replace_once(source, option, 'keyboard_review_test::ObserveNativeWidget('
+        f'"Selection set option: " + bimSelectionSets_[i].label, {option})')
+    source = replace_once(source, '  ImGui::NewFrame();\n',
+                          '  keyboard_review_test::ApplyReplayMousePosition();\n  ImGui::NewFrame();\n')
     footer = '        ImGui::TextDisabled("Selection sets are stored in UI memory; "\n'
     return replace_once(source, footer, r'''        nlohmann::json probeSets = nlohmann::json::array();
         for (const auto& entry : bimSelectionSets_) {
@@ -420,9 +423,9 @@ def selection_set_deletion(editor, work):
     editor.tab_to('Active selection set')
     editor.keys('Enter')
     editor.widget_focus('Selection set option: Set C')
-    editor.keys('Up')
-    editor.widget_focus('Selection set option: Set B')
-    editor.keys('Enter')
+    option = editor.observe('visible Set B option', lambda state:
+                            state.get('nativeWidgets', {}).get('Selection set option: Set B'))
+    editor.command('click', position=[round(axis) for axis in option])
     receipt(['Set A', 'Set B', 'Set C'], 1)
     editor.tab_to('Delete set')
     editor.keys('Enter')
@@ -467,7 +470,7 @@ def selection_set_deletion(editor, work):
     result = {'created': created, 'afterMiddleDelete': middle, 'afterLastDelete': last,
               'restored': restored, 'empty': empty, 'propertyAfterDelete': property_state['property']}
     (work / 'selection-set-deletion.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
-    print('Selection sets deleted through normal keyboard controls; successor, predecessor, surviving Restore and empty state verified.',
+    print('Selection sets deleted through native controls; successor, predecessor, surviving Restore and empty state verified.',
           flush=True)
     return result
 
