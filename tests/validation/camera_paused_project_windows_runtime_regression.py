@@ -563,7 +563,7 @@ def reopen_active_project(author, source, project, report, manifest):
         author.editor.wait("reopened blank gap screenshot receipt", receipt.is_file)
         assert json.loads(receipt.read_bytes())["includesUi"]
         result["cameraPlayer"]["image"] = str(image)
-    second_save = project.with_name("reopened-playing.vsrproject")
+    second_save = project.with_name(f"reopened-{project.name}")
     save(author, second_save)
     document = json.loads(second_save.read_bytes())
     saved_tile, = document["cameraLayout"]["tiles"]
