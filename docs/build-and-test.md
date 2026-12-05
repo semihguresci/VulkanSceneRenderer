@@ -438,7 +438,15 @@ upgraded DLL and compiled shader inventories with the newer ZIP.
 It also checks that obsolete FFmpeg notices and source archives from the old
 package are removed. Setup retires omitted FFmpeg files when their hashes match
 the previous package. Edited or user-created evidence in that directory survives
-uninstall if the current package did not ship it.
+uninstall when the current package omitted it. Setup embeds its FFmpeg file list
+at build time so uninstall works with a missing or restored `build-info.json`.
+Exercise those cases with scratch packages using the same Inno Setup compiler.
+
+```powershell
+python -B tests/validation/windows_dataset_ffmpeg_upgrade.py `
+  --compiler 'C:/Program Files (x86)/Inno Setup 6/ISCC.exe' `
+  --output out/ffmpeg-upgrade-smoke
+```
 
 For a robotics-preview-to-ordinary smoke upgrade, add
 `--expect-modified-preview-preservation`. The harness edits installed preview

@@ -23,6 +23,21 @@
 #endsub
 #for {PreviewPathIndex = 0; PreviewPathIndex < DimOf(RoboticsPreviewPaths); PreviewPathIndex++} CollectPreviewPath
 
+; Embed the staged file names so uninstall can identify the current FFmpeg payload.
+#define FfmpegEvidenceInstallPath "third_party_licenses\ffmpeg"
+#define FfmpegEvidenceMask AddBackslash(StageDirectory) + FfmpegEvidenceInstallPath + "\*"
+#define public StagedFfmpegEvidenceNames "|"
+#define public EvidenceFindHandle
+#define EvidenceFindResult
+#sub CollectFfmpegEvidence
+  #define EvidenceName FindGetFileName(EvidenceFindHandle)
+  #expr StagedFfmpegEvidenceNames = StagedFfmpegEvidenceNames + LowerCase(EvidenceName) + "|"
+#endsub
+#for {EvidenceFindHandle = EvidenceFindResult = FindFirst(FfmpegEvidenceMask, faReadOnly | faHidden | faSysFile); EvidenceFindResult; EvidenceFindResult = FindNext(EvidenceFindHandle)} CollectFfmpegEvidence
+#if EvidenceFindHandle
+  #expr FindClose(EvidenceFindHandle)
+#endif
+
 #if FileExists(AddBackslash(StageDirectory) + "vulkan-1.dll")
   #define StagedAppLocalVulkan "True"
 #else
@@ -77,6 +92,7 @@ const
   IncomingHasAppLocalVulkan = {#StagedAppLocalVulkan};
   PreviewPaths = '{#KnownPreviewPaths}';
   IncomingPreviewPaths = '{#StagedPreviewPaths}';
+  IncomingFfmpegEvidenceNames = '{#StringChange(StagedFfmpegEvidenceNames, "'", "''")}';
 
 type
   TRuntimeHash = record
@@ -632,24 +648,21 @@ end;
 procedure PreserveOmittedFfmpegFiles;
 var
   Target, Directory, Name: String;
-  CurrentRuntime: TRuntimeHashes;
   Entry: TFindRec;
   Paths: TArrayOfString;
   I: Integer;
 begin
   Target := RemoveBackslashUnlessRoot(ExpandFileName(ExpandConstant('{app}')));
-  Directory := AddBackslash(Target) + 'third_party_licenses\ffmpeg';
+  Directory := AddBackslash(Target) + '{#FfmpegEvidenceInstallPath}';
   if not DirExists(Directory) then Exit;
   if not PlainDirectoryTree(Directory) then
     RaiseException('Could not protect retained FFmpeg redistribution files in: ' + Directory);
-  if not ReadRuntimeHashes(AddBackslash(Target) + 'build-info.json', CurrentRuntime) then
-    SetArrayLength(CurrentRuntime, 0);
   if FindFirst(AddBackslash(Directory) + '*', Entry) then
   try
     repeat
       Name := Lowercase(Entry.Name);
       if ((Entry.Attributes and DirectoryAttribute) = 0) and FfmpegEvidenceBasename(Name) and
-          (RuntimeIndex(CurrentRuntime, FfmpegEvidenceDirectory + Name) < 0) then
+          (Pos('|' + Name + '|', IncomingFfmpegEvidenceNames) = 0) then
       begin
         I := GetArrayLength(Paths);
         SetArrayLength(Paths, I + 1);
