@@ -787,7 +787,8 @@ struct RendererFrontend::LiveCamerasState {
   void requestEvidencePlayback(const util::ReviewInspectionEvidence& link, const CameraAsset& asset) {
     const bool sameQueued = queuedEvidence && queuedEvidence->link == link && queuedEvidence->asset == asset;
     const bool sameActive = !queuedEvidence && pendingEvidence && pendingEvidence->link == link &&
-        pendingEvidence->verifying->original == asset;
+        pendingEvidence->verifying->original == asset &&
+        !pendingEvidence->verifying->worker.get_stop_token().stop_requested();
     if (sameQueued || sameActive) return;
     queuedEvidence = EvidencePlaybackRequest{link, asset};
     if (pendingEvidence) pendingEvidence->verifying->worker.request_stop();
@@ -798,14 +799,28 @@ struct RendererFrontend::LiveCamerasState {
     if (retiringEvidence && retiringEvidence->finished.load(std::memory_order_acquire)) {
       retiringEvidence.reset();
     }
-    if (queuedEvidence) {
-      // Keep at most one cancelled verifier alongside the newest one. If both
-      // are still busy, coalesce additional clicks into the single queued request.
-      if (pendingEvidence && !pendingEvidence->verifying->finished.load(std::memory_order_acquire)) {
-        if (retiringEvidence) return;
-        retiringEvidence = std::move(pendingEvidence->verifying);
+    if (queuedEvidence && !renderer.isReviewInspectionCameraEvidenceCurrent(queuedEvidence->link)) {
+      queuedEvidence.reset();
+      message = "The inspection recording link changed.";
+    }
+    if (pendingEvidence) {
+      auto& verifier = *pendingEvidence->verifying;
+      const auto stop = verifier.worker.get_stop_token();
+      if (!stop.stop_requested() && !renderer.isReviewInspectionCameraEvidenceCurrent(pendingEvidence->link)) {
+        verifier.worker.request_stop();
+        message = "The inspection recording link changed.";
       }
-      pendingEvidence.reset();
+      if (stop.stop_requested()) {
+        // Keep at most one cancelled verifier in retirement. A stopped request
+        // cannot publish even if the same recording is linked again.
+        if (!verifier.finished.load(std::memory_order_acquire)) {
+          if (retiringEvidence) return;
+          retiringEvidence = std::move(pendingEvidence->verifying);
+        }
+        pendingEvidence.reset();
+      }
+    }
+    if (queuedEvidence) {
       auto request = std::exchange(queuedEvidence, std::nullopt);
       const auto* asset = renderer.findReviewCameraAsset(request->asset.id);
       if (!asset || *asset != request->asset) {

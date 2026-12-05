@@ -1533,6 +1533,7 @@ private:
   [[nodiscard]] std::vector<ui::ReviewInspectionCameraCandidate> reviewInspectionCameraEvidenceCandidates() const;
   [[nodiscard]] ui::ReviewInspectionCameraEvidence queryReviewInspectionCameraEvidence(
       const util::ReviewInspectionEvidence&);
+  [[nodiscard]] bool isReviewInspectionCameraEvidenceCurrent(const util::ReviewInspectionEvidence&) const;
   void openReviewInspectionCameraEvidence(const util::ReviewInspectionEvidence&);
   [[nodiscard]] const util::ReviewSceneAsset* findReviewCameraAsset(std::string_view id) const;
   void putReviewCameraAsset(util::ReviewSceneAsset asset);

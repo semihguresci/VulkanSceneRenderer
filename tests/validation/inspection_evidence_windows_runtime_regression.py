@@ -51,11 +51,13 @@ SUPERSESSION_GATE = r'''
 #include <fstream>
 #include <thread>
 namespace inspection_evidence_supersession_test {
+thread_local bool heldRestore{};
 void holdFirstRestore() {
   const auto* directory = std::getenv("CONTAINER_TEST_EVIDENCE_RESTORE_GATE_DIR");
   if (!directory || !*directory) return;
   static std::atomic_flag claimed = ATOMIC_FLAG_INIT;
   if (claimed.test_and_set()) return;
+  heldRestore = true;
   const std::filesystem::path root(directory);
   {
     std::ofstream out(root / "entered.tmp", std::ios::binary);
@@ -74,6 +76,15 @@ void holdFirstRestore() {
     out << "{\"released\":" << (released ? "true" : "false") << "}\n";
   }
   std::filesystem::rename(root / "exited.tmp", root / "exited.json");
+}
+void completedFirstRestore() {
+  if (!heldRestore) return;
+  const std::filesystem::path root(std::getenv("CONTAINER_TEST_EVIDENCE_RESTORE_GATE_DIR"));
+  {
+    std::ofstream out(root / "completed.tmp", std::ios::binary);
+    out << "{\"phase\":\"restore-complete\"}\n";
+  }
+  std::filesystem::rename(root / "completed.tmp", root / "completed.json");
 }
 }
 '''
@@ -376,6 +387,7 @@ def build_inspection_probe(build, work, *, supersession=False):
         for expression, label in [
             ('ImGui::BeginMenu("View")', "View menu"),
             ('ImGui::MenuItem(kAssistantSurfacesWindow, nullptr, assistantSurfacesVisible_)', PANEL),
+            ('ImGui::MenuItem("Camera player", nullptr, liveCamerasVisible_)', "Camera player"),
             ('ImGui::BeginMenu("File")', "File menu"),
             ('ImGui::MenuItem("Save Project As…", nullptr, false, canSaveProject)', "Save Project As menu"),
             ('ImGui::InputText("##ReviewProjectFilePath", &reviewProjectFilePathInput_)', "Review project path"),
@@ -417,6 +429,10 @@ def build_inspection_probe(build, work, *, supersession=False):
         code = replace_once(code, "      if (intent == Mode::Restore) {",
                             "      if (intent == Mode::Restore) {\n"
                             "        inspection_evidence_supersession_test::holdFirstRestore();")
+        # The first store belongs to MediaLoad; the later store is EvidenceVerification.
+        prefix, suffix = code.split("    finished.store(true, std::memory_order_release);", 1)
+        code = prefix + "    inspection_evidence_supersession_test::completedFirstRestore();\n" \
+            "    finished.store(true, std::memory_order_release);" + suffix
         sources.append((frontend, code,
                         "src/CMakeFiles/VulkanSceneRenderer_renderer.dir/renderer/core/RendererFrontendLiveCameras.cpp.obj"))
     probe = camera_probe(build, work, keyboard_probe=keyboard, gui_probe=gui, extra_sources=sources)
@@ -983,6 +999,163 @@ def exercise_pin_restoration(args, probe, work, fixture):
     return report
 
 
+def exercise_pending_unlink(args, probe, work, fixture):
+    """Unlink an observation while its private Restore worker is still held."""
+    from camera_project_switch_responsiveness_windows_runtime_regression import await_value, read_complete
+    from review_project_windows_runtime_regression import verify_validation
+
+    gate = work / "restore-gate"
+    gate.mkdir()
+    (work / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="ascii")
+    env = {**os.environ, "CONTAINER_TEST_EVIDENCE_RESTORE_GATE_DIR": str(gate),
+           "VK_LAYER_SETTINGS_PATH": str(work), "VK_LOADER_DEBUG": "layer", "VK_LOADER_LAYERS_DISABLE": "~implicit~"}
+    flags = ["--hidden", "--validation", "--width", "1920", "--height", "1640", "--msaa", "1",
+             "--no-taa", "--no-bloom", "--no-ddgi", "--no-ray-query", "--no-native-ray-cache",
+             "--render-technique", "deferred-raster", "--sky", "plain", "--asset-cache-dir", str(work / "cache"),
+             "--camera-position", *map(str, CAMERA), "--camera-target", "4", "1", "-2",
+             "--review-project", str(fixture.project),
+             "--review-recovery-dir", str(work / "review-recovery")]
+    editor = CaptureEditor(probe, work / "editor", env, flags)
+    print(f"Pending unlink native PID: {editor.process.pid}; log: {editor.log}", flush=True)
+    reviewer = Reviewer(editor)
+    report = {"passed": False, "probeExecutable": str(probe), "postRelease": [], "failure": None}
+    error = None
+
+    def ordinary_front(document):
+        return next((tile for tile in document["cameraPlayer"]["tiles"]
+                     if (tile["robotId"], tile["cameraId"]) == FRONT_ID and not tile["evidenceOnly"]
+                     and tile["frameId"] == fixture.front.indexed_id and tile.get("outputPts") == fixture.front.output_pts
+                     and tile.get("outputTimeBase") == fixture.front.time_base and tile["visible"] and not tile["playing"]), None)
+
+    def held():
+        require((gate / "entered.json").is_file() and not (gate / "exited.json").exists()
+                and not (gate / "release").exists(), "The unlinked evidence Restore worker was not still held")
+
+    try:
+        first = reviewer.wait("saved inspection project", lambda document:
+                              (document.get("reviewProject") or {}).get("path") == str(fixture.project), timeout=35)
+        report["build"], report["gpu"] = first["build"], first["gpu"]
+        if args.expected_revision:
+            require(first["build"]["revision"] == args.expected_revision, first["build"])
+        reviewer.start_inspection()
+        reviewer.results(fixture.inspection)
+        reviewer.click("View menu")
+        reviewer.click("Camera player")
+        editor.wait("the ordinary Camera player panel", lambda: reviewer.ui().get("cameraPanelVisible"))
+        _, height = reviewer.ui()["nativeClientSize"]
+        editor.keyboard("camera-layout", position=[24, 40], size=[830, height - 90])
+        reviewer.set_sources(True)
+        reviewer.enter("##CameraSessionPath", fixture.archive)
+        reviewer.wait("ordinary archive opened through Sources", lambda document:
+                      document["cameraPlayer"]["session"]["loaded"])
+        reviewer.set_sources(False)
+        reviewer.enter("##CameraGroupTimeNs", fixture.front.time_ns)
+        paused = reviewer.wait("ordinary front paused before evidence", ordinary_front)
+        front = ordinary_front(paused)
+        reviewer.click(f"Pin:{front['id']}")
+        pinned = reviewer.wait("ordinary camera pinned before evidence", lambda document:
+                               document["cameraPlayer"]["pinnedTile"] == front["id"] and ordinary_front(document))
+        original_ids = {tile["id"] for tile in pinned["cameraPlayer"]["tiles"]}
+        report["ordinaryBefore"] = pinned["cameraPlayer"]
+        report["beforeCapture"] = reviewer.capture("ordinary-pin-before-pending-unlink",
+            {"ordinary front": (front, {fixture.front.visible_id})})
+        verify_detail(reviewer.result(fixture.inspection[OUT], "available"), fixture, OUT)
+        reviewer.click("Open recorded frame")
+        report["entered"] = await_value(editor, "pending evidence Restore gate", lambda: read_complete(gate / "entered.json"),
+                                        time.monotonic() + 20)
+        held()
+        reviewer.click("Unlink recording")
+
+        def unlinked():
+            detail = (reviewer.ui().get("inspection") or {}).get("detail")
+            return detail if detail and detail["id"] == fixture.inspection[OUT]["id"] \
+                and detail["link"] is None and detail["camera"] is None else None
+
+        report["unlinkedDetail"] = editor.wait("the actual Unlink action removed the relation and camera detail", unlinked)
+        held()
+        require("Open recorded frame" not in reviewer.ui()["nativeWidgets"], "Unlinked evidence still offered Open")
+        report["heldCapture"] = reviewer.capture_inspection("unlinked-while-restore-held")
+        held()
+        (gate / "release").touch()
+        report["exited"] = await_value(editor, "the unlinked Restore gate exited", lambda: read_complete(gate / "exited.json"),
+                                       time.monotonic() + 20)
+        require(report["exited"]["released"], report["exited"])
+        # Old probes can still prove red by presenting exact stale evidence.
+        # A passing run requires the verifier's completion receipt first, so
+        # opening the later independent observation cannot mask slow work.
+        completion_deadline = time.monotonic() + 20
+        completed_observations = 0
+        previous_frame = None
+        while completed_observations < 12:
+            advanced = editor.keyboard("wait", frames=4)
+            require(previous_frame is None or advanced["frame"] > previous_frame, "Native UI frames stopped after unlink")
+            previous_frame = advanced["frame"]
+            state = reviewer.observe()
+            player = state["cameraPlayer"]
+            report["postRelease"].append({"uiFrame": previous_frame, "player": player})
+            stale = [tile for tile in player["tiles"] if tile["evidenceOnly"]]
+            if stale:
+                def exact_stale(document):
+                    return next((tile for tile in document["cameraPlayer"]["tiles"] if tile["evidenceOnly"]
+                                 and (tile["robotId"], tile["cameraId"], tile["frameId"], tile.get("outputPts"),
+                                      tile.get("outputTimeBase"), tile.get("evidenceTimeNs")) ==
+                                 (*fixture.front.camera, fixture.front.indexed_id, fixture.front.output_pts,
+                                  fixture.front.time_base, fixture.front.time_ns) and tile["visible"]), None)
+                witnessed = reviewer.wait("unlinked OUT's stale exact frame was presented", exact_stale, timeout=15)
+                tile = exact_stale(witnessed)
+                report["staleEvidence"] = tile
+                report["staleCapture"] = reviewer.capture("unlinked-evidence-published-after-release",
+                    {"unlinked OUT": (tile, {fixture.front.visible_id})})
+                write_json(work / "pending-unlink-results.json", report)
+                raise AssertionError("Unlinked pending OUT evidence published its exact recorded frame after Restore completed")
+            require({tile["id"] for tile in player["tiles"]} == original_ids
+                    and player["pinnedTile"] == front["id"] and ordinary_front(state),
+                    "Invalidating pending evidence changed the original paused camera tiles or pin")
+            completed = read_complete(gate / "completed.json")
+            if completed:
+                require(completed["phase"] == "restore-complete", completed)
+                report["completed"] = completed
+                completed_observations += 1
+            else:
+                require(time.monotonic() < completion_deadline, "The gated Restore verifier did not report completion")
+            time.sleep(.1)
+        report["afterCapture"] = reviewer.capture("ordinary-pin-after-pending-unlink",
+            {"ordinary front": (ordinary_front(state), {fixture.front.visible_id})})
+        reviewer.result(fixture.inspection[INDEPENDENT], "available")
+        report["independentCapture"], evidence = show_frame(reviewer, fixture.survey, session_time=False,
+                                                            label="independent-after-pending-unlink")
+        report["laterIndependentEvidence"] = evidence
+        reviewer.click(f"Remove:{evidence['id']}")
+        reviewer.wait("later independent evidence removed and original camera restored", lambda document:
+                      not any(tile["evidenceOnly"] for tile in document["cameraPlayer"]["tiles"])
+                      and document["cameraPlayer"]["pinnedTile"] == front["id"] and ordinary_front(document))
+    except BaseException as failure:
+        error = failure
+        report["failure"] = f"{type(failure).__name__}: {failure}"
+    finally:
+        (gate / "release").touch(exist_ok=True)
+        try:
+            if (gate / "entered.json").exists():
+                report["exited"] = await_value(editor, "safe pending evidence release", lambda: read_complete(gate / "exited.json"),
+                                               time.monotonic() + 20)
+            editor.close()
+            verify_validation(editor.log)
+            report["editorExitCode"] = editor.process.returncode
+        except BaseException as failure:
+            report["cleanupFailure"] = f"{type(failure).__name__}: {failure}"
+            if error is None:
+                error = failure
+        finally:
+            if editor.process.poll() is None:
+                editor.process.kill()
+                editor.process.wait(30)
+            report["passed"] = error is None
+            write_json(work / "pending-unlink-results.json", report)
+    if error is not None:
+        raise error
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for label in ("build-dir", "output-dir", "ffmpeg", "ffprobe"):
@@ -995,9 +1168,11 @@ def main():
     parser.add_argument("--link-smoke", action="store_true", help="Also link and unlink a manually paused archive tile through Inspection")
     parser.add_argument("--supersession-only", action="store_true", help="Open B while A's private Restore verification remains held")
     parser.add_argument("--pin-restoration-only", action="store_true", help="Remove mapped and independent evidence and restore the ordinary native camera pin")
+    parser.add_argument("--pending-unlink-only", action="store_true", help="Unlink OUT while its private Restore worker is held and reject later stale evidence")
     parser.add_argument("--build-only", action="store_true", help="Link the private native probe without preparing or running fixtures")
     args = parser.parse_args()
-    require(not (args.supersession_only and args.pin_restoration_only), "Select only one focused evidence regression")
+    require(sum((args.supersession_only, args.pin_restoration_only, args.pending_unlink_only)) <= 1,
+            "Select only one focused evidence regression")
     require(args.build_only or args.archive_witness or args.mediamtx,
             "Provide --archive-witness or a loopback --mediamtx executable")
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1010,19 +1185,24 @@ def main():
     work = Path(mkdtemp(prefix="inspection-evidence-", dir=args.output_dir.resolve()))
     print(f"Native inspection evidence {work}", flush=True)
     if args.build_only:
-        probe = args.probe_exe or build_inspection_probe(args.build_dir, work, supersession=args.supersession_only)
-        write_json(work / "probe.json", {"executable": str(probe), "supersession": args.supersession_only})
+        gated = args.supersession_only or args.pending_unlink_only
+        probe = args.probe_exe or build_inspection_probe(args.build_dir, work, supersession=gated)
+        write_json(work / "probe.json", {"executable": str(probe), "supersession": args.supersession_only,
+                                        "pendingUnlink": args.pending_unlink_only})
         return
     fixture = make_fixture(args, work)
     evidence = {"project": str(fixture.project), "projectFingerprint": fingerprint(fixture.project),
                 "recordingRevision": fixture.evidence[OUT]["revision"], "recordingGap": fixture.gap,
                 "frontFrame": vars(fixture.front), "surveyFrame": vars(fixture.survey)}
     if not args.fixture_only:
-        probe = args.probe_exe or build_inspection_probe(args.build_dir, work, supersession=args.supersession_only)
+        probe = args.probe_exe or build_inspection_probe(args.build_dir, work,
+                                                      supersession=args.supersession_only or args.pending_unlink_only)
         if args.supersession_only:
             run = exercise_supersession
         elif args.pin_restoration_only:
             run = exercise_pin_restoration
+        elif args.pending_unlink_only:
+            run = exercise_pending_unlink
         else:
             run = exercise
         evidence.update(run(args, probe, work, fixture))
