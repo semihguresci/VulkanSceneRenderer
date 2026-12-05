@@ -1522,7 +1522,7 @@ private:
   void retireReviewSceneObjectResources();
   void appendReviewSceneObjectTelemetry(nlohmann::json&) const;
   void restoreReviewSceneObjects(const util::ReviewSceneObjects&);
-  void captureReviewSceneObjects(util::ReviewProject&) const;
+  void captureReviewSceneObjects(util::ReviewProject&, bool samplePlayingPosition) const;
   void captureReviewCameraLayout(util::ReviewProject&, bool requireReady) const;
   void restoreReviewCameraLayout(const util::ReviewProject&);
   [[nodiscard]] bool hasReviewCameraLayout() const;

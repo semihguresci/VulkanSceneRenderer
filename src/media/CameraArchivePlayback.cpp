@@ -197,10 +197,12 @@ class CameraArchivePlayback::Impl {
     changed_.notify_all();
   }
 
-  CameraArchivePlaybackSnapshot snapshot() const {
+  CameraArchivePlaybackSnapshot snapshot(bool samplePlayingPosition) const {
     const std::lock_guard lock(mutex_);
     auto snapshot = state_;
-    snapshot.pausedMediaNs = pausedMediaNs_;
+    snapshot.playbackMediaNs = pausedMediaNs_;
+    if (samplePlayingPosition && clock_)
+      snapshot.playbackMediaNs = std::min(clock_->time(), *catalog_->tracks()[track_].mediaEndNs);
     snapshot.canTogglePlayback = available() && (clock_.has_value() || playbackStart().has_value());
     return snapshot;
   }
@@ -397,6 +399,8 @@ void CameraArchivePlayback::stepForward() { impl_->step(false); }
 void CameraArchivePlayback::togglePlayback() { impl_->toggle(); }
 void CameraArchivePlayback::setSpeed(double speed) { impl_->setSpeed(speed); }
 void CameraArchivePlayback::close() { impl_->close(); }
-CameraArchivePlaybackSnapshot CameraArchivePlayback::snapshot() const { return impl_->snapshot(); }
+CameraArchivePlaybackSnapshot CameraArchivePlayback::snapshot(bool samplePlayingPosition) const {
+  return impl_->snapshot(samplePlayingPosition);
+}
 
 } // namespace container::video
