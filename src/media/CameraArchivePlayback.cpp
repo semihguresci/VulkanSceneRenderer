@@ -85,7 +85,7 @@ class CameraArchivePlayback::Impl {
     changed_.notify_all();
   }
 
-  void seekTime(int64_t time, bool session, bool follow) {
+  void seekTime(int64_t time, bool session, bool follow, bool holdLastFrameAtEnd = false) {
     const std::lock_guard lock(mutex_);
     if (!available()) return;
     const auto target = session ? catalog_->at(track_, time) : catalog_->atMedia(track_, time);
@@ -96,7 +96,11 @@ class CameraArchivePlayback::Impl {
     clock_.reset();
     pausedMediaNs_.reset();
     const auto availability = !session && target.frame ? independentAvailability(*target.frame) : target.status;
-    if (!target.frame) {
+    if (holdLastFrameAtEnd && !session && availability == Availability::Ended &&
+        catalog_->tracks()[track_].mediaEndNs == time) {
+      advanceRevision(true);
+      holdMediaEnd();
+    } else if (!target.frame) {
       if (state_.frame || desired_ || state_.availability != availability || state_.status == Status::Opening) {
         advanceRevision(true);
         state_.frame.reset();
@@ -164,10 +168,15 @@ class CameraArchivePlayback::Impl {
     const std::lock_guard lock(mutex_);
     if (!available()) return;
     if (clock_) {
-      pausedMediaNs_ = clock_->time();
+      const auto now = clock_->time();
       clock_.reset();
       advanceRevision(true);
-      state_.status = Status::Paused;
+      if (now >= *catalog_->tracks()[track_].mediaEndNs) {
+        holdMediaEnd();
+      } else {
+        pausedMediaNs_ = now;
+        state_.status = Status::Paused;
+      }
       changed_.notify_all();
       return;
     }
@@ -201,8 +210,11 @@ class CameraArchivePlayback::Impl {
     const std::lock_guard lock(mutex_);
     auto snapshot = state_;
     snapshot.playbackMediaNs = pausedMediaNs_;
-    if (samplePlayingPosition && clock_)
-      snapshot.playbackMediaNs = std::min(clock_->time(), *catalog_->tracks()[track_].mediaEndNs);
+    if (samplePlayingPosition && clock_) {
+      const auto end = *catalog_->tracks()[track_].mediaEndNs;
+      snapshot.playbackMediaNs = std::min(clock_->time(), end);
+      if (*snapshot.playbackMediaNs == end) snapshot.status = Status::Ended;
+    }
     snapshot.canTogglePlayback = available() && (clock_.has_value() || playbackStart().has_value());
     return snapshot;
   }
@@ -276,6 +288,21 @@ class CameraArchivePlayback::Impl {
     changed_.notify_all();
   }
 
+  void holdMediaEnd() {
+    const auto& track = catalog_->tracks()[track_];
+    pausedMediaNs_ = track.mediaEndNs;
+    state_.requestedMediaNs.reset();
+    state_.availability = Availability::Ended;
+    state_.status = Status::Ended;
+    state_.message.clear();
+    const auto last = track.frameCount ? catalog_->frame(track_, track.frameCount - 1) : std::nullopt;
+    if (last && (!state_.frame || !sameFrame(state_.index, last))) {
+      state_.frame.reset();
+      state_.index.reset();
+      enqueue(*last, Status::Ended, Availability::Ended);
+    }
+  }
+
   // Called with the mutex held but performs no I/O. The media clock skips
   // superseded frames if this tile takes longer to decode than its neighbors.
   std::chrono::milliseconds schedule() {
@@ -283,8 +310,7 @@ class CameraArchivePlayback::Impl {
     const auto target = catalog_->atMedia(track_, now);
     if (target.status == Availability::Ended) {
       clock_.reset();
-      state_.availability = Availability::Ended;
-      state_.status = Status::Ended;
+      holdMediaEnd();
       return 0ms;
     }
     if (!target.frame) {
@@ -350,7 +376,8 @@ class CameraArchivePlayback::Impl {
         state_.index = work.frame;
         state_.availability = work.availability;
         state_.frameSerial = ++lastFrameSerial_;
-        state_.status = late ? Status::Seeking : clock_ ? Status::Playing : Status::Paused;
+        if (work.availability != Availability::Ended)
+          state_.status = late ? Status::Seeking : clock_ ? Status::Playing : Status::Paused;
         state_.message.clear();
       } catch (const std::exception& error) {
         const std::lock_guard lock(mutex_);
@@ -386,7 +413,9 @@ void CameraArchivePlayback::open(std::shared_ptr<const CameraSessionReader> cata
 }
 void CameraArchivePlayback::seek(int64_t sessionNanoseconds) { impl_->seekTime(sessionNanoseconds, true, false); }
 void CameraArchivePlayback::follow(int64_t sessionNanoseconds) { impl_->seekTime(sessionNanoseconds, true, true); }
-void CameraArchivePlayback::seekMedia(int64_t mediaNanoseconds) { impl_->seekTime(mediaNanoseconds, false, false); }
+void CameraArchivePlayback::seekMedia(int64_t mediaNanoseconds, bool holdLastFrameAtEnd) {
+  impl_->seekTime(mediaNanoseconds, false, false, holdLastFrameAtEnd);
+}
 void CameraArchivePlayback::seekFrame(std::size_t index) { impl_->seekFrame(index); }
 void CameraArchivePlayback::stepBackward() { impl_->step(true); }
 void CameraArchivePlayback::stepForward() { impl_->step(false); }

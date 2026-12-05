@@ -42,6 +42,7 @@ constexpr uint32_t kSceneObjectsVersion = 10;
 constexpr uint32_t kSceneAttachmentsVersion = 11;
 constexpr uint32_t kCameraProjectsVersion = 12;
 constexpr uint32_t kInspectionEvidenceVersion = 13;
+constexpr uint32_t kArchiveEndVersion = 14;
 constexpr size_t kMaxProjectBytes = 32 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxSources = 1024;
@@ -402,7 +403,11 @@ Json WriteSceneObjects(const ReviewSceneObjects &objects, const fs::path &direct
   return {{"assets", std::move(assets)}, {"nodes", std::move(nodes)}};
 }
 
-ReviewCameraLayout ReadCameraLayout(const Json &value) {
+bool HasHeldArchiveEnd(const ReviewCameraLayout &layout) {
+  return std::ranges::any_of(layout.tiles, &ReviewCameraTile::holdLastFrameAtEnd);
+}
+
+ReviewCameraLayout ReadCameraLayout(const Json &value, uint32_t version) {
   Fields(value, 8, "camera layout");
   if (value.at("capturePolicy") != "operatorUi") Invalid("unknown camera layout capture policy");
   const auto &tiles = value.at("tiles");
@@ -418,7 +423,8 @@ ReviewCameraLayout ReadCameraLayout(const Json &value) {
   };
   layout.tiles.reserve(tiles.size());
   for (const auto &tile : tiles) {
-    Fields(tile, 8, "camera tile");
+    const bool hasEndHold = version >= kArchiveEndVersion && tile.contains("holdLastFrameAtEnd");
+    Fields(tile, hasEndHold ? 9 : 8, "camera tile");
     const auto &recording = tile.at("asset");
     layout.tiles.push_back({
         .id = ReadUnsigned<uint64_t>(tile.at("id")),
@@ -426,7 +432,7 @@ ReviewCameraLayout ReadCameraLayout(const Json &value) {
         .asset = recording.is_null() ? std::nullopt : std::optional{recording.get<std::string>()},
         .robotId = tile.at("robotId").get<std::string>(), .cameraId = tile.at("cameraId").get<std::string>(),
         .positionNs = ReadNanoseconds(tile.at("positionNs")), .followSession = tile.at("followSession").get<bool>(),
-        .speed = ReadNumber(tile.at("speed")),
+        .speed = ReadNumber(tile.at("speed")), .holdLastFrameAtEnd = hasEndHold && tile.at("holdLastFrameAtEnd").get<bool>(),
     });
   }
   return layout;
@@ -435,9 +441,11 @@ ReviewCameraLayout ReadCameraLayout(const Json &value) {
 Json WriteCameraLayout(const ReviewCameraLayout &layout) {
   auto tiles = Json::array();
   for (const auto &tile : layout.tiles) {
-    tiles.push_back({{"id", tile.id}, {"source", EnumName(tile.source, kCameraSources)},
+    Json encoded{{"id", tile.id}, {"source", EnumName(tile.source, kCameraSources)},
         {"asset", WriteOptional(tile.asset)}, {"robotId", tile.robotId}, {"cameraId", tile.cameraId},
-        {"positionNs", tile.positionNs}, {"followSession", tile.followSession}, {"speed", tile.speed}});
+        {"positionNs", tile.positionNs}, {"followSession", tile.followSession}, {"speed", tile.speed}};
+    if (tile.holdLastFrameAtEnd) encoded["holdLastFrameAtEnd"] = true;
+    tiles.push_back(std::move(encoded));
   }
   return {{"tiles", std::move(tiles)}, {"sessionAsset", WriteOptional(layout.sessionAsset)},
       {"pinnedTile", WriteOptional(layout.pinnedTile)}, {"columns", layout.columns}, {"visible", layout.visible},
@@ -1444,6 +1452,8 @@ void ValidateCameraLayout(const ReviewCameraLayout &layout, const ReviewSceneObj
     if (!tile.id || !ids.insert(tile.id).second) Invalid("camera tile IDs must be unique and positive");
     if (!ValidPlaybackSpeed(tile.speed)) Invalid("camera tile playback speed must be from 0.125 to 8");
     if (tile.followSession && !layout.sessionAsset) Invalid("a following camera tile requires a layout session");
+    if (tile.holdLastFrameAtEnd && (tile.source != ReviewCameraSource::Archive || tile.followSession || tile.positionNs <= 0))
+      Invalid("only an independent archive tile at its media endpoint can hold its final frame");
     switch (tile.source) {
       case ReviewCameraSource::Live:
         if (tile.asset || !ValidLiveCameraId(tile.robotId) || !ValidLiveCameraId(tile.cameraId) ||
@@ -1611,6 +1621,7 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
   if (hasSceneObjects) version = HasSceneAttachments(project.sceneObjects) ? kSceneAttachmentsVersion : kSceneObjectsVersion;
   if (project.cameraLayout || HasSceneMedia(project.sceneObjects)) version = kCameraProjectsVersion;
   if (!project.inspectionEvidence.empty()) version = kInspectionEvidenceVersion;
+  if (project.cameraLayout && HasHeldArchiveEnd(*project.cameraLayout)) version = kArchiveEndVersion;
   Json root{{"format", kFormat}, {"version", version}, {"sources", std::move(sources)},
                   {"viewpointXml", project.viewpointXml}, {"viewpointStateXml", project.viewpointStateXml},
                   {"selection", project.selection ? WriteSelection(*project.selection) : Json(nullptr)},
@@ -1755,11 +1766,12 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     const auto root = ReadDocument(file, fileFingerprint ? &observed : nullptr);
     if (!root.is_object()) Invalid("invalid manifest fields");
     const auto version = ReadUnsigned<uint32_t>(root.at("version"));
-    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kInspectionEvidenceVersion)
+    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kArchiveEndVersion)
       Invalid("unsupported project format or version");
     const bool hasSceneObjects = version >= kCameraProjectsVersion ? root.contains("sceneObjects") : version >= kSceneObjectsVersion;
     const bool hasCameraLayout = version >= kCameraProjectsVersion && root.contains("cameraLayout");
-    const bool hasInspectionEvidence = version == kInspectionEvidenceVersion;
+    const bool hasInspectionEvidence = version == kInspectionEvidenceVersion ||
+        (version > kInspectionEvidenceVersion && root.contains("inspectionEvidence"));
     const bool hasSchedule = version == kConstructionScheduleVersion ||
         (version >= kSceneObjectsVersion && root.contains("constructionSchedule"));
     Fields(root, 7 + (version >= 2) + (version >= kInspectionVersion) +
@@ -1813,9 +1825,11 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     if (hasSceneObjects)
       project.sceneObjects = ReadSceneObjects(root.at("sceneObjects"), file.parent_path(), remainingDeps, version);
     if (hasCameraLayout)
-      project.cameraLayout = ReadCameraLayout(root.at("cameraLayout"));
+      project.cameraLayout = ReadCameraLayout(root.at("cameraLayout"), version);
     if (version == kCameraProjectsVersion && !hasCameraLayout && !HasSceneMedia(project.sceneObjects))
       Invalid("project version 12 requires camera or video content");
+    if (version == kArchiveEndVersion && (!project.cameraLayout || !HasHeldArchiveEnd(*project.cameraLayout)))
+      Invalid("project version 14 requires a camera tile holding the archive end");
     if (hasInspectionEvidence)
       project.inspectionEvidence = ReadInspectionEvidence(root.at("inspectionEvidence"));
     ValidateProject(project, version == 2);

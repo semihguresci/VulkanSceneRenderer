@@ -209,6 +209,7 @@ struct Tile {
   double savedSpeed{1.0};
   std::shared_ptr<const LiveCameraFrame> held;
   bool follow{};
+  bool restoreLastFrameAtEnd{};
   std::optional<Tick> lastFollow;
   ui::CameraWorkspaceTileView view;
   std::uint64_t serial{}, serialBase{}, presented{}, displayedFrames{};
@@ -227,14 +228,23 @@ struct Tile {
     return reviewCameraPlaybackTimeNs(snapshot);
   }
 
-  Tick positionForSave(bool samplePlayingPosition = false) const {
-    if (file) return playbackPosition(file->snapshot(samplePlayingPosition)).value_or(positionNs);
+  struct PlaybackSavePosition {
+    Tick time{};
+    bool holdLastFrameAtEnd{};
+  };
+
+  PlaybackSavePosition positionForSave(bool samplePlayingPosition = false) const {
+    if (file) return {playbackPosition(file->snapshot(samplePlayingPosition)).value_or(positionNs)};
     if (archive && !follow && !evidenceOnly) {
       const auto snapshot = archive->snapshot(samplePlayingPosition);
-      if (snapshot.requestedMediaNs) return *snapshot.requestedMediaNs;
-      if (snapshot.playbackMediaNs) return *snapshot.playbackMediaNs;
+      if (snapshot.requestedMediaNs) return {*snapshot.requestedMediaNs};
+      if (snapshot.playbackMediaNs) {
+        const bool atEnd = snapshot.status == video::PlaybackStatus::Ended ||
+            (snapshot.status == video::PlaybackStatus::Failed && snapshot.availability == CameraTimelineStatus::Ended);
+        return {*snapshot.playbackMediaNs, atEnd};
+      }
     }
-    return positionNs;
+    return {positionNs, !follow && restoreLastFrameAtEnd};
   }
 };
 
@@ -665,7 +675,8 @@ struct RendererFrontend::LiveCamerasState {
     tile.lastFollow.reset();
     if (!tile.follow || !found->firstSessionNs) {
       tile.follow = false;
-      tile.archive->seekMedia(tile.positionNs);
+      if (video::VideoDecoder::backendAvailable())
+        tile.archive->seekMedia(tile.positionNs, std::exchange(tile.restoreLastFrameAtEnd, false));
     }
     tile.mediaError.clear();
   }
@@ -718,7 +729,9 @@ struct RendererFrontend::LiveCamerasState {
 
   void retirePlayback(Tile& tile) {
     if (!tile.file && !tile.archive) return;
-    tile.positionNs = tile.positionForSave();
+    const auto position = tile.positionForSave();
+    tile.positionNs = position.time;
+    tile.restoreLastFrameAtEnd = position.holdLastFrameAtEnd;
     auto scratch = std::make_unique<Tile>();
     scratch->file = std::move(tile.file);
     scratch->archive = std::move(tile.archive);
@@ -956,6 +969,7 @@ struct RendererFrontend::LiveCamerasState {
       tile->camera = saved.cameraId;
       tile->follow = saved.followSession;
       tile->positionNs = saved.positionNs;
+      tile->restoreLastFrameAtEnd = saved.holdLastFrameAtEnd;
       tile->savedSpeed = saved.speed;
       tile->index = missingFeed;
       switch (saved.source) {
@@ -1062,18 +1076,21 @@ struct RendererFrontend::LiveCamerasState {
       if (tile->evidenceOnly || !tile->media || (tile->source != Source::Archive && tile->source != Source::File)) return;
       if (tile->mediaJob || (tile->source == Source::Archive && !catalog) ||
           (tile->source == Source::File && !tile->file)) return;
-      util::ReviewSceneVideo settings{.positionNs = tile->positionForSave(true), .speed = tile->savedSpeed};
+      const auto position = tile->positionForSave(true);
+      util::ReviewSceneVideo settings{.positionNs = position.time, .speed = tile->savedSpeed};
       if (tile->source == Source::Archive) {
         settings.robotId = tile->robot;
         settings.cameraId = tile->camera;
         settings.sessionTime = tile->follow;
+        const auto& frame = tile->presentedArchiveFrame;
         if (settings.sessionTime) {
-          const auto& frame = tile->presentedArchiveFrame;
           settings.positionNs = group.cursor;
           // A buffering tile can still show the last frame it presented.
           if (frame && frame->sessionNs && frame->sessionEndNs &&
               (group.cursor < *frame->sessionNs || group.cursor >= *frame->sessionEndNs))
             settings.positionNs = *frame->sessionNs;
+        } else if (position.holdLastFrameAtEnd && frame && frame->mediaNs) {
+          settings.positionNs = *frame->mediaNs;
         }
       }
       const auto& view = tile->view;
@@ -1249,7 +1266,8 @@ struct RendererFrontend::LiveCamerasState {
       if (tile.follow && snapshot.status != PlaybackStatus::Failed && snapshot.status != PlaybackStatus::Unavailable &&
           snapshot.availability != CameraTimelineStatus::Available && snapshot.availability != CameraTimelineStatus::Empty)
         view.status = availabilityName(snapshot.availability);
-      if (!track.firstSessionNs && snapshot.frame) view.status = "Unsynchronized";
+      if (!track.firstSessionNs && snapshot.frame && snapshot.status != PlaybackStatus::Ended)
+        view.status = "Unsynchronized";
       view.requestedTimeNs = tile.follow ? std::optional{group.cursor} : snapshot.requestedMediaNs;
       if (!tile.follow && !tile.evidenceOnly)
         playbackPosition = snapshot.requestedMediaNs ? snapshot.requestedMediaNs : snapshot.playbackMediaNs;
@@ -1513,7 +1531,9 @@ void RendererFrontend::captureReviewCameraLayout(util::ReviewProject& project, b
       } else {
         saved.source = tile->source == Source::File ? SavedSource::File : SavedSource::Archive;
         saved.asset = tile->media->id;
-        saved.positionNs = tile->positionForSave(requireReady);
+        const auto position = tile->positionForSave(requireReady);
+        saved.positionNs = position.time;
+        saved.holdLastFrameAtEnd = position.holdLastFrameAtEnd;
         saved.speed = tile->savedSpeed;
         if (tile->source == Source::Archive) {
           saved.robotId = tile->robot;

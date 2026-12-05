@@ -286,6 +286,7 @@ struct ReviewCameraTile {
   int64_t positionNs{};
   bool followSession{};
   double speed{1.0};
+  bool holdLastFrameAtEnd{};
   bool operator==(const ReviewCameraTile &) const = default;
 };
 

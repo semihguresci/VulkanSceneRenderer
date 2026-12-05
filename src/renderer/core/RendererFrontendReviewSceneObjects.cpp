@@ -561,7 +561,13 @@ struct ReviewVideoPanel {
     } else if (archive && !settings.sessionTime) {
       const auto snapshot = archive->snapshot(samplePlayingPosition);
       if (snapshot.requestedMediaNs) return snapshot.requestedMediaNs;
-      if (snapshot.playbackMediaNs) return snapshot.playbackMediaNs;
+      // Placed panels reopen paused on the displayed frame. Their position
+      // does not encode the Camera Player's held preview at the media endpoint.
+      if (snapshot.status == video::PlaybackStatus::Ended) {
+        if (snapshot.index) return snapshot.index->mediaNs;
+      } else if (snapshot.playbackMediaNs) {
+        return snapshot.playbackMediaNs;
+      }
     }
     if (samplePlayingPosition && sessionClock && sessionEnd)
       return sessionClock->positionAt(Clock::now(), *sessionEnd);
