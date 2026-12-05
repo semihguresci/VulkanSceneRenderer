@@ -459,9 +459,11 @@ Add `--expect-modified-vulkan-loader-collision` to the smoke AppId lifecycle
 to verify the rejection and then test retirement of the original loader.
 
 Add `--verify-system-loader-layout` for a system-loader ZIP to verify the
-diagnostic for an unexpected app-local Vulkan loader. The harness copies
-the installed system loader into a scratch copy of the package binaries
-and checks that diagnostics report the conflict before launching the renderer.
+diagnostic for an unexpected app-local Vulkan loader. The harness verifies
+and copies the installed x64 system loader alongside a scratch copy of the
+package binaries. It uses `Sysnative` from 32-bit Python on Windows x64 so
+the check exercises the same loader bytes as 64-bit Python. Diagnostics
+must report the conflict before launching the renderer.
 
 An ordinary-installer run on the development host can demonstrate the release
 installer lifecycle. Record the clean offline Windows GPU-machine run

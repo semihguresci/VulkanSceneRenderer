@@ -1,7 +1,9 @@
 """CPU checks for installer qualification guards and artifact identity."""
 
+import ctypes
 from pathlib import Path
 import shutil
+import struct
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -453,6 +455,57 @@ class RuntimeDllInventoryTests(unittest.TestCase):
 
             self.assertIsNone(smoke.prepare_native_loader_probe(detached, "vulkan-1.dll"))
             self.assertEqual(smoke.read_json(path), runtime)
+
+
+class SystemVulkanLoaderTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.windows = Path(temporary.name).resolve() / "Windows"
+        self.system32 = self.windows / "System32" / "vulkan-1.dll"
+        self.sysnative = self.windows / "Sysnative" / "vulkan-1.dll"
+        self.system32.parent.mkdir(parents=True)
+        self.sysnative.parent.mkdir()
+
+    @staticmethod
+    def pe_header(machine):
+        # File header only. These fixtures are inspected as bytes and never loaded.
+        dos = bytearray(64)
+        dos[:2] = b"MZ"
+        struct.pack_into("<I", dos, 60, len(dos))
+        return bytes(dos) + struct.pack("<4sHHIIIHH", b"PE\0\0", machine, 0, 0, 0, 0, 0, 0x2000)
+
+    def find_loader(self, *, wow64=False):
+        def system_directory(buffer, _length):
+            buffer.value = str(self.system32.parent)
+            return len(buffer.value)
+
+        kernel = SimpleNamespace(GetSystemDirectoryW=Mock(side_effect=system_directory))
+        with (patch.object(ctypes, "WinDLL", create=True, return_value=kernel),
+              patch.object(ctypes, "sizeof", return_value=4 if wow64 else 8)):
+            return smoke.system_vulkan_loader()
+
+    def test_wow64_uses_native_loader_when_system32_is_redirected(self):
+        self.system32.write_bytes(self.pe_header(0x014C))
+        self.sysnative.write_bytes(self.pe_header(0x8664))
+        self.assertEqual(self.find_loader(wow64=True), self.sysnative)
+
+    def test_native_python_uses_the_amd64_system32_loader(self):
+        self.system32.write_bytes(self.pe_header(0x8664))
+        self.assertEqual(self.find_loader(), self.system32)
+
+    def test_wow64_missing_native_loader_does_not_use_redirected_loader(self):
+        self.system32.write_bytes(self.pe_header(0x014C))
+        with self.assertRaisesRegex(RuntimeError, r"(?i)sysnative.*vulkan-1\.dll"):
+            self.find_loader(wow64=True)
+
+    def test_rejects_non_amd64_and_malformed_loader_images(self):
+        for case, contents in (("x86", self.pe_header(0x014C)), ("arm64", self.pe_header(0xAA64)),
+                               ("truncated PE", self.pe_header(0x8664)[:69]), ("not PE", b"not a PE file")):
+            with self.subTest(case=case):
+                self.system32.write_bytes(contents)
+                with self.assertRaisesRegex(RuntimeError, r"Expected an x64 PE system Vulkan loader.*vulkan-1\.dll"):
+                    self.find_loader()
 
 
 class PreviewRetirementTests(unittest.TestCase):
