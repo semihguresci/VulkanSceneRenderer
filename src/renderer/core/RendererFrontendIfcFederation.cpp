@@ -2125,18 +2125,8 @@ void RendererFrontend::locateIfcSiteMapFromViewport(glm::dvec3 project, uint32_t
     if (metadata && !IfcTerrainLayerKey(metadata->sourceId).empty()) return;
   }
   const auto en = util::SiteCoordinates(site.frame, SitePointFrom(project));
-  const auto extent = svc_.swapChainManager.extent();
-  const glm::dvec4 clip = glm::dmat4(buffers_.cameraData.unjitteredViewProj) * glm::dvec4(project, 1.0);
-  double tolerance = 0.5;
-  if (extent.width > 0 && clip.w > 0) {
-    const auto nearby = glm::dmat4(buffers_.cameraData.inverseViewProj) *
-        (clip + glm::dvec4(8.0 * clip.w / extent.width, 0.0, 0.0, 0.0));
-    if (nearby.w != 0) {
-      const double step = std::hypot(nearby.x / nearby.w - project.x, nearby.z / nearby.w - project.z);
-      if (std::isfinite(step)) tolerance = std::clamp(step, 0.01, 20.0);
-    }
-  }
-  site.mapSelection = SelectMapLocation(document, {en[0], en[1]}, tolerance);
+  // The map follows an existing 3D pick. Keep its exact location for readouts.
+  site.mapSelection = SelectMapLocation(document, {en[0], en[1]}, 0.0);
 }
 
 bool RendererFrontend::selectIfcTerrainAtCursor(uint32_t objectIndex, const container::gpu::CameraData& camera,
