@@ -1,3 +1,4 @@
+#include "Container/media/CameraArchivePlayback.h"
 #include "Container/media/VideoDecoder.h"
 #include "Container/media/VideoPlayback.h"
 #include "../../src/media/H264ParameterSets.h"
@@ -5,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -220,6 +222,20 @@ void checkFrame(const video::VideoFrame& frame, const Json& expected, const Json
   }
 }
 
+template <typename Player, typename Predicate>
+auto waitForPlayback(Player& player, Predicate ready) {
+  using namespace std::chrono_literals;
+  const auto deadline = std::chrono::steady_clock::now() + 3s;
+  auto state = player.snapshot();
+  while (!ready(state) && state.status != video::PlaybackStatus::Failed &&
+         state.status != video::PlaybackStatus::Unavailable &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(2ms);
+    state = player.snapshot();
+  }
+  return state;
+}
+
 TEST(VideoDecoder, TimeBaseConvertsSignedPresentationTicks) {
   const video::TimeBase timeBase{1, 90000};
   EXPECT_DOUBLE_EQ(timeBase.seconds(90000), 1.0);
@@ -303,6 +319,95 @@ TEST(VideoDecoder, SeeksToTheCoveringPtsAndPreservesTheFollowingFrame) {
   }
 }
 
+TEST(CameraArchivePlayback, ResumesTheRemainingTimeOnTheIndexedFrameAtTheNewSpeed) {
+  if (!video::VideoDecoder::backendAvailable()) GTEST_SKIP() << "The FFmpeg backend is disabled.";
+  const auto* path = std::getenv("CONTAINER_CAMERA_SESSION_TEST_ARCHIVE");
+  if (!path || !*path) GTEST_SKIP() << "Set CONTAINER_CAMERA_SESSION_TEST_ARCHIVE to a finalized camera recording.";
+  const auto catalog = std::make_shared<const video::CameraSessionReader>(std::filesystem::u8path(path));
+  ASSERT_TRUE(catalog->finalized());
+  ASSERT_FALSE(catalog->tracks().empty());
+
+  using Clock = std::chrono::steady_clock;
+  using Status = video::PlaybackStatus;
+  using namespace std::chrono_literals;
+  constexpr double initialSpeed = .125;
+  constexpr double resumedSpeed = .25;
+  const auto milliseconds = [](Clock::duration elapsed) {
+    return std::chrono::duration<double, std::milli>(elapsed).count();
+  };
+  // Find adjacent frames in one real committed segment. Slow playback makes
+  // the retained fraction measurable with ample room for decoder latency.
+  std::optional<video::CameraSessionFrameRef> first, next;
+  double intervalMs = 0.;
+  for (size_t i = 0; i + 1 < std::min<size_t>(catalog->tracks()[0].frameCount, 120); ++i) {
+    const auto a = catalog->frame(0, i);
+    const auto b = catalog->frame(0, i + 1);
+    if (!a || !b || !a->mediaNs || !a->mediaEndNs || !b->mediaNs || !b->mediaEndNs ||
+        a->segmentOrdinal != b->segmentOrdinal || *a->mediaEndNs != *b->mediaNs)
+      continue;
+    intervalMs = double(*a->mediaEndNs - *a->mediaNs) / 1e6 / initialSpeed;
+    if (intervalMs >= 500. && intervalMs <= 1500. &&
+        double(*b->mediaEndNs - *b->mediaNs) / 1e6 / resumedSpeed >= 180.) {
+      first = a;
+      next = b;
+      break;
+    }
+  }
+  ASSERT_TRUE(first && next) << "The first archive track needs adjacent indexed frames with a usable duration.";
+
+  video::CameraArchivePlayback player;
+  player.setSpeed(initialSpeed);
+  player.open(catalog, 0);
+  if (first->frameIndex != 0) player.seekFrame(first->frameIndex);
+  const auto isFirstPaused = [&](const auto& state) {
+    return state.status == Status::Paused && state.frame && state.index &&
+           state.index->frameId == first->frameId && state.frame->pts == first->outputPts;
+  };
+  const auto hasAdvanced = [&](const auto& state) {
+    return state.frame && state.index && state.index->frameIndex >= next->frameIndex;
+  };
+
+  const auto initial = waitForPlayback(player, isFirstPaused);
+  ASSERT_TRUE(isFirstPaused(initial)) << initial.message;
+  const auto controlStart = Clock::now();
+  player.togglePlayback();
+  const auto control = waitForPlayback(player, hasAdvanced);
+  const auto controlMs = milliseconds(Clock::now() - controlStart);
+  ASSERT_TRUE(hasAdvanced(control)) << control.message;
+  ASSERT_EQ(control.index->frameId, next->frameId);
+  ASSERT_EQ(control.frame->pts, next->outputPts);
+  ASSERT_NEAR(controlMs, intervalMs, 120.);
+
+  player.seekFrame(first->frameIndex);
+  const auto before = waitForPlayback(player, isFirstPaused);
+  ASSERT_TRUE(isFirstPaused(before)) << before.message;
+  const auto started = Clock::now();
+  player.togglePlayback();
+  std::this_thread::sleep_until(started + std::chrono::milliseconds(static_cast<int>(intervalMs * .65)));
+  const auto pausedAt = Clock::now();
+  player.togglePlayback();
+  ASSERT_TRUE(isFirstPaused(player.snapshot()));
+  player.setSpeed(resumedSpeed);
+  std::this_thread::sleep_for(220ms);
+  const auto held = player.snapshot();
+  ASSERT_TRUE(isFirstPaused(held));
+  EXPECT_TRUE(held.canTogglePlayback);
+  EXPECT_EQ(held.frameSerial, before.frameSerial);
+  EXPECT_DOUBLE_EQ(held.speed, resumedSpeed);
+
+  const auto resumedAt = Clock::now();
+  player.togglePlayback();
+  const auto advanced = waitForPlayback(player, hasAdvanced);
+  const auto resumedMs = milliseconds(Clock::now() - resumedAt);
+  ASSERT_TRUE(hasAdvanced(advanced)) << advanced.message;
+  ASSERT_EQ(advanced.index->frameId, next->frameId);
+  ASSERT_EQ(advanced.frame->pts, next->outputPts);
+  EXPECT_GT(advanced.frameSerial, held.frameSerial);
+  const double remainingMs = (intervalMs - milliseconds(pausedAt - started)) * initialSpeed / resumedSpeed;
+  ASSERT_GT(remainingMs, 0.);
+  EXPECT_NEAR(resumedMs, remainingMs, 120.) << "Pause must preserve elapsed time within the archived frame.";
+}
+
 TEST(VideoDecoder, BadInputAndPreCancelledOperationsLeaveOtherReadersUsable) {
   if (!video::VideoDecoder::backendAvailable()) GTEST_SKIP() << "The FFmpeg backend is disabled.";
   const auto directory = fixtureRoot();
@@ -338,17 +443,10 @@ TEST(VideoPlayback, SpeedChangesPreserveElapsedPresentationTime) {
   using namespace std::chrono_literals;
   const auto seconds = [](Clock::duration elapsed) { return std::chrono::duration<double>(elapsed).count(); };
   video::VideoPlayback player;
-  const auto waitFor = [&](auto ready) {
-    const auto deadline = Clock::now() + 3s;
-    auto state = player.snapshot();
-    while (!ready(state) && state.status != Status::Failed && Clock::now() < deadline) {
-      std::this_thread::sleep_for(2ms);
-      state = player.snapshot();
-    }
-    return state;
-  };
   const auto pausedAt = [&](size_t index) {
-    return waitFor([&](const auto& state) { return state.status == Status::Paused && state.frame && state.frame->pts == pts(index); });
+    return waitForPlayback(player, [&](const auto& state) {
+      return state.status == Status::Paused && state.frame && state.frame->pts == pts(index);
+    });
   };
   const auto playing = [](const auto& state) { return state.status == Status::Playing; };
   player.setSpeed(.125);
@@ -366,13 +464,13 @@ TEST(VideoPlayback, SpeedChangesPreserveElapsedPresentationTime) {
   ASSERT_EQ(before.status, Status::Paused) << before.message;
   checkFrame(*before.frame, frames.at(beforeGap), manifest);
   player.togglePlayback();
-  ASSERT_EQ(waitFor(playing).status, Status::Playing);
+  ASSERT_EQ(waitForPlayback(player, playing).status, Status::Playing);
   const auto gapStart = Clock::now();
   std::this_thread::sleep_until(gapStart + 600ms);
   ASSERT_EQ(player.snapshot().frameSerial, before.frameSerial);
   const auto accelerated = Clock::now();
   player.setSpeed(.25);
-  const auto after = waitFor([&](const auto& state) { return state.frameSerial > before.frameSerial; });
+  const auto after = waitForPlayback(player, [&](const auto& state) { return state.frameSerial > before.frameSerial; });
   const auto arrived = Clock::now();
   ASSERT_TRUE(after.frame && after.frameSerial > before.frameSerial) << after.message;
   checkFrame(*after.frame, frames.at(afterGap), manifest);
@@ -387,7 +485,7 @@ TEST(VideoPlayback, SpeedChangesPreserveElapsedPresentationTime) {
   ASSERT_NEAR(duration, .120, .001);
   player.setSpeed(.125);
   player.togglePlayback();
-  ASSERT_EQ(waitFor(playing).status, Status::Playing);
+  ASSERT_EQ(waitForPlayback(player, playing).status, Status::Playing);
   const auto tailStart = Clock::now();
   std::this_thread::sleep_until(tailStart + 250ms);
   ASSERT_EQ(player.snapshot().status, Status::Playing);
@@ -397,7 +495,7 @@ TEST(VideoPlayback, SpeedChangesPreserveElapsedPresentationTime) {
   ASSERT_EQ(player.snapshot().status, Status::Playing);
   const auto slower = Clock::now();
   player.setSpeed(.125);
-  const auto ended = waitFor([](const auto& state) { return state.status == Status::Ended; });
+  const auto ended = waitForPlayback(player, [](const auto& state) { return state.status == Status::Ended; });
   const auto finished = Clock::now();
   ASSERT_EQ(ended.status, Status::Ended) << ended.message;
   EXPECT_EQ(ended.frameSerial, last.frameSerial);
@@ -405,7 +503,7 @@ TEST(VideoPlayback, SpeedChangesPreserveElapsedPresentationTime) {
   EXPECT_NEAR(seconds(finished - slower), (duration - elapsed) / .125, .18);
 
   player.togglePlayback();
-  const auto restarted = waitFor(playing);
+  const auto restarted = waitForPlayback(player, playing);
   ASSERT_EQ(restarted.status, Status::Playing) << restarted.message;
   ASSERT_TRUE(restarted.frame && restarted.frameSerial > ended.frameSerial);
   checkFrame(*restarted.frame, frames.front(), manifest);
@@ -418,6 +516,71 @@ TEST(VideoPlayback, SpeedChangesPreserveElapsedPresentationTime) {
   ASSERT_EQ(stepped.status, Status::Paused) << stepped.message;
   ASSERT_TRUE(stepped.frame && stepped.frameSerial > paused.frameSerial);
   checkFrame(*stepped.frame, frames.at(1), manifest);
+}
+
+TEST(VideoPlayback, PausePreservesElapsedPresentationTime) {
+  if (!video::VideoDecoder::backendAvailable()) GTEST_SKIP() << "The FFmpeg backend is disabled.";
+  const auto directory = fixtureRoot();
+  if (directory.empty()) GTEST_SKIP() << "Set CONTAINER_VIDEO_TEST_FIXTURES to the generated fixture directory.";
+  const auto manifest = fixtureManifest(directory);
+  const auto& clip = manifest.at("clips").at("mp4");
+  const auto& beforeGap = clip.at("frames").at(5);
+  const auto& afterGap = clip.at("frames").at(6);
+  const auto pts = beforeGap.at("pts").get<int64_t>();
+  const auto nextPts = afterGap.at("pts").get<int64_t>();
+  using Clock = std::chrono::steady_clock;
+  using Status = video::PlaybackStatus;
+  using namespace std::chrono_literals;
+  const auto seconds = [](Clock::duration elapsed) { return std::chrono::duration<double>(elapsed).count(); };
+  const auto paused = [](const auto& state) { return state.status == Status::Paused; };
+  const auto playing = [](const auto& state) { return state.status == Status::Playing; };
+  constexpr double initialSpeed = .125;
+  for (const double resumeSpeed : {initialSpeed, .25}) {
+    SCOPED_TRACE(resumeSpeed);
+    video::VideoPlayback player;
+    player.setSpeed(initialSpeed);
+    player.open(directory / clip.at("file").get<std::string>());
+    const auto opened = waitForPlayback(player, paused);
+    ASSERT_EQ(opened.status, Status::Paused) << opened.message;
+    ASSERT_TRUE(opened.frame && opened.description);
+    const auto gap = opened.description->timeBase.seconds(nextPts - pts);
+    ASSERT_NEAR(gap, .160, .001);
+
+    ASSERT_TRUE(player.seek(pts));
+    const auto before = waitForPlayback(player, paused);
+    ASSERT_EQ(before.status, Status::Paused) << before.message;
+    ASSERT_TRUE(before.frame);
+    checkFrame(*before.frame, beforeGap, manifest);
+    player.togglePlayback();
+    ASSERT_EQ(waitForPlayback(player, playing).status, Status::Playing);
+    const auto started = Clock::now();
+    std::this_thread::sleep_until(started + 600ms);
+    ASSERT_EQ(player.snapshot().frameSerial, before.frameSerial);
+    const auto pauseRequested = Clock::now();
+    player.togglePlayback();
+    const auto frozen = waitForPlayback(player, paused);
+    const auto pauseObserved = Clock::now();
+    ASSERT_EQ(frozen.status, Status::Paused) << frozen.message;
+    ASSERT_EQ(frozen.frameSerial, before.frameSerial);
+    std::this_thread::sleep_until(pauseObserved + 200ms);
+    player.setSpeed(resumeSpeed);
+    std::this_thread::sleep_until(pauseObserved + 500ms);
+    const auto held = player.snapshot();
+    ASSERT_EQ(held.status, Status::Paused);
+    ASSERT_EQ(held.frame, before.frame);
+    ASSERT_EQ(held.frameSerial, before.frameSerial);
+    ASSERT_DOUBLE_EQ(held.speed, resumeSpeed);
+
+    player.togglePlayback();
+    ASSERT_EQ(waitForPlayback(player, playing).status, Status::Playing);
+    const auto resumed = Clock::now();
+    const auto next = waitForPlayback(player, [&](const auto& state) { return state.frameSerial > before.frameSerial; });
+    const auto arrived = Clock::now();
+    ASSERT_TRUE(next.frame && next.frameSerial > before.frameSerial) << next.message;
+    checkFrame(*next.frame, afterGap, manifest);
+    const auto mediaPlayed = initialSpeed * seconds(pauseRequested - started);
+    EXPECT_NEAR(seconds(arrived - resumed), (gap - mediaPlayed) / resumeSpeed, .18);
+  }
 }
 
 } // namespace

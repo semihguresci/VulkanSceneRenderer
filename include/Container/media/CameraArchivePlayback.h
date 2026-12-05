@@ -14,6 +14,7 @@ struct CameraArchivePlaybackSnapshot {
   uint64_t frameSerial{};
   double speed{1.0};
   std::string message;
+  bool canTogglePlayback{};
 };
 
 // A worker owns each tile's decoder. The catalog is shared, immutable, and

@@ -24,9 +24,13 @@ struct PlaybackClock {
   double speed{1.0};
   long double mediaSecondsAtAnchor{};
 
+  [[nodiscard]] long double positionAt(Clock::time_point now) const {
+    return mediaSecondsAtAnchor + std::chrono::duration<long double>(now - anchor).count() * speed;
+  }
+
   void setSpeed(double newSpeed) {
     const auto now = Clock::now();
-    mediaSecondsAtAnchor += std::chrono::duration<long double>(now - anchor).count() * speed;
+    mediaSecondsAtAnchor = positionAt(now);
     anchor = now;
     speed = newSpeed;
   }
@@ -36,9 +40,8 @@ struct PlaybackClock {
     const uint64_t offset = nextPts >= originPts
         ? static_cast<uint64_t>(nextPts) - static_cast<uint64_t>(originPts) : 0;
     const long double ticks = static_cast<long double>(offset) + std::max<int64_t>(0, duration);
-    const long double elapsed = std::chrono::duration<long double>(now - anchor).count();
     const long double target = ticks * base.numerator / base.denominator;
-    const long double delay = (target - mediaSecondsAtAnchor) / speed - elapsed;
+    const long double delay = (target - positionAt(now)) / speed;
     // Break unusually long timestamp gaps into bounded, interruptible waits.
     const auto wait = std::chrono::duration<long double>(std::clamp(delay, 0.0L, 3600.0L));
     return now + std::chrono::duration_cast<Clock::duration>(wait);
@@ -89,6 +92,8 @@ public:
     if (action == Action::Open || action == Action::Close || action == Action::Seek)
       interrupt_.request_stop();
     pending_ = Command{action, std::move(path), pts};
+    if (action == Action::Toggle && state_.status == Status::Playing)
+      pending_->pausePosition = clock_->positionAt(Clock::now());
     ++ticket_;
     changed_.notify_one();
     return true;
@@ -99,7 +104,7 @@ public:
       throw std::invalid_argument("Playback speed must be from 0.125 to 8.0.");
     std::scoped_lock lock(mutex_);
     if (speed == state_.speed) return;
-    if (clock_) clock_->setSpeed(speed);
+    if (state_.status == Status::Playing) clock_->setSpeed(speed);
     state_.speed = speed;
     ++rateRevision_;
     changed_.notify_one();
@@ -115,6 +120,7 @@ private:
     Action action;
     std::filesystem::path path;
     int64_t pts;
+    std::optional<long double> pausePosition{};
   };
 
   struct DecoderState {
@@ -250,8 +256,8 @@ private:
 
     std::unique_lock lock(mutex_);
     if (ticket != ticket_ || !state_.frame) return;
-    if (clock_) {
-      clock_.reset();
+    if (input.pausePosition) {
+      clock_->mediaSecondsAtAnchor = *input.pausePosition;
       state_.status = Status::Paused;
       return;
     }
@@ -268,7 +274,12 @@ private:
       state_.requestedPts.reset();
       present(std::move(*first), Status::Playing);
     }
-    clock_ = PlaybackClock{Clock::now(), state_.frame->pts, state_.speed};
+    if (clock_) {
+      clock_->anchor = Clock::now();
+      clock_->speed = state_.speed;
+    } else {
+      clock_ = PlaybackClock{Clock::now(), state_.frame->pts, state_.speed};
+    }
     state_.requestedPts.reset();
     state_.status = Status::Playing;
   }
@@ -319,7 +330,7 @@ private:
       uint64_t ticket;
       {
         std::unique_lock lock(mutex_);
-        if (!clock_)
+        if (state_.status != Status::Playing)
           changed_.wait(lock, stop, [this] { return pending_.has_value(); });
         if (stop.stop_requested()) return;
         input = std::exchange(pending_, {});
@@ -350,7 +361,7 @@ private:
   std::condition_variable_any changed_;
   std::optional<Command> pending_;
   std::stop_source interrupt_;
-  // The playback clock shares the mutex so rate changes apply even during decoding.
+  // Shared with the UI thread. Pausing retains the clock's position for the next Play.
   std::optional<PlaybackClock> clock_;
   uint64_t rateRevision_{};
   uint64_t ticket_{}, lastFrameSerial_{};

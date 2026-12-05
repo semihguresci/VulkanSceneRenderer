@@ -25,8 +25,8 @@ struct MediaClock {
   int64_t origin{};
   double speed{1.0};
 
-  int64_t time() const noexcept {
-    const auto elapsed = std::chrono::duration<long double, std::nano>(Clock::now() - started).count();
+  int64_t time(Clock::time_point now = Clock::now()) const noexcept {
+    const auto elapsed = std::chrono::duration<long double, std::nano>(now - started).count();
     const auto advance = std::max(0.0L, elapsed * speed);
     constexpr auto max = (std::numeric_limits<int64_t>::max)();
     if (advance >= static_cast<long double>(max - origin)) return max;
@@ -94,6 +94,7 @@ class CameraArchivePlayback::Impl {
     const bool alreadyFollowing = following_;
     following_ = follow;
     clock_.reset();
+    pausedMediaNs_.reset();
     const auto availability = !session && target.frame ? independentAvailability(*target.frame) : target.status;
     if (!target.frame) {
       if (state_.frame || desired_ || state_.availability != availability || state_.status == Status::Opening) {
@@ -148,22 +149,19 @@ class CameraArchivePlayback::Impl {
     const std::lock_guard lock(mutex_);
     if (!available()) return;
     if (clock_) {
+      pausedMediaNs_ = clock_->time();
       clock_.reset();
       advanceRevision(true);
       state_.status = Status::Paused;
       changed_.notify_all();
       return;
     }
-    if (!catalog_->tracks()[track_].mediaEndNs) return;
-    int64_t start{};
-    // A seek to the end clears the preview, but Play still restarts the track.
-    if (state_.status != Status::Ended) {
-      if (!state_.frame || !state_.index || !state_.index->mediaNs) return;
-      start = *state_.index->mediaNs;
-    }
+    const auto start = playbackStart();
+    if (!start) return;
     advanceRevision(true);
+    pausedMediaNs_.reset();
     following_ = false;
-    clock_ = MediaClock{Clock::now(), start, state_.speed};
+    clock_ = MediaClock{Clock::now(), *start, state_.speed};
     state_.requestedSessionNs.reset();
     state_.requestedMediaNs.reset();
     state_.status = Status::Playing;
@@ -175,14 +173,20 @@ class CameraArchivePlayback::Impl {
     if (!std::isfinite(speed) || speed < 0.125 || speed > 8.0)
       throw std::invalid_argument("Playback speed must be from 0.125 to 8.0.");
     const std::lock_guard lock(mutex_);
-    if (clock_) clock_ = MediaClock{Clock::now(), clock_->time(), speed};
+    if (speed == state_.speed) return;
+    if (clock_) {
+      const auto now = Clock::now();
+      clock_ = MediaClock{now, clock_->time(now), speed};
+    }
     state_.speed = speed;
     changed_.notify_all();
   }
 
   CameraArchivePlaybackSnapshot snapshot() const {
     const std::lock_guard lock(mutex_);
-    return state_;
+    auto snapshot = state_;
+    snapshot.canTogglePlayback = available() && (clock_.has_value() || playbackStart().has_value());
+    return snapshot;
   }
 
  private:
@@ -197,6 +201,14 @@ class CameraArchivePlayback::Impl {
 
   bool available() const noexcept { return catalog_ && state_.status != Status::Unavailable; }
 
+  std::optional<int64_t> playbackStart() const {
+    if (!catalog_->tracks()[track_].mediaEndNs) return std::nullopt;
+    // A seek to the end clears the preview, but Play still restarts the track.
+    if (state_.status == Status::Ended) return 0;
+    if (pausedMediaNs_) return pausedMediaNs_;
+    return state_.frame && state_.index ? state_.index->mediaNs : std::nullopt;
+  }
+
   void advanceRevision(bool interrupt) {
     if (interrupt) interrupt_.request_stop();
     ++revision_;
@@ -207,6 +219,7 @@ class CameraArchivePlayback::Impl {
   void invalidate() {
     advanceRevision(true);
     clock_.reset();
+    pausedMediaNs_.reset();
     following_ = false;
   }
 
@@ -273,9 +286,12 @@ class CameraArchivePlayback::Impl {
         if (!pending_ && clock_) {
           const auto delay = schedule();
           if (!pending_ && delay > 0ms) {
-            const auto speed = state_.speed;
-            changed_.wait_for(lock, shutdown, delay, [this, speed] {
-              return pending_ || resetCursor_ || !clock_ || state_.speed != speed;
+            const auto revision = revision_;
+            const auto anchor = clock_->started;
+            const auto speed = clock_->speed;
+            changed_.wait_for(lock, shutdown, delay, [this, revision, anchor, speed] {
+              return pending_ || resetCursor_ || !clock_ || revision_ != revision ||
+                     clock_->started != anchor || clock_->speed != speed;
             });
             continue;
           }
@@ -324,6 +340,7 @@ class CameraArchivePlayback::Impl {
   std::shared_ptr<const CameraSessionReader> catalog_;
   std::size_t track_{};
   std::optional<MediaClock> clock_;
+  std::optional<int64_t> pausedMediaNs_;
   std::optional<CameraSessionFrameRef> desired_, pending_, inFlight_;
   bool following_{}, resetCursor_{};
   uint64_t revision_{}, lastFrameSerial_{};
