@@ -9,6 +9,20 @@
   #define SetupFolder "VulkanSceneRenderer"
 #endif
 
+; Preview paths are shared by upgrade protection and obsolete-file retirement.
+#dim RoboticsPreviewPaths[7] {"bimroboticssim.exe", "bimroboticsnavmap.exe", "bimroboticscollision.exe", "bimroboticsdataset.exe", "docs/bim-robotics-preview.md", "tools/robotics_preview_dataset.py", "tests/fixtures/robotics/doorway.ifc"}
+#define KnownPreviewPaths "|"
+#define StagedPreviewPaths ""
+#define PreviewPathIndex
+#sub CollectPreviewPath
+  #define CurrentPreviewPath RoboticsPreviewPaths[PreviewPathIndex]
+  #expr KnownPreviewPaths = KnownPreviewPaths + CurrentPreviewPath + "|"
+  #if FileExists(AddBackslash(StageDirectory) + CurrentPreviewPath)
+    #expr StagedPreviewPaths = StagedPreviewPaths + CurrentPreviewPath + "|"
+  #endif
+#endsub
+#for {PreviewPathIndex = 0; PreviewPathIndex < DimOf(RoboticsPreviewPaths); PreviewPathIndex++} CollectPreviewPath
+
 [Setup]
 AppId={#SetupAppId}
 AppName={#SetupName}
@@ -48,6 +62,8 @@ const
   MaxManifestBytes = 1024 * 1024;
   ShaderDirectory = 'spv_shaders/';
   RendererName = 'vulkanscenerenderer.exe';
+  PreviewPaths = '{#KnownPreviewPaths}';
+  IncomingPreviewPaths = '{#StagedPreviewPaths}';
 
 type
   TRuntimeHash = record
@@ -130,13 +146,8 @@ begin
   if Pos(ShaderDirectory, Name) = 1 then
     Result := PlainRuntimeName(Copy(Name, Length(ShaderDirectory) + 1, Length(Name)), '.spv')
   else
-    // Both editions share an AppId. These are the preview paths tracked by
-    // runtime_sha256, so an ordinary upgrade can retire the old copies.
     Result := PlainRuntimeName(Name, '.dll') or
-        (Name = 'bimroboticssim.exe') or (Name = 'bimroboticsnavmap.exe') or
-        (Name = 'bimroboticscollision.exe') or (Name = 'bimroboticsdataset.exe') or
-        (Name = 'docs/bim-robotics-preview.md') or (Name = 'tools/robotics_preview_dataset.py') or
-        (Name = 'tests/fixtures/robotics/doorway.ifc');
+        ((Pos('|', Name) = 0) and (Pos('|' + Name + '|', PreviewPaths) > 0));
 end;
 
 function RuntimeIndex(const Hashes: TRuntimeHashes; const Name: String): Integer;
@@ -333,6 +344,37 @@ begin
   end;
 end;
 
+function PreviewUpgradeConflict(const Target: String): String;
+var
+  Names: TArrayOfString;
+  Name, Path: String;
+  I, PreviousIndex: Integer;
+begin
+  Result := '';
+  Names := StringSplit(IncomingPreviewPaths, ['|'], stExcludeEmpty);
+  for I := 0 to GetArrayLength(Names) - 1 do
+  begin
+    Name := Names[I];
+    Path := Name;
+    StringChangeEx(Path, '/', '\', True);
+    Path := AddBackslash(Target) + Path;
+    if ReadPathAttributes(Path) = InvalidFileAttributes then Continue;
+    PreviousIndex := RuntimeIndex(PreviousRuntime, Name);
+    if (UpgradeDirectory = Target) and (PreviousIndex >= 0) and
+        PlainDirectoryTree(ExtractFileDir(Path)) and PlainFile(Path) then
+    begin
+      try
+        if CompareText(GetSHA256OfFile(Path), PreviousRuntime[PreviousIndex].Hash) = 0 then Continue;
+      except
+        Log('Could not verify the installed preview file: ' + Name + '. ' + GetExceptionMessage);
+      end;
+    end;
+    Result := 'Setup would replace a file it cannot verify as part of the current robotics preview: ' + Name +
+        '. Move the file out of the application directory, then run Setup again.';
+    Exit;
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Target, Previous: String;
@@ -358,6 +400,7 @@ begin
         Log('Could not read the previous runtime inventory. ' + GetExceptionMessage);
       end;
     end;
+    if Result = '' then Result := PreviewUpgradeConflict(Target);
   end else if DirectoryHasContents(Target) then
     Result := 'Choose a new or empty application directory. Keep recipes and capture output in a separate folder.';
 end;

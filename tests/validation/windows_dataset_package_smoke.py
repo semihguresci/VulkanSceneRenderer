@@ -46,6 +46,8 @@ ROBOTICS_PREVIEW_LOCAL_LINKS = {
     "Dataset format": "docs/bim-robotics-datasets.md",
     "Project notices": "THIRD_PARTY_NOTICES.md",
 }
+PREVIEW_COLLISION_PATH = "tools/robotics_preview_dataset.py"
+PREVIEW_COLLISION_DIAGNOSTIC = "Setup would replace a file it cannot verify as part of the current robotics preview: "
 # The staged guides use same-line links and images with a bare or angle-wrapped
 # destination, optionally followed by a quoted title. Code examples are prose data.
 HELP_LINK = re.compile(
@@ -1068,16 +1070,21 @@ def installer_lock():
         kernel.CloseHandle(handle)
 
 
-def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, expect_vulkan_loader_retirement=False):
+def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, expect_vulkan_loader_retirement=False,
+                        expect_unowned_preview_collision=False):
     first, first_version = installer_descriptor(v1, app_id=app_id)
     second, second_version = installer_descriptor(v2, app_id=app_id)
     require(first_version < second_version, "The second installer must carry a newer version")
     verify_installer_archive(second, archive, "upgrade")
     upgrade_runtime = Path(archive["relocatedRuntime"])
-    preview_upgrade = (first["portableZip"].endswith("-robotics-preview.zip") and
-                       not second["portableZip"].endswith("-robotics-preview.zip"))
+    first_preview = first["portableZip"].endswith("-robotics-preview.zip")
+    second_preview = second["portableZip"].endswith("-robotics-preview.zip")
+    preview_upgrade = first_preview and not second_preview
+    if expect_unowned_preview_collision:
+        require(app_id == SMOKE_APP_ID and not first_preview and second_preview and not expect_vulkan_loader_retirement,
+                "Preview collision smoke requires an ordinary smoke installer followed by a newer robotics preview smoke installer")
     loader_name = "vulkan-1.dll"
-    if preview_upgrade or expect_vulkan_loader_retirement:
+    if preview_upgrade or expect_vulkan_loader_retirement or expect_unowned_preview_collision:
         upgrade_manifest = read_json(upgrade_runtime / "build-info.json")
     if expect_vulkan_loader_retirement:
         require(upgrade_manifest["portable_vulkan_loader"] is False
@@ -1095,8 +1102,12 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         groups = release_program_groups()
         require(not any(os.path.lexists(group) for group in groups),
                 "A VulkanSceneRenderer Start menu group already exists. Refusing to replace it.")
+    elif expect_unowned_preview_collision:
+        groups = tuple(group.with_name("VulkanSceneRenderer Installer Smoke Test") for group in release_program_groups())
+        require(not any(os.path.lexists(group) for group in groups),
+                "A VulkanSceneRenderer smoke Start menu group already exists. Refusing to replace it.")
     run = runner(work, timeout)
-    if release or preview_upgrade:
+    if release or preview_upgrade or expect_unowned_preview_collision:
         first_archive_work = work / "initial portable package"
         first_archive_work.mkdir()
         first_runtime, first_archive = extract_archive(v1.with_name(first["portableZip"]), first_archive_work,
@@ -1104,6 +1115,14 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         verify_installer_archive(first, first_archive, "initial")
         if preview_upgrade:
             preview_obsolete = preview_files_to_retire(read_json(first_runtime / "build-info.json"), upgrade_manifest)
+        if expect_unowned_preview_collision:
+            initial_info = read_json(first_runtime / "build-info.json")
+            collision_path = safe_relative(PREVIEW_COLLISION_PATH)
+            require(initial_info.get("robotics_preview") is False and upgrade_manifest.get("robotics_preview") is True
+                    and not os.path.lexists(first_runtime / collision_path)
+                    and (upgrade_runtime / collision_path).is_file()
+                    and PREVIEW_COLLISION_PATH in upgrade_manifest["runtime_sha256"],
+                    "Verified ordinary and preview ZIPs do not introduce the expected preview script")
     install = (work / "fresh application directory").resolve()
     project = work / "user-owned project"
     project.mkdir()
@@ -1171,6 +1190,37 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         registrations = registry_rows(app_id)
         require(owned_registrations(registrations, install) and all(row[2] == first["packageVersion"] for row in registrations)
                 and registry_rows(other_app_id) == other_before, "Installer registration changed before the upgrade")
+        if expect_unowned_preview_collision:
+            collision = install / collision_path
+            backup = work / "preserved collision.py"
+            with collision.open("xb") as stream:
+                stream.write(b"# User-owned script at the incoming preview path.\n")
+            collision_fingerprint = fingerprint(collision)
+            require(collision_fingerprint["sha256"] != upgrade_manifest["runtime_sha256"][PREVIEW_COLLISION_PATH],
+                    "The seeded user file unexpectedly matches the incoming script")
+            installed_before = file_snapshot(install)
+            shortcuts_before = [(os.path.lexists(group), file_snapshot(group)) for group in groups]
+            rejection_log = work / "preview-collision.log"
+            rejected = run.run("reject-unowned-preview-collision", upgrade_setup, *args,
+                               f"/DIR={install}", f"/LOG={rejection_log}", expected=7)
+            diagnostic = PREVIEW_COLLISION_DIAGNOSTIC + PREVIEW_COLLISION_PATH
+            log_text = rejection_log.read_text(encoding="utf-8-sig", errors="replace").replace("\\", "/")
+            require(diagnostic.casefold() in log_text.casefold(),
+                    f"Setup did not explain the collision at {PREVIEW_COLLISION_PATH}. See {rejection_log}")
+            require(file_snapshot(install) == installed_before and fingerprint(collision) == collision_fingerprint,
+                    "Rejected setup changed the existing application or user-owned script")
+            require(file_snapshot(project) == original, "Rejected setup changed user-owned recipe or dataset bytes")
+            require(registry_rows(app_id) == registrations and registry_rows(other_app_id) == other_before
+                    and [(os.path.lexists(group), file_snapshot(group)) for group in groups] == shortcuts_before,
+                    "Rejected setup changed installer registrations or shortcuts")
+            require(collision.resolve(strict=True) == collision and backup.parent == work and not os.path.lexists(backup),
+                    "Refusing to move the test collision outside the owned scratch directory")
+            collision.rename(backup)
+            collision_receipt = {"file": PREVIEW_COLLISION_PATH, "exitCode": rejected.returncode,
+                                 "diagnostic": diagnostic, "setupLog": str(rejection_log),
+                                 "unchangedApplicationFiles": len(installed_before), "unchangedProjectFiles": len(original),
+                                 "registrationsAndShortcutsUnchanged": True,
+                                 "preservedUserFile": {"file": str(backup), **collision_fingerprint}}
         run.run("upgrade", upgrade_setup, *args, f"/DIR={install}", f"/LOG={work / 'upgrade.log'}")
         if expect_vulkan_loader_retirement:
             require(not os.path.lexists(app_loader), f"The upgrade left the app-local Vulkan loader in place: {app_loader}")
@@ -1179,6 +1229,13 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
             require(not remaining_preview, f"The upgrade left obsolete preview files in place: {remaining_preview}")
         installed_manifest = installed_identity(install, second["packageVersion"], second["sourceCommit"], app_id=app_id)
         upgraded_payload_count = verify_installed_payload(install, upgrade_runtime, installed_manifest)
+        if expect_unowned_preview_collision:
+            run.run("reinstall-unchanged-preview", upgrade_setup, *args, f"/DIR={install}",
+                    f"/LOG={work / 'reinstall-unchanged-preview.log'}")
+            reinstalled = installed_identity(install, second["packageVersion"], second["sourceCommit"], app_id=app_id)
+            require(verify_installed_payload(install, upgrade_runtime, reinstalled) == upgraded_payload_count,
+                    "Reinstalling the unchanged preview did not preserve the verified payload")
+            collision_receipt.update(upgradeAfterMovingCollision=True, unchangedPreviewReinstalled=True)
         require(file_snapshot(project) == original, "Upgrade changed user-owned recipe or dataset bytes")
         for path, digest in application_files.items():
             require(path.is_file() and fingerprint(path) == digest, f"Upgrade changed or removed the user-owned file: {path}")
@@ -1241,6 +1298,9 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
             "userProjectCaptureRuntime": str(upgrade_runtime),
             "preservedUnrelatedFile": {"file": user_script.relative_to(install).as_posix(), **application_files[user_script]},
         }
+    if expect_unowned_preview_collision:
+        require(fingerprint(backup) == collision_fingerprint, "Retry or uninstall changed the preserved user-owned script")
+        receipt["unownedPreviewCollision"] = collision_receipt
     return receipt
 
 
@@ -1256,6 +1316,8 @@ def main(argv=None):
                         help="Exercise the ordinary installer identity on a clean host instead of the smoke identity")
     parser.add_argument("--expect-vulkan-loader-retirement", action="store_true",
                         help="Verify an installer upgrade from a bundled Vulkan loader to the installed system loader")
+    parser.add_argument("--expect-unowned-preview-collision", action="store_true",
+                        help="Check that a robotics preview smoke installer protects an existing unowned script")
     parser.add_argument("--unsupported-icd", type=Path, help="Optional installed ICD for an adapter below the renderer's Vulkan requirements")
     parser.add_argument("--old-vulkan-loader", type=Path, help="Optional Windows x64 Vulkan loader DLL below Vulkan 1.4")
     parser.add_argument("--verify-system-loader-layout", action="store_true",
@@ -1270,6 +1332,9 @@ def main(argv=None):
         parser.error("--release-installers requires the release ZIP and both ordinary installers")
     if args.expect_vulkan_loader_retirement and not (args.archive and args.installer_v1 and args.installer_v2):
         parser.error("--expect-vulkan-loader-retirement requires the upgrade archive and both installers")
+    if args.expect_unowned_preview_collision and (not (args.archive and args.installer_v1 and args.installer_v2)
+                                                  or args.release_installers or args.expect_vulkan_loader_retirement):
+        parser.error("--expect-unowned-preview-collision requires the preview ZIP and both smoke installers")
     if args.verify_system_loader_layout and not args.archive:
         parser.error("--verify-system-loader-layout requires an archive")
     if args.timeout <= 0:
@@ -1309,7 +1374,8 @@ def main(argv=None):
                     work / "isolated installer lifecycle", args.timeout, args.installer_v1.resolve(strict=True),
                     args.installer_v2.resolve(strict=True), report["archive"],
                     app_id=RELEASE_APP_ID if args.release_installers else SMOKE_APP_ID,
-                    expect_vulkan_loader_retirement=args.expect_vulkan_loader_retirement)
+                    expect_vulkan_loader_retirement=args.expect_vulkan_loader_retirement,
+                    expect_unowned_preview_collision=args.expect_unowned_preview_collision)
         report["passed"] = True
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, AssertionError,
             subprocess.SubprocessError, zipfile.BadZipFile) as error:
