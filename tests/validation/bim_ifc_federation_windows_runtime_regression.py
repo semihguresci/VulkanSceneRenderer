@@ -1559,10 +1559,15 @@ def exercise_terrain(probe, work, expected_revision, large_terrain=False):
             expect_terrain_rollback(editor, picked, ground_key, dtm)
         finally:
             ground.write_bytes(exact_bytes)
-        pick_wall_state(editor, (0, 1.25, 8), 90, arch_key, 'EI 60')
+        wall = pick_wall_state(editor, (0, 1.25, 8), 90, arch_key, 'EI 60')
+        wall_site = check_site_pick(wall, (0, 1.25, .125), 'EPSG:5783', True)
         committed = wait_operation(editor, 'save', path=str(workspace))
         saved = json.loads(workspace.read_bytes())
-        assert saved['version'] == 3 and saved['selection']['ifcGuid'] == WALL_GUID, saved
+        assert saved['version'] == 5 and saved['selection']['ifcGuid'] == WALL_GUID, saved
+        map_pick = committed['siteMap']['pick']
+        check_map_location(map_pick, wall_site[:2])
+        assert 'terrainLayerKey' not in map_pick['selection'], map_pick
+        assert saved['site']['mapSelection'] == map_pick['selection'], saved
         for row, original, path in zip(saved['site']['layers'], committed['site']['layers'], (ground, surface), strict=True):
             assert not Path(row['path']).is_absolute() and (workspace.parent / row['path']).resolve() == path, row
             assert row['fingerprint'] == original['fingerprint'], row
@@ -1572,6 +1577,7 @@ def exercise_terrain(probe, work, expected_revision, large_terrain=False):
         reopened = wait_operation(editor, 'open', path=str(workspace))
         selected_wall(reopened, arch_key, 'EI 60')
         assert reopened['site'] == committed['site'] and visible_terrain(reopened) == {ground_key}, reopened
+        assert reopened['siteMap']['pick']['selection'] == saved['site']['mapSelection'], reopened
         assert reopened['siteLayerDiagnostics'] == ['', ''], reopened
         reopened_stats = terrain_row(reopened, ground_key)
         assert (reopened_stats['tilesRead'], reopened_stats['validSamples'], reopened_stats['totalSamples']) == (2, 68, 70), reopened_stats
@@ -2009,8 +2015,12 @@ def exercise_site_section(probe, work, expected_revision):
         close_number(moved_probe['clearanceMetres'], 0.15625, 1e-6)
         committed = wait_operation(editor, 'save', path=str(workspace))
         saved = json.loads(workspace.read_bytes())
-        assert saved['version'] == 4 and saved['site']['section'] == moved, saved
+        assert saved['version'] == 5 and saved['site']['section'] == moved, saved
         assert saved['selection']['ifcGuid'] == THRESHOLD_GUID, saved
+        map_pick = committed['siteMap']['pick']
+        check_map_location(map_pick, moved_probe['siteMetres'][:2], tolerance=3e-4)
+        assert 'terrainLayerKey' not in map_pick['selection'], map_pick
+        assert saved['site']['mapSelection'] == map_pick['selection'], saved
 
     camera_path = work / 'section-cameras.gltf'
     authored_eye = [0., 2., 35.]
@@ -2020,6 +2030,7 @@ def exercise_site_section(probe, work, expected_revision):
     with running_editor(probe, work / 'editor-section-reopen', reopen_settings, expected_revision) as editor:
         reopened = wait_operation(editor, 'open', path=str(workspace))
         assert reopened['site'] == committed['site'] and reopened['selected']['guid'] == THRESHOLD_GUID, reopened
+        assert reopened['siteMap']['pick']['selection'] == saved['site']['mapSelection'], reopened
         reopened_profile = check_section_profile(reopened, moved, moved_z)
         assert reopened_profile['terrain'] == moved_profile['terrain'] and reopened_profile['ifc'] == moved_profile['ifc']
         project = moved_probe['projectMetres']
