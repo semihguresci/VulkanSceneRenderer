@@ -8,6 +8,7 @@ from pathlib import Path
 from shutil import copyfile
 import subprocess
 from tempfile import mkdtemp
+import time
 
 from bim_sensor_camera_runtime_regression import write_json
 from dataset_capture_jobs_windows_runtime_regression import CaptureEditor
@@ -403,7 +404,70 @@ def verify_follow(exe, work, model, bindings, prefix, full, *, lock_recovery=Fal
                 'snapshotMtimeNanoseconds': published.st_mtime_ns, 'event': event}
 
 
-def exercise(exe, tool, work, model, revision):
+def verify_same_metadata_follow(exe, work, model, bindings, prefix, full, occurrence, revision):
+    watched = work / 'same-metadata-telemetry.json'
+    pending = watched.with_suffix('.tmp')
+    outage_bytes, recovery_bytes = prefix.read_bytes(), full.read_bytes()
+    size = max(len(outage_bytes), len(recovery_bytes))
+    # Trailing JSON whitespace keeps both recordings valid at the same byte size.
+    watched.write_bytes(outage_bytes.ljust(size))
+    pending.write_bytes(recovery_bytes.ljust(size))
+    original, replacement = fingerprint(watched), fingerprint(pending)
+    assert original['byteSize'] == replacement['byteSize'] and original['sha256'] != replacement['sha256']
+
+    def matches(state, timestamp, expected):
+        readings = {row['channel']: row for row in state['readings']}
+        if (not state['following'] or state['recordingStatus'] or state['time'] != timestamp
+                or set(readings) != set(expected)):
+            return False
+        for channel, (quality, value) in expected.items():
+            event = readings[channel]['event']
+            if (not event or event['entityId'] != occurrence or event['source'] != SOURCE
+                    or (event['payload']['quality'], event['payload']['value']) != (quality, value)):
+                return False
+        return True
+
+    with editor_session(exe, work / 'same-metadata-live', model, work) as editor:
+        assert equipment(editor, revision) == occurrence
+        open_bindings(editor, bindings)
+        open_recording(editor, watched, follow=True)
+        outage_readings = {PRESSURE: ('missing', None), CONTACT: ('good', 'open')}
+        outage = editor.state('accepted outage snapshot', lambda state: matches(state, MISSING, outage_readings))
+        before = watched.stat()
+        os.utime(pending, ns=(before.st_atime_ns, before.st_mtime_ns))
+        pending.replace(watched)
+        start = time.monotonic()
+        after = watched.stat()
+        assert after.st_mtime_ns == before.st_mtime_ns and fingerprint(watched) == replacement, after
+
+        expectations = {PRESSURE: ('good', 32.5), CONTACT: ('good', 'closed')}
+        last_observed = outage
+
+        def accepted():
+            nonlocal last_observed
+            last_observed = editor.command('snapshot')
+            return last_observed if matches(last_observed, RECOVERED, expectations) else None
+
+        evidence = work / 'same-metadata-follow.json'
+        # Eight seconds spans many of the 500 ms follow polls in the editor.
+        try:
+            recovered = editor.wait('new readings from equal-size and equal-mtime replacement', accepted, timeout=8)
+        finally:
+            write_json(evidence, {'build': outage['build'], 'original': original, 'replacement': replacement,
+                                  'mtimeBeforeNs': before.st_mtime_ns, 'mtimeAfterNs': after.st_mtime_ns,
+                                  'waitSeconds': time.monotonic() - start, 'initialState': outage,
+                                  'lastObserved': last_observed})
+        displayed = {}
+        for row in recovered['readings']:
+            event = row['event']
+            assert event['timestampNanoseconds'] == RECOVERED, event
+            assert event['receivedTimestampNanoseconds'] == RECOVERED + LAG, event
+            displayed[row['channel']] = (*expectations[row['channel']], row['stale'])
+        verify_displayed_readings(editor, displayed)
+        editor.capture('same-metadata-recovered.png')
+
+
+def exercise(exe, tool, work, model, revision, *, same_metadata_only=False):
     (work / 'vk_layer_settings.txt').write_text('khronos_validation.validate_sync = true\n', encoding='ascii')
     bindings = work / 'equipment-bindings.json'
     original_model = fingerprint(model)
@@ -413,6 +477,10 @@ def exercise(exe, tool, work, model, revision):
     original_bindings = fingerprint(bindings)
     prefix = ingest_fixture(work, tool, model, bindings, include_recovery=False)
     full = ingest_fixture(work, tool, model, bindings, include_recovery=True)
+    if same_metadata_only:
+        verify_same_metadata_follow(exe, work, model, bindings, prefix, full, occurrence, revision)
+        assert fingerprint(model) == original_model and fingerprint(bindings) == original_bindings
+        return
     results = []
     with editor_session(exe, work / 'replay', model, work) as editor:
         assert equipment(editor, revision) == occurrence
@@ -429,6 +497,7 @@ def exercise(exe, tool, work, model, revision):
             results.append(verify_at_time(editor, work, tool, full, occurrence, when, readings))
     live = verify_follow(exe, work, model, bindings, prefix, full)
     locked = verify_follow(exe, work, model, bindings, prefix, full, lock_recovery=True)
+    verify_same_metadata_follow(exe, work, model, bindings, prefix, full, occurrence, revision)
     assert fingerprint(model) == original_model and fingerprint(bindings) == original_bindings
     write_json(work / 'results.json', {'passed': True, 'revision': revision, 'model': original_model,
                                       'bindingFile': original_bindings, 'cursorChecks': results, 'liveRecovery': live,
@@ -541,7 +610,10 @@ def main():
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--expected-revision')
     parser.add_argument('--probe-exe', type=Path)
-    parser.add_argument('--mqtt-broker', type=Path, help='Run the live editor check with a local Mosquitto executable')
+    lane = parser.add_mutually_exclusive_group()
+    lane.add_argument('--mqtt-broker', type=Path, help='Run the live editor check with a local Mosquitto executable')
+    lane.add_argument('--same-metadata-follow-only', action='store_true',
+                      help='Run the native follow check for a replacement with unchanged file size and mtime')
     parser.add_argument('--generate-only', action='store_true')
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -560,6 +632,9 @@ def main():
     if args.mqtt_broker:
         exercise_mqtt(probe, tool, work, model, args.expected_revision, args.mqtt_broker.resolve(strict=True))
         print('PASS native live MQTT editor baseline, broker outage and recovery, and exact replay', flush=True)
+    elif args.same_metadata_follow_only:
+        exercise(probe, tool, work, model, args.expected_revision, same_metadata_only=True)
+        print('PASS native BIM equipment follows a replacement with unchanged file size and mtime', flush=True)
     else:
         exercise(probe, tool, work, model, args.expected_revision)
         print('PASS native BIM equipment authoring, persisted bindings, CLI/replay parity, and live recovery', flush=True)
