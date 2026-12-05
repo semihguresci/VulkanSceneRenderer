@@ -333,6 +333,15 @@ independent FFmpeg output, including frame IDs, exact presentation timestamps,
 pixel format, dimensions and RGB patch colors. An exact seek across each
 boundary checks both the selected frame and its successor.
 
+Vulkan H.264 decode also checks the stream's advertised level against the
+maximum for that device and profile. A level above the supported maximum uses
+software decoding and reports the requested level, device limit, and adapter.
+File playback preserves frame order through a level change. The live decoder
+can return to Vulkan at a supported H.264 IDR on the same connection.
+Use `--vulkan-file-levels DEVICE_ORDINAL` in the same file probe command to
+compare clips at levels 4.0 and 6.0 on a device with a limit between them.
+[Vulkan H.264 decode capabilities](https://docs.vulkan.org/refpages/latest/refpages/source/VkVideoDecodeH264CapabilitiesKHR.html)
+
 A separate left-cropped H.264 clip verifies the opening decoder and every
 frame against forced software decoding. When a Vulkan transfer cannot preserve
 the crop, the clip must fall back while keeping the attempted adapter UUID.
@@ -368,6 +377,8 @@ Run with `--profile-recovery` to test the full switch from 4:2:0 to 4:4:4 and
 back to 4:2:0 on one connection. The test checks delayed frames at both
 boundaries, the independent Vulkan camera, and the exact decoder spans in the
 recorded session when `--renderer` is set.
+Use `--level-recovery --vulkaninfo PATH` to check a level-only 4.0 → 6.0 → 4.0
+sequence and confirm the recovery against the device's reported level limit.
 
 Run with `--startup-profile-recovery` to start the RTSP publication in 4:4:4
 and switch to 4:2:0. The test compares the timed frames in forced Vulkan,

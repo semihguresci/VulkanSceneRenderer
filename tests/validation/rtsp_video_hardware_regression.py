@@ -4,6 +4,7 @@
 import argparse
 from contextlib import ExitStack
 from fractions import Fraction
+from itertools import groupby
 import json
 import math
 import os
@@ -88,43 +89,67 @@ def make_fixture(args, reordered):
     return joined, frames
 
 
-def write_profile_clip(args, path, color, profile, pixel, boundary_color=None):
+def write_profile_clip(args, path, color, profile, pixel, boundary_color=None, *, level=None):
     filters = f"format={pixel}"
     if boundary_color:
         filters += f",drawbox=color={boundary_color}:t=fill:enable='eq(n,0)'"
+    encoded = path.with_name(path.stem + "-level-40.mp4") if level == "6.0" else path
     command([args.ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"color=c={color}:s={SIZE[0]}x{SIZE[1]}:r={RATE}",
              "-vf", filters, "-frames:v", str(PROFILE_SECONDS * RATE), "-an", "-c:v", "libx264", "-threads", "1",
              "-pix_fmt", pixel, "-profile:v", profile, "-tune", "zerolatency", "-preset", "veryfast",
              "-bf", "0" if profile == "baseline" else "2", "-g", str(RATE), "-sc_threshold", "0",
-             "-x264-params", "repeat-headers=1:open-gop=0:b-adapt=0", "-video_track_timescale", str(RTP_CLOCK), path])
+             "-x264-params", "repeat-headers=1:open-gop=0:b-adapt=0", "-video_track_timescale", str(RTP_CLOCK),
+             *(["-level:v", "4.0"] if level else []), encoded])
+    if encoded != path:
+        # Preserve the pictures and all codec settings; change only the SPS level.
+        command([args.ffmpeg, "-nostdin", "-v", "error", "-i", encoded, "-map", "0:v:0", "-c:v", "copy",
+                 "-bsf:v", "h264_metadata=level=60", "-video_track_timescale", str(RTP_CLOCK), path])
     stream, = json.loads(command([args.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_data_hash", "sha256",
-                                  "-show_entries", "stream=profile,pix_fmt,extradata_hash", "-of", "json", path]))["streams"]
+                                  "-show_entries", "stream=profile,pix_fmt,extradata_hash" + (",level" if level else ""),
+                                  "-of", "json", path]))["streams"]
     expected_profile = {"baseline": "Constrained Baseline", "high": "High", "high444": "High 4:4:4 Predictive"}[profile]
     require(stream.get("profile") == expected_profile and stream.get("pix_fmt") == pixel and stream.get("extradata_hash"),
             f"Unexpected H.264 source parameters: {stream}")
+    if level:
+        require(stream.get("level") == int(Fraction(level) * 10), f"The source did not retain H.264 level {level}: {stream}")
     return stream
 
 
-def make_profile_recovery_fixture(args, *, startup=False):
+def make_profile_recovery_fixture(args, *, startup=False, level_only=False):
+    require(not (startup and level_only), "Level recovery requires a supported initial decoder")
     count = PROFILE_SECONDS * RATE
     tracks = [("green", "high444", "yuv444p", None if startup else "blue"),
               ("red", "high", "yuv420p", "magenta")]
     if not startup:
         tracks.insert(0, ("red", "high", "yuv420p", None))
+    if level_only:
+        tracks[1] = ("green", "high", "yuv420p", "blue")
     source_parameters = []
     commands = []
     for ordinal, (color, profile, pixel, boundary_color) in enumerate(tracks):
         path = args.output / f"profile-{ordinal}.mp4"
-        source_parameters.append(write_profile_clip(args, path, color, profile, pixel, boundary_color))
+        level = ("4.0", "6.0", "4.0")[ordinal] if level_only else None
+        source_parameters.append(write_profile_clip(args, path, color, profile, pixel, boundary_color, level=level))
         commands.extend((f"file {path.name}", f"duration {PROFILE_SECONDS}"))
     if not startup:
         require(source_parameters[0] == source_parameters[2],
                 f"Return IDR must have the initial H.264 parameter bytes: {source_parameters}")
+    if level_only:
+        require([row["level"] for row in source_parameters] == [40, 60, 40]
+                and len({row["extradata_hash"] for row in source_parameters}) == 2,
+                f"The level-only fixture must change and restore its parameter sets: {source_parameters}")
     concat = args.output / "join.ffconcat"
     concat.write_text("\n".join(("ffconcat version 1.0", *commands)) + "\n", encoding="ascii")
     joined = args.output / "profile-recovery.mkv"
     command([args.ffmpeg, "-nostdin", "-v", "error", "-f", "concat", "-i", concat,
              "-map", "0:v:0", "-c:v", "copy", joined])
+    if level_only:
+        from video_hardware_runtime_regression import annex_b_h264_sps
+
+        sps = annex_b_h264_sps(args.ffmpeg, joined)
+        require([value for value, _ in groupby(nal[3] for nal in sps)] == [40, 60, 40]
+                and len({nal[1:3] + nal[4:] for nal in sps}) == 1,
+                "The joined RTSP fixture must change only the in-band H.264 level")
     reference = independent_decode(args, joined)
     frames = reference["frames"]
     require(len(frames) == len(tracks) * count, "The joined profile source lost independently decoded frames")
@@ -145,6 +170,19 @@ def make_profile_recovery_fixture(args, *, startup=False):
     return joined, frames
 
 
+def capture_h264_level_capability(args):
+    from video_hardware_runtime_regression import hardware_settings, vulkan_high_decode_level, vulkan_inventory
+
+    environment = hardware_settings("vulkan", "software", shared_device=args.device)
+    device, inventory = vulkan_inventory(args, args.output, "vulkan-level-device", args.device,
+                                         environment, show_video=True)
+    maximum = vulkan_high_decode_level(Path(inventory).read_text(encoding="utf-8"), args.device)
+    require(40 <= maximum < 60,
+            f"Level recovery needs H.264 High progressive support between 4.0 and 5.2, got {maximum / 10:.1f}")
+    return {"deviceOrdinal": args.device, "device": device, "maximumH264Level": maximum,
+            "sourceH264Levels": [40, 60, 40], "inventory": inventory}
+
+
 def wait_publishers(args, front, rear=None):
     publishers = {"front": front, "rear": rear} if rear is not None else {"front": front}
     log = args.output / "mediamtx.log"
@@ -160,8 +198,12 @@ def wait_publishers(args, front, rear=None):
 
 
 def start_probe(stack, args, label, url, backend, *, icd=None):
-    environment = os.environ.copy()
-    environment.update(CONTAINER_VIDEO_DECODE=backend, CONTAINER_VIDEO_DECODE_DEVICE=str(args.device))
+    if getattr(args, "level_recovery", False):
+        from video_hardware_runtime_regression import hardware_settings
+        environment = hardware_settings(backend, "software", shared_device=args.device)
+    else:
+        environment = os.environ.copy()
+        environment.update(CONTAINER_VIDEO_DECODE=backend, CONTAINER_VIDEO_DECODE_DEVICE=str(args.device))
     if icd is not None:
         for key in ("VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE",
                     "VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE", "VK_LOADER_LAYERS_ALLOW", "VK_LAYER_SETTINGS_PATH",
@@ -782,8 +824,9 @@ def verify_profile_recovery_recording(args, offsets, live_frames, *, startup=Fal
             "framesCompared": len(window), "sourceDecodeSpans": spans, "encodeHardware": hardware, "samples": result}
 
 
-def qualify_profile_recovery(args):
-    source, reference = make_profile_recovery_fixture(args)
+def qualify_profile_recovery(args, *, level_only=False):
+    capability = capture_h264_level_capability(args) if level_only else None
+    source, reference = make_profile_recovery_fixture(args, level_only=level_only)
     captured = capture_profile_recovery(args, source)
     _, rear = captured.pop("healthy-rear")
     switch = PROFILE_SECONDS * RTP_CLOCK
@@ -806,11 +849,16 @@ def qualify_profile_recovery(args):
     initial = pictures["vulkan"][0]["hardware"]
     fallback = pictures["vulkan"][RATE]["hardware"]
     recovered = pictures["vulkan"][(PROFILE_SECONDS + 1) * RATE]["hardware"]
+    fallback_reason = (f"H.264 decode level 6.0 exceeds the Vulkan profile's maximum level {capability['maximumH264Level'] / 10:.1f}." if level_only
+                       else "progressive 8-bit 4:2:0 H.264")
     require(initial["backend"] == "vulkan" and initial["surfaceLimit"] == 32 and initial.get("vulkanDeviceUuid")
             and fallback["backend"] == "software" and fallback["surfaceLimit"] == 0
             and fallback.get("vulkanDeviceUuid") == initial["vulkanDeviceUuid"]
-            and "progressive 8-bit 4:2:0 H.264" in fallback["reason"],
-            f"Expected a Vulkan-to-software transition for 4:4:4 H.264: {initial}, {fallback}")
+            and fallback_reason in fallback["reason"],
+            f"Expected an attributed Vulkan-to-software transition: {initial}, {fallback}")
+    if capability:
+        require(initial["vulkanDeviceUuid"] == capability["device"]["deviceUUID"],
+                "RTSP level recovery selected a different Vulkan adapter from its capability inventory")
     require(recovered["backend"] == "vulkan" and recovered["surfaceLimit"] == 32
             and recovered.get("vulkanDeviceUuid") == initial["vulkanDeviceUuid"],
             f"The returning 4:2:0 IDR did not resume the original Vulkan decoder: {recovered}")
@@ -831,8 +879,14 @@ def qualify_profile_recovery(args):
             and all(row["hardware"] == rear[0]["hardware"] and row["hardware"]["backend"] == "vulkan"
                     and color_delta(row["rgb"], PALETTE["yellow"]) <= 4 for row in rear),
             "The independent rear camera changed decoder or lost frames during RTSP recovery")
+    if capability:
+        require(rear[0]["hardware"].get("vulkanDeviceUuid") == capability["device"]["deviceUUID"],
+                "The healthy rear stream selected a different Vulkan adapter during level recovery")
     result = {"relativeRtpPts": offsets, "fallbackOffset": 0, "recoveryOffset": switch, "rearFrames": len(rear),
               "hardware": {"initial": initial, "fallback": fallback, "restored": recovered}}
+    if capability:
+        result["levelCapability"] = capability
+        result["sourceParameterSets"] = json.loads((args.output / "independent-source.json").read_bytes())["parameterSets"]
     if args.renderer:
         result["archive"] = verify_profile_recovery_recording(args, offsets, pictures["vulkan"])
     return result
@@ -1053,14 +1107,21 @@ def main():
     lane.add_argument("--aspect-ratio", choices=("software", "vulkan"),
                       help="Run only the midstream aspect change with software or with both decoders")
     lane.add_argument("--profile-recovery", action="store_true", help="Recover Vulkan on the next compatible in-band H.264 profile")
+    lane.add_argument("--level-recovery", action="store_true",
+                      help="Verify level-only High 4.0 to 6.0 to 4.0 fallback when the reported maximum is below 6.0")
     lane.add_argument("--startup-profile-recovery", action="store_true",
                       help="Recover Vulkan from a startup H.264 profile rejection on the first compatible IDR")
     parser.add_argument("--no-video-icd", type=Path, help="Also exercise a Vulkan ICD without video for startup recovery")
+    parser.add_argument("--vulkaninfo", type=Path, help="VulkanInfo with --show-video-props (required for --level-recovery)")
     parser.add_argument("--renderer", type=Path, help="Also record and sample the stream with the production camera recorder")
     parser.add_argument("--record-encoding", choices=("h264Mp4", "ffv1Matroska"), default="h264Mp4",
                         help="Record H.264 MP4 with the tested backend or use software FFV1")
     parser.add_argument("--ffv1-near-square", action="store_true", help="Test exact FFV1 archive aspect near square pixels")
     args = parser.parse_args()
+    if args.level_recovery and args.vulkaninfo is None:
+        parser.error("--level-recovery requires --vulkaninfo for independent level support evidence")
+    if args.vulkaninfo is not None:
+        args.vulkaninfo = args.vulkaninfo.resolve(strict=True)
     if args.ffv1_near_square and not (args.aspect_ratio and args.renderer and args.record_encoding == "ffv1Matroska"):
         parser.error("--ffv1-near-square requires --aspect-ratio, --renderer and --record-encoding ffv1Matroska")
     if args.no_video_icd is not None:
@@ -1079,10 +1140,14 @@ def main():
         write_json(output / "results.json", qualify_aspect_ratio(args))
         print(output / "results.json")
         return
-    if args.profile_recovery or args.startup_profile_recovery:
+    if args.profile_recovery or args.startup_profile_recovery or args.level_recovery:
         args.output = output
-        qualify_profile = qualify_startup_profile_recovery if args.startup_profile_recovery else qualify_profile_recovery
-        write_json(output / "results.json", qualify_profile(args))
+        if args.level_recovery:
+            result = qualify_profile_recovery(args, level_only=True)
+        else:
+            qualify_profile = qualify_startup_profile_recovery if args.startup_profile_recovery else qualify_profile_recovery
+            result = qualify_profile(args)
+        write_json(output / "results.json", result)
         print(output / "results.json")
         return
     args.output = output / "startup-crop"

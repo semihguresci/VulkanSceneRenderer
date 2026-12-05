@@ -764,9 +764,11 @@ def physical_vulkan_device(summary, ordinal, *, allow_masked_uuid=False, allow_s
     return device
 
 
-def vulkan_inventory(args, work, label, ordinal, environment, *, allow_masked_uuid=False, allow_software_icd=False):
+def vulkan_inventory(args, work, label, ordinal, environment, *, allow_masked_uuid=False, allow_software_icd=False,
+                     show_video=False):
     # VulkanInfo's Win32 WSI probe can hang with CREATE_NO_WINDOW.
-    report = command([args.vulkaninfo, "--text"], env=environment, creationflags=0).decode("utf-8", errors="replace")
+    flags = ["--text", "--show-video-props"] if show_video else ["--text"]
+    report = command([args.vulkaninfo, *flags], env=environment, creationflags=0).decode("utf-8", errors="replace")
     inventory = work / f"{label}.txt"
     inventory.write_text(report, encoding="utf-8")
     return physical_vulkan_device(report, ordinal, allow_masked_uuid=allow_masked_uuid,
@@ -822,6 +824,172 @@ def verify_vulkan_encode_device(report, ordinal, device):
         require(encoder["backend"] == "vulkan" and encoder["device"] == device["deviceName"],
                 f"Vulkan ordinal {ordinal} did not encode on the inventoried adapter")
         verify_vulkan_device_uuid(encoder, ordinal, device, "encoder")
+
+
+def vulkan_high_decode_level(report, ordinal):
+    sections = re.split(r"(?m)^GPU([0-9]+):[ \t]*$", report)
+    device = dict(zip(map(int, sections[1::2]), sections[2::2], strict=True))[ordinal]
+    levels = []
+    for profile in re.split(r"(?m)^Video Profile Definition:", device)[1:]:
+        definition, _, caps = profile.partition("Video Profile Capabilities:")
+        if not all(token in definition for token in (
+            "VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR", "STD_VIDEO_H264_PROFILE_IDC_HIGH\n",
+            "VIDEO_DECODE_H264_PICTURE_LAYOUT_PROGRESSIVE_KHR", "VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR",
+        )) or definition.count("VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR") != 2:
+            continue
+        matches = re.findall(r"(?m)^[ \t]+maxLevelIdc\s*=\s*STD_VIDEO_H264_LEVEL_IDC_([0-9])_([0-9])\s*$", caps)
+        require(len(matches) == 1, "VulkanInfo did not report a unique H.264 High progressive decode level")
+        major, minor = matches[0]
+        levels.append(int(major + minor))
+    require(len(levels) == 1, "VulkanInfo did not identify one progressive 8-bit 4:2:0 H.264 High decode profile")
+    return levels[0]
+
+
+def require_vulkan_level_fallback(decoder, ordinal, device, level, maximum):
+    hardware_details(decoder, "software", "decode level fallback", fallback=True)
+    verify_vulkan_device_uuid(decoder, ordinal, device, "decode level fallback")
+    reason = decoder["reason"].casefold()
+    require(decoder["surfaceLimit"] == 0 and reason.startswith(f"vulkan on {device['deviceName']}".casefold())
+            and all(token in reason for token in ("h.264", "level", f"{level / 10:.1f}", f"{maximum / 10:.1f}")),
+            f"Fallback did not explain the H.264 level limit: {decoder}")
+
+
+def annex_b_h264_sps(ffmpeg, movie):
+    annex_b = command([ffmpeg, "-nostdin", "-v", "error", "-i", movie, "-map", "0:v:0", "-c:v", "copy",
+                       "-bsf:v", "h264_mp4toannexb", "-f", "h264", "-"])
+    return [nal for nal in re.split(rb"\x00\x00(?:\x00)?\x01", annex_b) if len(nal) >= 4 and (nal[0] & 31) == 7]
+
+
+def verify_vulkan_level_join(args, work, paths, levels, device, maximum):
+    ordinal = args.vulkan_file_levels
+    name = f"levels-{levels[0]}-{levels[1]}"
+    playlist = work / f"{name}.ffconcat"
+    playlist.write_text("ffconcat version 1.0\n" + "".join(f"file {path.name}\n" for path in paths), encoding="ascii")
+    movie = playlist.with_suffix(".mkv")
+    flags = ["-nostdin", "-v", "error"]
+    command([args.ffmpeg, *flags, "-f", "concat", "-safe", "1", "-i", playlist, "-map", "0:v:0",
+             "-c:v", "copy", movie])
+    sps = annex_b_h264_sps(args.ffmpeg, movie)
+    require(tuple(dict.fromkeys(nal[3] for nal in sps)) == tuple(dict.fromkeys(levels))
+            and len({nal[1:3] + nal[4:] for nal in sps}) == 1,
+            f"{name} did not preserve the joined in-band H.264 parameter sets with only the level changed")
+
+    stream, frames, timestamps = read_frames(args.ffprobe, movie)
+    boundary = args.frames
+    require(len(frames) == boundary * 2 and frames[boundary]["key_frame"] == 1 and timestamps[0] == 0
+            and all(a < b for a, b in zip(timestamps, timestamps[1:]))
+            and all((frame["width"], frame["height"], frame["pix_fmt"]) == (WIDTH * SCALE, HEIGHT * SCALE, "yuv420p")
+                    for frame in frames), f"{name} changed the expected frame count, coded geometry, or timeline")
+    ids, colors = visible_frames(args.ffmpeg, movie, len(frames))
+    require(ids == list(range(boundary)) * 2, f"{name} reordered the independently decoded charts")
+    original = fingerprint(movie)
+    reports = {}
+    for mode in ("software", "vulkan"):
+        env = hardware_settings(mode, "software", shared_device=ordinal)
+        trial, = json.loads(command([args.media_probe, "-", movie], env=env))["tracks"]
+        write_json(work / f"{name}-{mode}-probe.json", trial)
+        reports[mode] = trial
+        base = Fraction(trial["timeBase"]["numerator"], trial["timeBase"]["denominator"])
+        require([frame["id"] for frame in trial["frames"]] == ids
+                and tuple(frame["pts"] * base for frame in trial["frames"]) == timestamps,
+                f"{name} {mode} changed the exact frame identities or presentation times")
+        require(max_rgb_delta([frame["rgb"] for frame in trial["frames"]], colors) <= MAX_CHART_RGB_DELTA,
+                f"{name} {mode} decoded different colors from the independent reference")
+    software, vulkan = (reports[mode]["frames"] for mode in ("software", "vulkan"))
+    for frame in software:
+        hardware_details(frame["hardware"], "software", name)
+    first_software = next((index for index, frame in enumerate(vulkan) if frame["hardware"]["backend"] == "software"),
+                          len(vulkan))
+    if levels[1] > maximum:
+        # A new IDR can trigger a fallback while earlier B-frames are still delayed.
+        require(0 < first_software <= boundary and first_software >= boundary - stream["has_b_frames"],
+                f"{name} did not switch at the new level within the decoder's reorder delay: {first_software}")
+    else:
+        require(first_software == len(vulkan), f"{name} unnecessarily left Vulkan at the joined IDR")
+    for index, frame in enumerate(vulkan):
+        if index < first_software:
+            decoder = hardware_details(frame["hardware"], "vulkan", name)
+            require(decoder["device"] == device["deviceName"], f"{name} picked the wrong Vulkan device")
+            verify_vulkan_device_uuid(decoder, ordinal, device, name)
+        else:
+            require_vulkan_level_fallback(frame["hardware"], ordinal, device, levels[1], maximum)
+    delta = max_rgb_delta([frame["rgb"] for frame in software], [frame["rgb"] for frame in vulkan])
+    require(delta <= MAX_CHART_RGB_DELTA and fingerprint(movie) == original,
+            f"{name} diverged from software decoding or changed its source")
+    return {"source": str(movie), "fingerprint": original, "levels": levels, "firstChangedFrame": boundary,
+            "firstSoftwareFrame": first_software, "maximumRgbPatchDelta": delta, "decoders": reports}
+
+
+def verify_vulkan_file_levels(args, work):
+    ordinal = args.vulkan_file_levels
+    environment = hardware_settings("vulkan", "software", shared_device=ordinal)
+    device, inventory = vulkan_inventory(args, work, "vulkan-file-level-device", ordinal, environment, show_video=True)
+    maximum = vulkan_high_decode_level(Path(inventory).read_text(encoding="utf-8"), ordinal)
+    supported, unsupported = 40, 60
+    require(supported <= maximum < unsupported,
+            f"This case needs an H.264 High progressive Vulkan decode level between 4.0 and 5.2, got {maximum / 10:.1f}")
+
+    rate = RATE[0]
+    charts = work / "charts"
+    queue = make_chart_queue(charts, 0, args.frames, rate)
+    flags = ["-nostdin", "-v", "error"]
+    base, higher = work / "h264-level-40.mp4", work / "h264-level-60.mp4"
+    command([args.x264, *flags, "-framerate", str(rate), "-i", charts / "frame-%04d.png",
+             "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", "-threads", "1",
+             "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-profile:v", "high",
+             "-level:v", "4.0", "-bf", "2", "-g", str(rate), "-sc_threshold", "0", "-colorspace", "bt709",
+             "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", base])
+    # Change the advertised SPS level without re-encoding the source pictures.
+    command([args.ffmpeg, *flags, "-i", base, "-map", "0:v:0", "-c:v", "copy", "-bsf:v",
+             f"h264_metadata=level={unsupported}", higher])
+    timestamps = tuple(Fraction(tick, rate) for tick in range(args.frames))
+    tracks = []
+    for level, path in ((supported, base), (unsupported, higher)):
+        stream, frames, pts = read_frames(args.ffprobe, path)
+        require((stream["codec_name"], stream["profile"], stream["level"], stream["pix_fmt"],
+                 stream["width"], stream["height"], stream["field_order"])
+                == ("h264", "High", level, "yuv420p", WIDTH * SCALE, HEIGHT * SCALE, "progressive")
+                and pts == timestamps and any(frame["pict_type"] == "B" for frame in frames),
+                f"Wrong H.264 level, scan, dimensions, or timestamps in {path}")
+        tracks.append(Track(len(tracks) + 1, path.name, path, queue, rate, 0, args.frames, pts))
+    source_hashes = {track.name: fingerprint(track.clip) for track in tracks}
+    before, after = (visible_frames(args.ffmpeg, track.clip, track.count) for track in tracks)
+    require(before == after and before[0] == list(range(args.frames)),
+            "Changing the H.264 level altered the visible source frames")
+
+    report = {"device": device, "deviceOrdinal": ordinal, "deviceInventory": inventory,
+              "maximumH264HighDecodeLevel": maximum, "tracks": source_hashes, "cases": {}}
+    for track, level, expected in zip(tracks, (supported, unsupported), ("vulkan", "software"), strict=True):
+        software = run_api_probe(args, work, f"level-{level}-software-reference", [track], decode="software",
+                                 encode="software", expected_decode="software", expected_encode="software",
+                                 shared_device=ordinal)
+        requested = run_api_probe(args, work, f"level-{level}-vulkan-request", [track], decode="vulkan",
+                                  encode="software", expected_decode=expected, expected_encode="software",
+                                  shared_device=ordinal)
+        trial, = requested["tracks"]
+        reference, = software["tracks"]
+        require(trial["encodeHardware"] == reference["encodeHardware"]
+                and trial["encodeHardware"]["reason"] == "Software encoding selected.",
+                "The decode policy changed the independent software encoder")
+        if expected == "vulkan":
+            verify_vulkan_decode_device(requested, ordinal, device)
+        else:
+            for decoder in (trial["decodeHardware"], *(frame["hardware"] for frame in trial["frames"])):
+                require_vulkan_level_fallback(decoder, ordinal, device, level, maximum)
+            reference_export, = software["independentOutputs"]
+            fallback_export, = requested["independentOutputs"]
+            for key in ("visibleIds", "presentationTimestamps", "rgbPatchSha256"):
+                require(fallback_export[key] == reference_export[key], f"Level fallback changed exported {key}")
+        report["cases"][str(level)] = {
+            "softwareReference": software, "vulkanRequest": requested,
+            "maximumRgbPatchDeltas": compare_api(software, requested),
+            "maximumExportRgbPatchDeltas": compare_independent_api_exports(software, requested),
+        }
+    report["joins"] = [verify_vulkan_level_join(args, work, (base, end), (supported, level), device, maximum)
+                       for end, level in ((base, supported), (higher, unsupported))]
+    require({track.name: fingerprint(track.clip) for track in tracks} == source_hashes,
+            "The level comparison changed its source clips")
+    return report
 
 
 def verify_vulkan_decode_only(report, ordinal, device, reasons, *, masked_reference_uuid=None):
@@ -1200,6 +1368,8 @@ def main():
                        help="Qualify exact seeks across an HEVC 8-to-10-bit switch on the specified CUDA device")
     modes.add_argument("--vulkan-format-changes", type=int, metavar="DEVICE_ORDINAL",
                        help="Qualify H.264 resolution changes and chroma fallback on the specified Vulkan decode device")
+    modes.add_argument("--vulkan-file-levels", type=int, metavar="DEVICE_ORDINAL",
+                       help="Qualify H.264 file playback below and above the Vulkan device level limit")
     modes.add_argument("--physical-decode-only", type=int, metavar="DEVICE_ORDINAL",
                        help="Force both Vulkan directions on a physical GPU with H.264 decode and no H.264 encode capability")
     modes.add_argument("--simulated-decode-only-layer-dir", type=Path, metavar="DIRECTORY",
@@ -1211,6 +1381,7 @@ def main():
     args = parser.parse_args()
     physical = args.physical_decode_only is not None
     simulated = args.simulated_decode_only_layer_dir is not None
+    vulkan_levels = args.vulkan_file_levels is not None
     restricted_decode = physical or simulated
     restricted_media = restricted_decode or args.no_video_only
     coded_format = args.cuda_coded_format_seek is not None
@@ -1226,11 +1397,14 @@ def main():
         if args.x265:
             parser.error("--x265 requires --cuda-coded-format-seek")
         if not vulkan_format:
-            require(12 <= args.frames <= 160 and (restricted_media or args.fixture_only or args.api_only or args.frames >= 96),
+            require(12 <= args.frames <= 160 and (restricted_media or vulkan_levels or args.fixture_only or args.api_only or args.frames >= 96),
                     "Use 12 to 160 frames or at least 96 for interactive playback")
     if vulkan_format and (not 0 <= args.vulkan_format_changes <= 255 or args.backend != "vulkan"
                           or args.no_video_icd or args.probe_exe or args.expected_revision):
         parser.error("--vulkan-format-changes requires a Vulkan device ordinal from 0 to 255 and uses only the media probe")
+    if vulkan_levels and (not 0 <= args.vulkan_file_levels <= 255 or args.backend != "vulkan"
+                          or args.no_video_icd or args.probe_exe or args.expected_revision):
+        parser.error("--vulkan-file-levels requires a Vulkan device ordinal from 0 to 255 and uses only the media probe")
     if physical and not 0 <= args.physical_decode_only <= 255:
         parser.error("--physical-decode-only requires a Vulkan device ordinal from 0 to 255")
     if restricted_decode and (args.backend != "vulkan" or args.no_video_icd or args.probe_exe or args.expected_revision):
@@ -1243,7 +1417,7 @@ def main():
         parser.error("--simulated-decode-only-device requires the Profiles layer directory and an ordinal from 0 to 255")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     args.build_dir = args.build_dir.resolve(strict=True)
-    if not (restricted_media or coded_format or vulkan_format):
+    if not (restricted_media or coded_format or vulkan_format or vulkan_levels):
         args.renderer = (args.build_dir / "VulkanSceneRenderer.exe").resolve(strict=True)
     if not args.media_probe:
         args.media_probe = args.build_dir / "tests" / "video_hardware_probe.exe"
@@ -1262,6 +1436,11 @@ def main():
         report = verify_vulkan_format_changes(args, work / "vulkan-format-changes", args.vulkan_format_changes)
         write_json(work / "results.json", {"vulkanFormatChanges": report})
         print("Vulkan H.264 format-change regression passed", flush=True)
+        return
+    if vulkan_levels:
+        report = verify_vulkan_file_levels(args, work)
+        write_json(work / "results.json", {"vulkanFileLevels": report})
+        print("Vulkan H.264 file level regression passed", flush=True)
         return
     if physical:
         environment = hardware_settings("vulkan", "vulkan", vk_icd=args.physical_decode_only_icd,

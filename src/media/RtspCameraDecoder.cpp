@@ -350,6 +350,7 @@ class PacketTap {
             parser_->coded_width > 0 && parser_->coded_height > 0) {
           const auto fieldOrder = parser_->field_order;
           idrProfile_ = HardwareVideoProfile{.codec = AV_CODEC_ID_H264, .profile = parserCodec_->profile,
+              .level = parserCodec_->level,
               .pixelFormat = static_cast<AVPixelFormat>(parser_->format),
               .width = static_cast<uint32_t>(parser_->coded_width), .height = static_cast<uint32_t>(parser_->coded_height),
               .interlaced = parser_->picture_structure != AV_PICTURE_STRUCTURE_FRAME ||
