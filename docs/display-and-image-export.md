@@ -272,6 +272,9 @@ with known color patches and an independent decode oracle. Set
 `CONTAINER_VIDEO_TEST_FIXTURES` to the generated directory to run the enabled
 decoder tests. The native Windows replay drives the actual controls and checks
 the presented frame counter and colors in viewport captures.
+Set `CONTAINER_CAMERA_SESSION_TEST_ARCHIVE` to a finalized recording from the
+[camera session regression](../tests/validation/camera_session_runtime_regression.py)
+to include the independent archive pause and resume test.
 
 ```powershell
 python -B tests/validation/video_pts_fixtures.py --encoder C:/Tools/ffmpeg.exe `

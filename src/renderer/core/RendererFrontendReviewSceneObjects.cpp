@@ -600,7 +600,7 @@ struct ReviewVideoPanel {
       auto view = archive->snapshot();
       if (view.speed != settings.speed) archive->setSpeed(settings.speed);
       canSeek = view.status != PlaybackStatus::Failed && view.status != PlaybackStatus::Unavailable;
-      canPlay = canSeek && (settings.sessionTime ? sessionStart && sessionEnd : bool(view.frame));
+      canPlay = canSeek && (settings.sessionTime ? sessionStart && sessionEnd : view.canTogglePlayback);
       playing = sessionClock.has_value() || view.status == PlaybackStatus::Playing;
       status = playbackStatus(playing ? PlaybackStatus::Playing : view.status);
       detail = view.message.empty() ? archiveAvailability(view.availability) : view.message;
