@@ -23,6 +23,21 @@
 #endsub
 #for {PreviewPathIndex = 0; PreviewPathIndex < DimOf(RoboticsPreviewPaths); PreviewPathIndex++} CollectPreviewPath
 
+; Embed the staged file names so uninstall can identify the current FFmpeg payload.
+#define FfmpegEvidenceInstallPath "third_party_licenses\ffmpeg"
+#define FfmpegEvidenceMask AddBackslash(StageDirectory) + FfmpegEvidenceInstallPath + "\*"
+#define public StagedFfmpegEvidenceNames "|"
+#define public EvidenceFindHandle
+#define EvidenceFindResult
+#sub CollectFfmpegEvidence
+  #define EvidenceName FindGetFileName(EvidenceFindHandle)
+  #expr StagedFfmpegEvidenceNames = StagedFfmpegEvidenceNames + LowerCase(EvidenceName) + "|"
+#endsub
+#for {EvidenceFindHandle = EvidenceFindResult = FindFirst(FfmpegEvidenceMask, faReadOnly | faHidden | faSysFile); EvidenceFindResult; EvidenceFindResult = FindNext(EvidenceFindHandle)} CollectFfmpegEvidence
+#if EvidenceFindHandle
+  #expr FindClose(EvidenceFindHandle)
+#endif
+
 #if FileExists(AddBackslash(StageDirectory) + "vulkan-1.dll")
   #define StagedAppLocalVulkan "True"
 #else
@@ -70,12 +85,14 @@ const
   PathNotFound = 3;
   MaxManifestBytes = 1024 * 1024;
   ShaderDirectory = 'spv_shaders/';
+  FfmpegEvidenceDirectory = 'third_party_licenses/ffmpeg/';
   RendererName = 'vulkanscenerenderer.exe';
   VulkanLoaderName = 'vulkan-1.dll';
   VulkanLoaderBackupName = 'vulkan-1.dll.container-upgrade';
   IncomingHasAppLocalVulkan = {#StagedAppLocalVulkan};
   PreviewPaths = '{#KnownPreviewPaths}';
   IncomingPreviewPaths = '{#StagedPreviewPaths}';
+  IncomingFfmpegEvidenceNames = '{#StringChange(StagedFfmpegEvidenceNames, "'", "''")}';
 
 type
   TRuntimeHash = record
@@ -89,6 +106,8 @@ var
   StagedVulkanLoader: String;
   PreservedPreviewDirectory: String;
   PreservedPreviewFiles: TArrayOfString;
+  PreservedFfmpegDirectory: String;
+  PreservedFfmpegFiles: TArrayOfString;
 
 function ReadPathAttributes(const Path: String): Cardinal;
   external 'GetFileAttributesW@kernel32.dll stdcall';
@@ -130,23 +149,26 @@ begin
       ((Value >= 'A') and (Value <= 'F'));
 end;
 
-function PlainRuntimeName(const Name, Extension: String): Boolean;
+function PlainPackageBasename(const Name: String; AllowPlus: Boolean): Boolean;
 var
-  StemLength, I: Integer;
+  Dot, I: Integer;
   Letter: Char;
   DeviceName, DevicePrefix: String;
 begin
   Result := False;
-  StemLength := Length(Name) - Length(Extension);
-  if (StemLength < 1) or (Copy(Name, StemLength + 1, Length(Extension)) <> Extension) then Exit;
-  for I := 1 to StemLength do
+  if Name = '' then Exit;
+  if Name[Length(Name)] = '.' then Exit;
+  for I := 1 to Length(Name) do
   begin
     Letter := Name[I];
     if not IsDigit(Letter) and ((Letter < 'a') or (Letter > 'z')) and
-        ((I = 1) or ((Letter <> '.') and (Letter <> '-') and (Letter <> '_'))) then Exit;
+        ((I = 1) or ((Letter <> '.') and (Letter <> '-') and (Letter <> '_') and
+        ((Letter <> '+') or not AllowPlus))) then Exit;
   end;
   // Windows reserves device names even when they have an extension.
-  DeviceName := Copy(Name, 1, Pos('.', Name) - 1);
+  Dot := Pos('.', Name);
+  DeviceName := Name;
+  if Dot > 0 then DeviceName := Copy(Name, 1, Dot - 1);
   if (DeviceName = 'con') or (DeviceName = 'prn') or (DeviceName = 'aux') or (DeviceName = 'nul') then Exit;
   if Length(DeviceName) = 4 then
   begin
@@ -156,10 +178,27 @@ begin
   Result := True;
 end;
 
+function PlainRuntimeName(const Name, Extension: String): Boolean;
+var
+  StemLength: Integer;
+begin
+  StemLength := Length(Name) - Length(Extension);
+  Result := (StemLength > 0) and (Copy(Name, StemLength + 1, Length(Extension)) = Extension) and
+      PlainPackageBasename(Name, False);
+end;
+
+function FfmpegEvidenceBasename(const Name: String): Boolean;
+begin
+  // Match the redistribution packager's direct Windows basename policy.
+  Result := (Length(Name) <= 128) and PlainPackageBasename(Name, True);
+end;
+
 function ManagedRuntimeName(const Name: String): Boolean;
 begin
   if Pos(ShaderDirectory, Name) = 1 then
     Result := PlainRuntimeName(Copy(Name, Length(ShaderDirectory) + 1, Length(Name)), '.spv')
+  else if Pos(FfmpegEvidenceDirectory, Name) = 1 then
+    Result := FfmpegEvidenceBasename(Copy(Name, Length(FfmpegEvidenceDirectory) + 1, Length(Name)))
   else
     Result := PlainRuntimeName(Name, '.dll') or
         ((Pos('|', Name) = 0) and (Pos('|' + Name + '|', PreviewPaths) > 0));
@@ -543,12 +582,12 @@ begin
   Result := PlainDirectoryTree(Path);
 end;
 
-function CreatePreviewPreservationDirectory(const Target: String): String;
+function CreatePreservationDirectory(const Target, Kind: String): String;
 var
   Base: String;
   Number: Integer;
 begin
-  Base := AddBackslash(Target) + 'Preserved robotics preview files';
+  Base := AddBackslash(Target) + 'Preserved ' + Kind + ' files';
   Result := Base;
   Number := 1;
   while ReadPathAttributes(Result) <> InvalidFileAttributes do
@@ -557,18 +596,38 @@ begin
     Result := Base + ' (' + IntToStr(Number) + ')';
   end;
   if not PlainDirectoryTree(Target) or not CreateDir(Result) or not PlainDirectoryTree(Result) then
-    RaiseException('Could not create the robotics preview preservation folder: ' + Result);
+    RaiseException('Could not create the ' + Kind + ' preservation folder: ' + Result);
+end;
+
+procedure PreserveOptionalFile(const Target, Path, Kind: String; var Directory: String;
+  var Files: TArrayOfString);
+var
+  Backup: String;
+  Index: Integer;
+begin
+  if not PlainDirectoryTree(ExtractFileDir(Path)) or not PlainFile(Path) then
+    RaiseException('Could not protect the retained ' + Kind + ' file: ' + Path);
+  if Directory = '' then Directory := CreatePreservationDirectory(Target, Kind);
+  Backup := AddBackslash(Directory) + ExtractFileName(Path);
+  Index := GetArrayLength(Files);
+  SetArrayLength(Files, Index + 1);
+  Files[Index] := Path;
+  if not PlainDirectoryTree(Directory) or not RenameFile(Path, Backup) then
+  begin
+    SetArrayLength(Files, Index);
+    RaiseException('Could not protect the retained ' + Kind + ' file: ' + Path);
+  end;
+  Log('Temporarily preserved omitted ' + Kind + ' file: ' + Path + ' in ' + Directory);
 end;
 
 procedure PreserveOmittedPreviewFiles;
 var
   Names: TArrayOfString;
-  Target, Name, Path, Backup: String;
+  Target, Name, Path: String;
   I, PathError: Integer;
 begin
   Target := RemoveBackslashUnlessRoot(ExpandFileName(ExpandConstant('{app}')));
   Names := StringSplit(PreviewPaths, ['|'], stExcludeEmpty);
-  SetArrayLength(PreservedPreviewFiles, GetArrayLength(Names));
   for I := 0 to GetArrayLength(Names) - 1 do
   begin
     Name := Names[I];
@@ -582,46 +641,75 @@ begin
       if (PathError = FileNotFound) or (PathError = PathNotFound) then Continue;
       RaiseException('Could not access the retained robotics preview path: ' + Path);
     end;
-    if not PlainDirectoryTree(ExtractFileDir(Path)) or not PlainFile(Path) then
-      RaiseException('Could not protect the retained robotics preview file: ' + Path);
-    if PreservedPreviewDirectory = '' then
-      PreservedPreviewDirectory := CreatePreviewPreservationDirectory(Target);
-    Backup := AddBackslash(PreservedPreviewDirectory) + ExtractFileName(Path);
-    if not PlainDirectoryTree(PreservedPreviewDirectory) or not RenameFile(Path, Backup) then
-      RaiseException('Could not protect the retained robotics preview file: ' + Path);
-    PreservedPreviewFiles[I] := Path;
-    Log('Temporarily preserved omitted robotics preview file: ' + Path + ' in ' + PreservedPreviewDirectory);
+    PreserveOptionalFile(Target, Path, 'robotics preview', PreservedPreviewDirectory, PreservedPreviewFiles);
   end;
 end;
 
-procedure RestoreOmittedPreviewFiles;
+procedure PreserveOmittedFfmpegFiles;
+var
+  Target, Directory, Name: String;
+  Entry: TFindRec;
+  Paths: TArrayOfString;
+  I: Integer;
+begin
+  Target := RemoveBackslashUnlessRoot(ExpandFileName(ExpandConstant('{app}')));
+  Directory := AddBackslash(Target) + '{#FfmpegEvidenceInstallPath}';
+  if not DirExists(Directory) then Exit;
+  if not PlainDirectoryTree(Directory) then
+    RaiseException('Could not protect retained FFmpeg redistribution files in: ' + Directory);
+  if FindFirst(AddBackslash(Directory) + '*', Entry) then
+  try
+    repeat
+      Name := Lowercase(Entry.Name);
+      if ((Entry.Attributes and DirectoryAttribute) = 0) and FfmpegEvidenceBasename(Name) and
+          (Pos('|' + Name + '|', IncomingFfmpegEvidenceNames) = 0) then
+      begin
+        I := GetArrayLength(Paths);
+        SetArrayLength(Paths, I + 1);
+        Paths[I] := AddBackslash(Directory) + Entry.Name;
+      end;
+    until not FindNext(Entry);
+  finally
+    FindClose(Entry);
+  end;
+  for I := 0 to GetArrayLength(Paths) - 1 do
+    PreserveOptionalFile(Target, Paths[I], 'FFmpeg redistribution', PreservedFfmpegDirectory, PreservedFfmpegFiles);
+end;
+
+procedure RestoreOptionalFiles(const Kind: String; var Directory: String; var Files: TArrayOfString);
 var
   I: Integer;
   Path, Backup: String;
   RestoreFailed: Boolean;
 begin
-  if PreservedPreviewDirectory = '' then Exit;
+  if Directory = '' then Exit;
   RestoreFailed := False;
-  for I := 0 to GetArrayLength(PreservedPreviewFiles) - 1 do
+  for I := 0 to GetArrayLength(Files) - 1 do
   begin
-    Path := PreservedPreviewFiles[I];
-    if Path = '' then Continue;
-    Backup := AddBackslash(PreservedPreviewDirectory) + ExtractFileName(Path);
-    if PlainDirectoryTree(PreservedPreviewDirectory) and PlainFile(Backup) and
+    Path := Files[I];
+    Backup := AddBackslash(Directory) + ExtractFileName(Path);
+    if PlainDirectoryTree(Directory) and PlainFile(Backup) and
         CreatePlainDirectoryTree(ExtractFileDir(Path)) and RenameFile(Backup, Path) then
-      Log('Restored retained robotics preview file: ' + Path)
+      Log('Restored retained ' + Kind + ' file: ' + Path)
     else
     begin
       RestoreFailed := True;
-      Log('Could not restore retained robotics preview file: ' + Path + '. Preserved path: ' + Backup);
+      Log('Could not restore retained ' + Kind + ' file: ' + Path + '. Preserved path: ' + Backup);
     end;
   end;
   if RestoreFailed then
-    SuppressibleMsgBox('Uninstall left preserved robotics preview files in: ' + PreservedPreviewDirectory,
+    SuppressibleMsgBox('Uninstall left preserved ' + Kind + ' files in: ' + Directory,
         mbInformation, MB_OK, IDOK)
-  else if PlainDirectoryTree(PreservedPreviewDirectory) then
-    RemoveDir(PreservedPreviewDirectory);
-  PreservedPreviewDirectory := '';
+  else if PlainDirectoryTree(Directory) then
+    RemoveDir(Directory);
+  Directory := '';
+  SetArrayLength(Files, 0);
+end;
+
+procedure RestoreOmittedOptionalFiles;
+begin
+  RestoreOptionalFiles('FFmpeg redistribution', PreservedFfmpegDirectory, PreservedFfmpegFiles);
+  RestoreOptionalFiles('robotics preview', PreservedPreviewDirectory, PreservedPreviewFiles);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -629,12 +717,13 @@ var
   ErrorText: String;
 begin
   if CurUninstallStep <> usUninstall then Exit;
-  // The shared AppId can still have deletion entries for these omitted paths.
+  // Earlier versions with the shared AppId can still have deletion entries for omitted paths.
   try
     PreserveOmittedPreviewFiles;
+    PreserveOmittedFfmpegFiles;
   except
     ErrorText := GetExceptionMessage;
-    RestoreOmittedPreviewFiles;
+    RestoreOmittedOptionalFiles;
     Log(ErrorText);
     SuppressibleMsgBox(ErrorText, mbError, MB_OK, IDOK);
     Abort;
@@ -643,5 +732,5 @@ end;
 
 procedure DeinitializeUninstall;
 begin
-  RestoreOmittedPreviewFiles;
+  RestoreOmittedOptionalFiles;
 end;

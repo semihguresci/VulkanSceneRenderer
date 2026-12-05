@@ -1096,6 +1096,13 @@ def preview_files_to_retire(previous, current):
     return obsolete
 
 
+def ffmpeg_evidence_to_retire(previous, current):
+    current_names = {name.casefold() for name in current["runtime_sha256"]}
+    return sorted(name for name in previous["runtime_sha256"]
+                  if name.casefold().rpartition("/")[0] == "third_party_licenses/ffmpeg"
+                  and name.casefold() not in current_names)
+
+
 def stage_installer(source, destination, descriptor):
     with source.open("rb") as original, destination.open("xb") as staged:
         shutil.copyfileobj(original, staged)
@@ -1500,6 +1507,9 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
             require(not remaining_preview, f"The upgrade left obsolete preview files in place: {remaining_preview}")
         installed_manifest = installed_identity(install, second["packageVersion"], second["sourceCommit"], app_id=app_id)
         upgraded_payload_count = verify_installed_payload(install, upgrade_runtime, installed_manifest)
+        obsolete_ffmpeg = ffmpeg_evidence_to_retire(initial_manifest, installed_manifest)
+        remaining_ffmpeg = [name for name in obsolete_ffmpeg if os.path.lexists(install / safe_relative(name))]
+        require(not remaining_ffmpeg, f"The upgrade left obsolete FFmpeg redistribution files: {remaining_ffmpeg}")
         if expect_unowned_preview_collision:
             run.run("reinstall-unchanged-preview", upgrade_setup, *args, f"/DIR={install}",
                     f"/LOG={work / 'reinstall-unchanged-preview.log'}")
@@ -1562,6 +1572,8 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
                "reopenedAfterUpgrade": True, "uninstalled": True}
     if initial_equipment is not None:
         receipt["initialEquipmentReview"] = initial_equipment
+    if obsolete_ffmpeg:
+        receipt["retiredFfmpegEvidence"] = obsolete_ffmpeg
     if upgraded_equipment is not None:
         receipt["upgradedEquipmentReview"] = upgraded_equipment
     for name, snapshots in modified_preview.items():
