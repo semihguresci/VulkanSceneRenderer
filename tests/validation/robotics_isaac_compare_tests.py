@@ -1,9 +1,11 @@
 """Validate native fixture generation, portable bundle integrity and OpenUSD composition."""
 
 import argparse
+from contextlib import redirect_stderr, redirect_stdout
 import copy
 import hashlib
 import importlib.util
+import io
 import json
 import math
 from pathlib import Path
@@ -18,7 +20,7 @@ from unittest.mock import Mock, patch
 from robotics_isaac_compare import entity_id, load_bundle, verify_dependencies, verify_robot, verify_stage
 from robotics_isaac_sdk import (ISAAC_SIM_GA_RUNTIME_STAMP, RESOLUTION, _check_isaac_sim_version,
                                 _configure_render_witness, _physics_witnesses, _write_rgb_png)
-from robotics_isaac_smoke import check_sdk_process
+from robotics_isaac_smoke import check_sdk_process, main as isaac_smoke_main
 from robotics_usd_roundtrip import PRODUCTS
 
 
@@ -824,6 +826,85 @@ class SdkCompletionReceiptTests(BundleWorkspace):
         failed.update(status="failed", passed=False, error=f"RuntimeError: {diagnostic}")
         with self.assertRaisesRegex(RuntimeError, diagnostic):
             self.check_worker(failed, exit_code=1)
+
+
+class CopiedSdkEvidenceTests(BundleWorkspace):
+    bundle_version = 2
+
+    def setUp(self):
+        super().setUp()
+        self.bundle = load_bundle(self.directory)
+        self.relocated = self.directory.with_name("relocated synthetic bundle")
+        shutil.copytree(self.directory, self.relocated)
+        self.output = self.directory.with_name("copied synthetic SDK evidence")
+        self.worker_path = self.output / "sdk" / "sdk-report.json"
+        self.worker_path.parent.mkdir(parents=True)
+        self.artifacts = sdk_render_artifacts(self.worker_path.parent)
+        self.log = self.output / "sdk-process.log"
+        self.log.write_text("Synthetic SDK process log for unit testing only.\n", encoding="utf-8")
+        self.parent_path = self.output / "result.json"
+
+    def write_synthetic_evidence(self, backend="isaac-sim", origin="/sdk source/bundle/replay.usda"):
+        report = sdk_completion_receipt(self.directory, self.bundle, backend, self.artifacts)
+        report["stage"] = origin
+        write_json(self.worker_path, report)
+        write_json(self.parent_path, {"schema": "container.bim-robotics-isaac-smoke-result", "version": 1,
+                                      "backend": backend, "status": "passed", "comparison": report,
+                                      "bundleManifestSha256": report["bundleManifestSha256"],
+                                      "sdkProcessLog": "sdk-process.log"})
+        return report
+
+    def verify_copy(self, backend="isaac-sim", bundle=None):
+        def snapshot():
+            return {path: fingerprint(path) for path in self.directory.parent.rglob("*") if path.is_file()}
+
+        arguments = ["robotics_isaac_smoke.py", "verify-sdk-evidence", "--bundle", str(bundle or self.relocated),
+                     "--backend", backend, "--evidence-dir", str(self.output)]
+        before = snapshot()
+        with (patch.object(sys, "argv", arguments), redirect_stdout(io.StringIO()),
+              redirect_stderr(io.StringIO()) as stderr,
+              patch("robotics_isaac_smoke.subprocess.Popen") as launch,
+              patch("robotics_isaac_smoke.importlib.util.find_spec") as find_sdk):
+            try:
+                result = isaac_smoke_main()
+            except SystemExit as error:
+                result = error.code
+        launch.assert_not_called()
+        find_sdk.assert_not_called()
+        self.assertEqual(snapshot(), before)
+        return result, stderr.getvalue()
+
+    def test_verifies_copied_receipts_from_windows_and_linux(self):
+        for backend in ("isaac-sim", "isaac-lab"):
+            for origin in (r"D:\SDK fixtures\corner bundle\replay.usda", "/sdk source/bundle/replay.usda"):
+                with self.subTest(backend=backend, origin=origin):
+                    self.write_synthetic_evidence(backend, origin)
+                    status, stderr = self.verify_copy(backend)
+                    self.assertEqual(status, 0, stderr)
+
+    def test_rejects_mismatched_worker_and_parent_receipts(self):
+        report = self.write_synthetic_evidence()
+        write_json(self.worker_path, {**report, "stage": "/different sdk run/bundle/replay.usda"})
+        self.assertEqual(self.verify_copy()[0], 1)
+
+    def test_rejects_changed_camera_artifact(self):
+        self.write_synthetic_evidence()
+        (self.worker_path.parent / "rgb.png").write_bytes(b"not the witnessed camera image")
+        status, stderr = self.verify_copy()
+        self.assertEqual(status, 1, stderr)
+        self.assertIn("rgb.png", stderr)
+
+    def test_rejects_unrelated_bundle_or_backend(self):
+        self.write_synthetic_evidence()
+        unrelated = self.relocated.with_name("different valid bundle")
+        manufacture_bundle(unrelated, version=1)
+        self.assertEqual(self.verify_copy(bundle=unrelated)[0], 1)
+        self.assertEqual(self.verify_copy(backend="isaac-lab")[0], 1)
+
+    def test_rejects_copied_evidence_without_process_log(self):
+        self.write_synthetic_evidence()
+        self.log.unlink()
+        self.assertEqual(self.verify_copy()[0], 1)
 
 
 class SdkRenderSettingsTests(unittest.TestCase):
