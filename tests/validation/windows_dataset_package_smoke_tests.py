@@ -369,6 +369,20 @@ class InstallerPayloadTests(unittest.TestCase):
             smoke.verify_installed_payload(self.install, self.expected, self.manifest)
 
 
+class DiagnosticReportTests(unittest.TestCase):
+    def test_preserves_an_early_renderer_probe_error_without_executable_receipt(self):
+        with tempfile.TemporaryDirectory() as out:
+            root = Path(out)
+            report = root / "diagnostics.json"
+            smoke.write_json(report, {
+                "schema": "container.capture-diagnostics", "version": 1, "ok": False,
+                "renderer": {"status": "probe-failed", "error": {"message": "Source is not a readable file"}},
+            })
+            with self.assertRaisesRegex(RuntimeError, r"probe-failed.*Source is not a readable file"):
+                smoke.diagnose(Mock(), root / "ContainerCapture.exe", root / "recipe.json", root / "dataset",
+                               report, expected=1, renderer_status="unexpected-vulkan-loader")
+
+
 class DiagnosticManifestTests(unittest.TestCase):
     def test_extracts_each_executable_manifest_from_its_own_directory(self):
         with tempfile.TemporaryDirectory() as temporary:

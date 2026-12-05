@@ -367,14 +367,16 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
     document = read_json(report)
     require((document["schema"], document["version"], document["ok"]) ==
             ("container.capture-diagnostics", 1, expected == 0), f"Unexpected explicit diagnostics report: {report}")
+    renderer = document["renderer"]
+    require(renderer.get("status") == renderer_status,
+            f"Expected renderer diagnostic {renderer_status!r}, got {renderer.get('status')!r} "
+            f"with error {renderer.get('error')}. See {report}")
     capture_app = document["captureApp"]
     require(capture_app["build"] == fingerprint(cli)
-            and document["renderer"]["executable"] == fingerprint(renderer_path)
-            and document["renderer"]["status"] == renderer_status
+            and renderer.get("executable") == fingerprint(renderer_path)
             and document["recipe"]["supportedSchema"] == "container.sensor-capture-recipe"
             and document["recipe"]["status"] == "valid" and document["recipe"]["supportedVersion"] == 1,
             f"Missing or incorrect packaged runtime capabilities in {report}")
-    renderer = document["renderer"]
     device, backends = document["device"], document["backends"]
     dll_inventory_failure = renderer_status in ("missing-runtime-dlls", "invalid-runtime-dlls")
     failure_stage = ("package-runtime-dlls" if dll_inventory_failure else {

@@ -365,7 +365,8 @@ For a transfer to another machine, prepare one qualification ZIP from the two
 ordinary releases. The preparer verifies each Setup descriptor, archived
 payload, and checksum, then includes the Python standard-library verifier
 and a README with the command for those exact versions. On the offline
-machine, extract the handoff and run the README command from its root.
+machine, extract the handoff to a short local path and run the README command
+from its root.
 
 ```powershell
 $older = 'out/packages/0.1.0-preview.1/VulkanSceneRenderer-0.1.0-preview.1-windows-x64'

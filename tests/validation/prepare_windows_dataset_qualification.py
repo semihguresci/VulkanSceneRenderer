@@ -63,8 +63,9 @@ def qualification_guide(descriptors, manifests):
 
 Run on a clean, offline Windows x64 machine with a supported Vulkan 1.4 GPU
 and driver, the x64 Microsoft Visual C++ v14 Redistributable, and Python 3.10
-or newer. Sign in with an ordinary user account, transfer this ZIP to the
-test machine, and extract it. The smoke test uses the Python standard library.
+or newer. Sign in with an ordinary user account and extract the ZIP to a
+short local path so the test's nested shader and output paths fit the Windows
+path limits. The smoke test uses the Python standard library.
 
 Open PowerShell in the extracted directory and run the test.
 
