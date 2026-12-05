@@ -1477,6 +1477,7 @@ struct ViewpointPresentationState {
   SectionPlaneState sectionPlane{};
   BimBoxClipUiState boxClip{};
   BimFloorPlanOverlayState floorPlan{};
+  std::optional<container::renderer::BimServiceRouteOverlaySettings> serviceRoutes{};
   BimClipCapHatchingUiState clipCapHatching{};
   BimLayerVisibilityState layers{};
   std::optional<ViewpointComponentVisibility> componentVisibility{};

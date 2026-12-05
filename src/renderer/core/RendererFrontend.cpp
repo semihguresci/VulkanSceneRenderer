@@ -3993,8 +3993,12 @@ void RendererFrontend::applyTemporalCapture(
   }
   if (event.bimLodBias)
     captureBimLodBias_ = *event.bimLodBias;
-  if (event.bimViewpoint)
+  if (event.bimViewpoint) {
     applyCaptureBimViewpoint(*event.bimViewpoint);
+    // Explicit route settings also apply after a viewpoint restore.
+    if (event.bimServiceRoutes)
+      captureBimServiceRoutes_ = event.bimServiceRoutes;
+  }
   if (!event.technique.empty()) {
     const auto technique = renderTechniqueIdFromName(event.technique);
     if (!technique)
@@ -10888,6 +10892,7 @@ RendererFrontend::currentViewpointSnapshot(bool includeTransientVisibility) cons
   }
   if (const auto *floorPlan = effectiveBimFloorPlanSettings())
     presentation.floorPlan = *floorPlan;
+  presentation.serviceRoutes = effectiveBimServiceRouteSettings();
   if (captureBimAnnotations_) {
     presentation.sectionPlane.visualPlaneVisible = captureBimAnnotations_->sectionVisual;
     presentation.clipCapHatching.capPreview = captureBimAnnotations_->capFill;
@@ -11055,6 +11060,8 @@ bool RendererFrontend::restoreViewpointSnapshot(
     captureSectionPlane_.reset();
     captureBoxClip_.reset();
     captureBimFloorPlan_.reset();
+    if (snapshot.presentation->serviceRoutes)
+      captureBimServiceRoutes_ = subs_.guiManager ? std::nullopt : snapshot.presentation->serviceRoutes;
     captureBimAnnotations_.reset();
     captureBimHiddenObject_.reset();
     captureBimStoreyFilter_.reset();

@@ -5434,6 +5434,8 @@ void GuiManager::applyViewpointPresentation(const ViewpointPresentationState &st
   setSectionPlaneState(state.sectionPlane);
   bimBoxClipState_ = state.boxClip;
   bimFloorPlanOverlayState_ = state.floorPlan;
+  if (state.serviceRoutes)
+    bimServiceRouteOverlaySettings_ = *state.serviceRoutes;
   bimClipCapHatchingUiState_ = state.clipCapHatching;
   bimLayerVisibilityState_ = state.layers;
 }

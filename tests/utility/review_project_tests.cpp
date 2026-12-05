@@ -151,7 +151,19 @@ protected:
 };
 
 TEST_F(ReviewProjectTest, MovesMultipleSourcesAndNativeViewTogether) {
-  const auto original = Project();
+  auto original = Project();
+  original.viewpointXml =
+      "<VisualizationInfo><OrthogonalCamera>"
+      "<CameraViewPoint><X>1</X><Y>2</Y><Z>3</Z></CameraViewPoint>"
+      "<CameraDirection><X>0</X><Y>0</Y><Z>-1</Z></CameraDirection>"
+      "<CameraUpVector><X>0</X><Y>1</Y><Z>0</Z></CameraUpVector>"
+      "<ViewToWorldScale>12</ViewToWorldScale>"
+      "</OrthogonalCamera></VisualizationInfo>";
+  original.viewpointStateXml =
+      "<VisualizationInfo><ContainerSnapshot><Camera/>"
+      "<ViewpointPresentation><ServiceRoutes Enabled=\"true\" Plumbing=\"false\" "
+      "Electrical=\"true\" Projection=\"projected-plan\"/>"
+      "</ViewpointPresentation></ContainerSnapshot></VisualizationInfo>";
   SaveReviewProject(manifest, original);
   const auto bytes = ReadText(manifest);
   EXPECT_NE(bytes.find("\"assets/plant.gltf\""), std::string::npos);
@@ -172,7 +184,7 @@ TEST_F(ReviewProjectTest, MovesMultipleSourcesAndNativeViewTogether) {
   EXPECT_EQ(loaded.sources[1].placementTranslation, original.sources[1].placementTranslation);
   EXPECT_EQ(loaded.sources[1].metresPerSourceUnit, 0.001);
   EXPECT_EQ(loaded.sources[1].importScale, 2.0);
-  EXPECT_EQ(loaded.viewpointXml, "");
+  EXPECT_EQ(loaded.viewpointXml, original.viewpointXml);
   EXPECT_EQ(loaded.viewpointStateXml, original.viewpointStateXml);
   ASSERT_TRUE(loaded.selection);
   EXPECT_EQ(loaded.selection->sourceKey, "bim");
