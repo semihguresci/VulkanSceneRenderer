@@ -15,6 +15,8 @@ BACKEND_MODULES = {
     "isaac-sim": ("isaacsim",),
     "isaac-lab": ("isaacsim", "isaaclab"),
 }
+SDK_BACKENDS = ("isaac-sim", "isaac-lab")
+RESULT_SCHEMA = "container.bim-robotics-isaac-smoke-result"
 
 
 def write_json(path, value):
@@ -65,7 +67,7 @@ def check_bundle(directory, output, backend, timeout):
 
     output.mkdir(parents=True, exist_ok=False)
     receipt = output / "result.json"
-    report = {"schema": "container.bim-robotics-isaac-smoke-result", "version": 1,
+    report = {"schema": RESULT_SCHEMA, "version": 1,
               "backend": backend, "status": "running"}
     write_json(receipt, report)
     try:
@@ -101,9 +103,29 @@ def check_bundle(directory, output, backend, timeout):
         write_json(receipt, report)
 
 
+def verify_saved_sdk_evidence(directory, evidence, backend):
+    from robotics_isaac_compare import file_in, load_bundle, read_json, require
+    from robotics_isaac_sdk import verify_sdk_receipt
+
+    bundle = load_bundle(directory)
+    parent = read_json(file_in(evidence, "result.json"))
+    require(parent.get("schema") == RESULT_SCHEMA and type(parent.get("version")) is int
+            and parent["version"] == 1 and parent.get("status") == "passed" and parent.get("backend") == backend
+            and parent.get("bundleManifestSha256") == bundle["bundleManifestSha256"]
+            and parent.get("sdkProcessLog") == "sdk-process.log",
+            "result.json does not record a passed comparison for the selected backend and bundle")
+    file_in(evidence, "sdk-process.log")
+    sdk = evidence / "sdk"
+    receipt = read_json(file_in(sdk, "sdk-report.json"))
+    require(parent.get("comparison") == receipt, "result.json comparison does not match sdk/sdk-report.json")
+    verify_sdk_receipt(receipt, backend, bundle, sdk, allow_relocated=True)
+    print(f"Verified saved {backend} evidence in {evidence}", flush=True)
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True, metavar="{prepare,check}")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="{prepare,check,verify-sdk-evidence}")
     prepare = commands.add_parser("prepare", help="generate the portable fixture using native CPU tools")
     prepare.add_argument("--exporter", type=Path, required=True, help="BimRoboticsUsd executable")
     prepare.add_argument("--simulator", type=Path, required=True, help="BimRoboticsSim executable")
@@ -114,9 +136,13 @@ def main():
     check.add_argument("--backend", choices=BACKEND_MODULES, default="openusd")
     check.add_argument("--output-dir", type=Path, required=True, help="new directory for the comparison evidence")
     check.add_argument("--timeout", type=float, default=900, help="timeout in seconds for the Isaac SDK process")
+    verify = commands.add_parser("verify-sdk-evidence", help="recheck a saved SDK comparison without launching the SDK")
+    verify.add_argument("--bundle", type=Path, required=True)
+    verify.add_argument("--backend", choices=SDK_BACKENDS, required=True)
+    verify.add_argument("--evidence-dir", type=Path, required=True, help="existing SDK check output directory")
     worker = commands.add_parser("_sdk-worker")
     worker.add_argument("--bundle", type=Path, required=True)
-    worker.add_argument("--backend", choices=("isaac-sim", "isaac-lab"), required=True)
+    worker.add_argument("--backend", choices=SDK_BACKENDS, required=True)
     worker.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     try:
@@ -130,6 +156,9 @@ def main():
             if not math.isfinite(args.timeout) or args.timeout <= 0:
                 parser.error("--timeout must be positive and finite")
             return check_bundle(args.bundle.resolve(strict=True), args.output_dir.resolve(), args.backend, args.timeout)
+        if args.command == "verify-sdk-evidence":
+            return verify_saved_sdk_evidence(args.bundle.resolve(strict=True), args.evidence_dir.resolve(strict=True),
+                                             args.backend)
         from robotics_isaac_fixture import prepare_bundle
 
         bundle = args.bundle.resolve()

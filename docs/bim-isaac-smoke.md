@@ -105,3 +105,20 @@ the center-region red-wall counts and median color from the saved frames and
 semantic label map. The default SDK timeout is 900 seconds. Use `--timeout`
 to allow a longer startup. A missing SDK returns exit code 77 with status
 `unavailable`.
+
+## Verify saved simulator evidence
+
+Copy the unchanged input bundle and the complete SDK check output directory
+to the review machine. Use standard Python to verify the saved comparison
+without an Isaac SDK or GPU on that machine.
+
+```powershell
+python -B tests/validation/robotics_isaac_smoke.py verify-sdk-evidence `
+    --bundle out/received-corner-bundle --backend isaac-sim --evidence-dir out/received-corner-sim
+```
+
+Use `--backend isaac-lab` for its corresponding output directory. The
+verifier checks that the parent result and SDK receipt agree, verifies the
+manifest and local input bytes, and rechecks the pose, collision, and camera
+evidence. The receipt retains the original stage path from the SDK host.
+The verification uses the transferred bundle and writes no output files.

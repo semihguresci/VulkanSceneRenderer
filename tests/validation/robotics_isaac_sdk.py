@@ -12,7 +12,7 @@ import ast
 import hashlib
 import json
 import math
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from statistics import median
 import struct
 import sys
@@ -130,7 +130,7 @@ def _witness_rows(receipt, key, field, expected):
     return rows
 
 
-def verify_sdk_receipt(report, backend, bundle, evidence):
+def verify_sdk_receipt(report, backend, bundle, evidence, *, allow_relocated=False):
     """Verify the persisted worker evidence without importing the optional SDK."""
     from robotics_isaac_compare import PRODUCTS, check_vector, entity_id, finite_number, vector
 
@@ -138,8 +138,16 @@ def verify_sdk_receipt(report, backend, bundle, evidence):
              and type(report.get("version")) is int and report["version"] == 1
              and report.get("backend") == backend and report.get("status") == "passed" and report.get("passed") is True,
              "The SDK did not record a passed comparison with the expected receipt schema")
-    _require(report.get("bundleManifestSha256") == bundle["bundleManifestSha256"]
-             and report.get("stage") == str(bundle["stage"])
+    recorded_stage = report.get("stage")
+    if allow_relocated:
+        # A copied receipt keeps its producer path as provenance. Only the
+        # locally verified bundle and its fingerprints identify the inputs.
+        stage_matches = isinstance(recorded_stage, str) and any(
+            path.is_absolute() and path.name == bundle["stage"].name
+            for path in (PurePosixPath(recorded_stage), PureWindowsPath(recorded_stage)))
+    else:
+        stage_matches = recorded_stage == str(bundle["stage"])
+    _require(report.get("bundleManifestSha256") == bundle["bundleManifestSha256"] and stage_matches
              and report.get("inputFingerprints") == bundle["inputFingerprints"],
              "SDK receipt refers to a different bundle, stage, or scene")
     raw_version = report.get("isaacSimVersionRaw")
