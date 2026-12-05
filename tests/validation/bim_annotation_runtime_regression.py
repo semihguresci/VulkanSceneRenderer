@@ -273,11 +273,14 @@ def read_capture(path, technique, *, extent=(WIDTH, HEIGHT), mode=None):
 
 
 def record(renderer, output, model, bim, sequence, frames, technique, extension, report, generate_only, *,
-           mode="lit", ordering=None, probes=None, samples=1, overlay_only_stages=None, reference_hover=False):
+           mode="lit", ordering=None, probes=None, samples=1, overlay_only_stages=None, reference_hover=False,
+           screen_reflections=None):
     reference = technique in REFERENCE_BACKENDS
     name = f"{ordering}-ordering-{mode}-{extension}" if ordering else f"{technique}-{extension}"
     if overlay_only_stages is not None:
         name += "-opaque-only"
+    if screen_reflections is not None:
+        name += f"-ssr-{screen_reflections}"
     screenshot = output / f"{name}.{extension}"
     log = output / f"{name}.log"
     extent = OVERVIEW_EXTENT if (ordering or reference) and model is None else (WIDTH, HEIGHT)
@@ -295,6 +298,9 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
                "--screenshot-viewport", "--capture-sequence", str(sequence), "--screenshot", str(screenshot)]
     if ordering:
         command += ["--no-ddgi", "--no-ray-query", "--tone-map", "neutral"]
+    if screen_reflections is not None:
+        command += ["--no-ddgi", "--no-ray-query", "--screen-reflections", screen_reflections,
+                    "--no-screen-reflections-history"]
     if reference:
         command += ["--no-ddgi", "--tone-map", "neutral", "--path-spp", "4", "--path-samples", str(REFERENCE_SAMPLES),
                     "--path-bounces", "2", "--path-seed", "23"]
@@ -318,14 +324,17 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
     images = {}
     projection = None
     history_resets = None
+    expected_objects = 5 if model is None and screen_reflections is None else 3
+    if probes:
+        expected_objects = 10
     for kind, frame in frames.items():
         image = screenshot if frame == max(frames.values()) else output / f"{name}.frame-{frame:04}.{extension}"
         active_technique = kind.split("/", 1)[0] if ordering else technique
-        capture_mode = mode if (ordering or reference) and not reference_hover else None
+        capture_mode = mode if (ordering or reference or screen_reflections is not None) and not reference_hover else None
         pixels, state = read_capture(image, active_technique, extent=extent, mode=capture_mode)
         require(state["msaaSamples"] == samples, f"Expected {samples}x MSAA in {image}")
         require(Path(state["scene"]["auxiliary"]).resolve() == bim
-                and state["scene"]["auxiliaryObjectCount"] >= (10 if probes else 5 if model is None else 3),
+                and state["scene"]["auxiliaryObjectCount"] >= expected_objects,
                 f"Incomplete fixture in {image}")
         if ordering:
             current = state["camera"]["unjitteredViewProjColumns"]
@@ -341,6 +350,17 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
         images[kind] = pixels
         sample = dict(kind=kind, frame=frame, technique=active_technique, image=str(image),
                       revision=state["build"]["revision"], decodedSha256=hashlib.sha256(pixels.tobytes()).hexdigest())
+        if screen_reflections is not None:
+            active_passes = {entry["name"] for entry in state["passes"] if entry["active"]}
+            reflection = state.get("screenReflections") or {}
+            confidence = screen_reflections == "confidence"
+            require(("ScreenReflections" in active_passes) == confidence and
+                    "SceneRefractionSnapshot" not in active_passes and
+                    bool(reflection.get("active")) == confidence and
+                    (not confidence or (reflection["mode"] == 3 and reflection["recordedSamples"] > 0
+                                        and not reflection["historyAvailable"])),
+                    f"Unexpected {screen_reflections} SSR route in {image}: {reflection}")
+            sample["screenReflections"] = reflection
         if reference:
             current = state["camera"]["unjitteredViewProjColumns"]
             path = state["referencePath"]
@@ -369,6 +389,41 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
                     and (hit["guid"] if hit else None) == expected_guid, f"{kind}: unexpected viewport hit: {probe}")
         row["captures"].append(sample)
     return images
+
+
+def run_ssr_technical(renderer, output, report, generate_only):
+    _, bim = fixtures(output)
+    stages = {"off": {}, "technical-depth": {"technicalLines": True},
+              "technical-no-depth": {"technicalLines": False}, "hidden-lines": {"hiddenLines": True},
+              "off-again": {}}
+    frames = {name: 4 * index for index, name in enumerate(stages, start=1)}
+    sequence = output / "ssr-technical.sequence.json"
+    sequence.write_text(json.dumps(dict(schemaVersion=1, frames=max(frames.values()), sampleFrames=list(frames.values()),
+                                        events=[dict(frame=frames[name] - 3, bimAnnotations=annotations)
+                                                for name, annotations in stages.items()]), indent=2) + "\n",
+                        encoding="utf-8")
+    for technique in TECHNIQUES:
+        for reflections in ("off", "confidence"):
+            images = record(renderer, output, None, bim, sequence, frames, technique, "png", report, generate_only,
+                            screen_reflections=reflections)
+            if not generate_only:
+                inspect_ssr_technical(images, report, technique, reflections)
+
+
+def inspect_ssr_technical(images, report, technique, reflections):
+    import numpy as np
+
+    label = f"{technique} SSR {reflections}"
+    background = images["off"].astype(np.int16)
+    changed = {name: int(np.count_nonzero(np.any(np.abs(image.astype(np.int16) - background) > 2, axis=-1)))
+               for name, image in images.items() if name != "off"}
+    report["checks"][f"{technique}-{reflections}"] = {"changedPixels": changed}
+    np.testing.assert_array_equal(images["off-again"], images["off"], err_msg=f"{label}: annotations left stale pixels")
+    require(changed["technical-depth"] >= 100, f"{label}: no visible depth-tested Technical contours: {changed}")
+    require(changed["technical-no-depth"] >= changed["technical-depth"] + 100,
+            f"{label}: disabling depth testing did not reveal the occluded wireframe: {changed}")
+    require(changed["hidden-lines"] >= 12, f"{label}: no visible Hidden line contours: {changed}")
+    print(label, changed, flush=True)
 
 
 def inspect(png, exr, missing_previews):
@@ -1083,6 +1138,8 @@ def main():
                          help="run only the depth-tested section cap sequence, optionally Lit only")
     focused.add_argument("--section-grid-ordering-only", nargs="?", const="all", choices=("lit", "all"),
                          help="run only the depth-tested cut-plane grid sequence, optionally Lit only")
+    focused.add_argument("--ssr-technical-only", action="store_true",
+                         help="check Technical and Hidden line contours with SSR Off and Confidence in both raster engines")
     focused.add_argument("--reference-sections-only", action="store_true",
                          help="check section graphics in both reference backends and raw exports")
     focused.add_argument("--reference-markers-only", action="store_true",
@@ -1113,6 +1170,8 @@ def main():
         parser.error("The depth-ordering checks require working raster annotation pipelines")
     if reference_check and expect_missing:
         parser.error("Reference annotation checks require current capture diagnostics")
+    if args.ssr_technical_only and expect_missing:
+        parser.error("SSR contour checks require working raster annotation pipelines")
     if args.msaa != 1 and not focused_check:
         parser.error("Multisample testing requires a focused depth-ordering check")
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
@@ -1132,8 +1191,10 @@ def main():
     if not args.generate_only:
         report["rendererSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
     try:
-        if reference_check or focused_check:
-            if reference_check:
+        if args.ssr_technical_only or reference_check or focused_check:
+            if args.ssr_technical_only:
+                run_ssr_technical(renderer, output, report, args.generate_only)
+            elif reference_check:
                 reference_check(renderer, output, report, args.generate_only)
             else:
                 check_ordering, scope = focused_check

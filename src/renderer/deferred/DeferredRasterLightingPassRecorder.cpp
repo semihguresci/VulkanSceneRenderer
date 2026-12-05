@@ -17,6 +17,7 @@
 #include "Container/renderer/deferred/DeferredRasterResourceBridge.h"
 #include "Container/renderer/deferred/DeferredTransparentOitRecorder.h"
 #include "Container/renderer/effects/OitManager.h"
+#include "Container/renderer/effects/ScreenReflectionSettings.h"
 #include "Container/renderer/lighting/LightingManager.h"
 #include "Container/renderer/lighting/DdgiManager.h"
 #include "Container/renderer/scene/SceneController.h"
@@ -106,10 +107,11 @@ deferredRasterTiledLightingDescriptorSet(const FrameRecordParams &p) {
 }
 
 DeferredLightingFrameInputs deferredLightingFrameInputs(
-    const FrameRecordParams &p, const container::ui::GuiManager *guiManager,
-    container::ui::GBufferViewMode fallbackDisplayMode, bool tileCullPassActive,
-    bool tiledLightingReady, bool clusteredCapacityLimited,
-    uint32_t pointLightCount) {
+    const FrameRecordParams &p, const DeferredRasterLightingPassServices &services) {
+  const auto *guiManager = services.guiManager;
+  const auto *lightingManager = services.lightingManager;
+  const auto fallbackDisplayMode = services.fallbackDisplayMode.value_or(
+      container::ui::GBufferViewMode::Overview);
   DeferredLightingFrameInputs inputs{};
   inputs.displayMode = deferredLightingDisplayMode(
       currentDisplayMode(guiManager, fallbackDisplayMode));
@@ -147,15 +149,16 @@ DeferredLightingFrameInputs deferredLightingFrameInputs(
     inputs.geometryOverlayRequested = false;
     inputs.debugVisualizePointLightStencil = false;
   }
-  inputs.tileCullPassActive = tileCullPassActive;
-  inputs.tiledLightingReady = tiledLightingReady;
-  inputs.clusteredCapacityLimited = clusteredCapacityLimited;
+  inputs.tileCullPassActive = services.tileCullPassActive;
+  inputs.tiledLightingReady = lightingManager && lightingManager->isTiledLightingReady();
+  inputs.clusteredCapacityLimited = lightingManager && lightingManager->tiledCapacityLimited();
   inputs.depthSamplingReady =
       deferredRasterImageViewReady(p, DeferredRasterImageId::DepthSamplingView);
   inputs.tiledDescriptorSetReady =
       deferredRasterTiledLightingDescriptorSet(p) != VK_NULL_HANDLE;
   inputs.transparentDrawCommandsAvailable = hasTransparentDrawCommands(p) || hasBimNativeOitDrawCommands(p);
-  inputs.pointLightCount = pointLightCount;
+  inputs.pointLightCount = lightingManager
+      ? static_cast<uint32_t>(lightingManager->pointLightsSsbo().size()) : 0u;
   inputs.pipelines = {.directionalLight = deferredRasterPipelineReady(
                           p, DeferredRasterPipelineId::DirectionalLight),
                       .wireframeDepth = deferredRasterPipelineReady(
@@ -366,6 +369,52 @@ deferredDebugOverlayDiagnosticGeometry(const SceneController *sceneController) {
           .indexCount = sceneController->diagCubeIndexCount()};
 }
 
+DeferredDebugOverlayRecordInputs deferredDebugOverlayRecordInputs(
+    const FrameRecordParams &p, const DeferredRasterLightingPassServices &services,
+    const DeferredDebugOverlayPlan &plan, const DeferredLightingFrameState &lighting) {
+  return {
+      .plan = &plan,
+      .pipelines = deferredDebugOverlayPipelineHandles(p),
+      .sceneLayout = deferredRasterPipelineLayout(
+          p, DeferredRasterPipelineLayoutId::Scene),
+      .wireframeLayout = deferredRasterPipelineLayout(
+          p, DeferredRasterPipelineLayoutId::Wireframe),
+      .normalValidationLayout = deferredRasterPipelineLayout(
+          p, DeferredRasterPipelineLayoutId::NormalValidation),
+      .surfaceNormalLayout = deferredRasterPipelineLayout(
+          p, DeferredRasterPipelineLayoutId::SurfaceNormal),
+      .scene = deferredDebugOverlayGeometryBinding(
+          deferredRasterSceneDescriptorSet(p), p.scene),
+      .bim = deferredDebugOverlayGeometryBinding(
+          deferredRasterBimSceneDescriptorSet(p), p.bim.scene),
+      .diagnostic =
+          deferredDebugOverlayDiagnosticGeometry(services.sceneController),
+      .bindlessPushConstants = p.pushConstants.bindless,
+      .wireframePushConstants = p.pushConstants.wireframe,
+      .normalValidationPushConstants = p.pushConstants.normalValidation,
+      .surfaceNormalPushConstants = p.pushConstants.surfaceNormal,
+      .normalValidationSettings = lighting.normalValidationSettings,
+      .wireframeColor = lighting.wireframeSettings.color,
+      .wireframeIntensity = lighting.wireframeIntensity,
+      .wireframeLineWidth = lighting.wireframeSettings.lineWidth,
+      .wireframeRasterModeSupported = p.debug.wireframeRasterModeSupported,
+      .wireframeWideLinesSupported = p.debug.wireframeWideLinesSupported,
+      .debugOverlay = services.debugOverlay};
+}
+
+void recordWireframeOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,
+                            const DeferredDebugOverlayRecordInputs &inputs,
+                            bool depthTest, VkDescriptorSet oitSet) {
+  if (!recordWireframeOitOverlay(cmd, p, inputs, depthTest, oitSet))
+    (void)recordDeferredDebugOverlayWireframeOverlayCommands(cmd, inputs);
+}
+
+bool needsPostReflectionTechnicalLines(const FrameRecordParams &p) {
+  const auto &style = p.bim.technicalElevation;
+  return !p.screenshot.sceneLinear && style.enabled && style.depthTestLines &&
+      screenReflectionDebugView(p.debug.screenReflections) != 0u;
+}
+
 BimLightingOverlayPipelineHandles
 bimLightingOverlayPipelineHandles(const FrameRecordParams &p) {
   return {
@@ -503,7 +552,7 @@ void transitionBimDisplayAttachments(VkCommandBuffer cmd, VkImage color,
 } // namespace
 
 bool hasDeferredRasterBimDisplayOverlays(const FrameRecordParams &p) {
-  if (!hasBimRasterDisplayOverlays(p) ||
+  if ((!hasBimRasterDisplayOverlays(p) && !needsPostReflectionTechnicalLines(p)) ||
       deferredRasterPipelineLayout(p, DeferredRasterPipelineLayoutId::Wireframe) == VK_NULL_HANDLE)
     return false;
   const auto *lighting = deferredRasterRenderPass(p, DeferredRasterFramebufferId::Lighting);
@@ -527,23 +576,10 @@ void DeferredRasterLightingPassRecorder::record(
     const std::array<VkDescriptorSet, 4> &transparentDescriptorSets,
     bool deferBimDisplayOverlays, bool oitActive, DeferredLightingPhase phase) const {
   const LightingManager *lightingManager = services_.lightingManager;
-  const uint32_t pointLightCount =
-      lightingManager
-          ? static_cast<uint32_t>(lightingManager->pointLightsSsbo().size())
-          : 0u;
-  const auto fallbackDisplayMode = services_.fallbackDisplayMode.value_or(
-      container::ui::GBufferViewMode::Overview);
-  const DeferredLightingFrameInputs lightingInputs =
-      deferredLightingFrameInputs(p, services_.guiManager, fallbackDisplayMode,
-                                  services_.tileCullPassActive,
-                                  lightingManager &&
-                                      lightingManager->isTiledLightingReady(),
-                                  lightingManager && lightingManager->tiledCapacityLimited(),
-                                  pointLightCount);
+  const auto lightingInputs = deferredLightingFrameInputs(p, services_);
   const DeferredLightingFrameState lightingState =
       buildDeferredLightingFrameState(lightingInputs);
   const auto &wireframeSettings = lightingState.wireframeSettings;
-  const auto &normalValidationSettings = lightingState.normalValidationSettings;
   const bool transparentOitEnabled = lightingState.transparentOitEnabled;
   const bool multisample = usesMultisampleOit(p);
   syncOverlaySectionPlanePushConstants(p.pushConstants);
@@ -593,34 +629,8 @@ void DeferredRasterLightingPassRecorder::record(
   }
   recordSceneViewportAndScissor(cmd, lightingExtent);
 
-  const DeferredDebugOverlayRecordInputs debugOverlayRecordInputs = {
-      .plan = &debugOverlayPlan,
-      .pipelines = deferredDebugOverlayPipelineHandles(p),
-      .sceneLayout = deferredRasterPipelineLayout(
-          p, DeferredRasterPipelineLayoutId::Scene),
-      .wireframeLayout = deferredRasterPipelineLayout(
-          p, DeferredRasterPipelineLayoutId::Wireframe),
-      .normalValidationLayout = deferredRasterPipelineLayout(
-          p, DeferredRasterPipelineLayoutId::NormalValidation),
-      .surfaceNormalLayout = deferredRasterPipelineLayout(
-          p, DeferredRasterPipelineLayoutId::SurfaceNormal),
-      .scene = deferredDebugOverlayGeometryBinding(
-          deferredRasterSceneDescriptorSet(p), p.scene),
-      .bim = deferredDebugOverlayGeometryBinding(
-          deferredRasterBimSceneDescriptorSet(p), p.bim.scene),
-      .diagnostic =
-          deferredDebugOverlayDiagnosticGeometry(services_.sceneController),
-      .bindlessPushConstants = p.pushConstants.bindless,
-      .wireframePushConstants = p.pushConstants.wireframe,
-      .normalValidationPushConstants = p.pushConstants.normalValidation,
-      .surfaceNormalPushConstants = p.pushConstants.surfaceNormal,
-      .normalValidationSettings = normalValidationSettings,
-      .wireframeColor = wireframeSettings.color,
-      .wireframeIntensity = lightingState.wireframeIntensity,
-      .wireframeLineWidth = wireframeSettings.lineWidth,
-      .wireframeRasterModeSupported = p.debug.wireframeRasterModeSupported,
-      .wireframeWideLinesSupported = p.debug.wireframeWideLinesSupported,
-      .debugOverlay = services_.debugOverlay};
+  const auto debugOverlayRecordInputs =
+      deferredDebugOverlayRecordInputs(p, services_, debugOverlayPlan, lightingState);
 
   if (phase != DeferredLightingPhase::Transparency) {
     if (lightingState.wireframeFullMode) {
@@ -776,12 +786,13 @@ void DeferredRasterLightingPassRecorder::record(
   if (oitActive && transparentOitEnabled)
     bimOverlays.nativeOitSet = deferredRasterDescriptorSet(p, DeferredRasterDescriptorSetId::Oit);
   recordRasterEditorDiagnostics(cmd, p, debugOverlayRecordInputs, bimOverlays.nativeOitSet);
-  if (lightingState.wireframeOverlayMode && !presentsBimTechnicalLines(p) &&
-      !recordWireframeOitOverlay(cmd, p, debugOverlayRecordInputs,
-                                 wireframeSettings.depthTest, bimOverlays.nativeOitSet)) {
-    (void)recordDeferredDebugOverlayWireframeOverlayCommands(
-        cmd, debugOverlayRecordInputs);
-  }
+  // SSR diagnostics replace scene color. Move technical contours into the
+  // post-reflection scope while retaining the resolved opaque depth test.
+  const bool deferTechnicalLines = deferBimDisplayOverlays &&
+      lightingState.bimTechnicalElevationEnabled && needsPostReflectionTechnicalLines(p);
+  if (lightingState.wireframeOverlayMode && !deferTechnicalLines && !presentsBimTechnicalLines(p))
+    recordWireframeOverlay(cmd, p, debugOverlayRecordInputs,
+                           wireframeSettings.depthTest, bimOverlays.nativeOitSet);
 
   recordBimRasterOverlays(cmd, p, bimOverlays,
       deferBimDisplayOverlays ? BimRasterOverlayPhase::Native : BimRasterOverlayPhase::All);
@@ -842,6 +853,14 @@ void DeferredRasterLightingPassRecorder::recordBimDisplayOverlays(
   auto overlays = bimRasterOverlayInputs(p, services_);
   if (oitActive)
     overlays.nativeOitSet = deferredRasterDescriptorSet(p, DeferredRasterDescriptorSetId::Oit);
+  if (needsPostReflectionTechnicalLines(p)) {
+    const auto lightingState = buildDeferredLightingFrameState(deferredLightingFrameInputs(p, services_));
+    if (lightingState.bimTechnicalElevationEnabled) {
+      const auto plan = buildDeferredDebugOverlayPlan(deferredDebugOverlayInputs(p, lightingState));
+      const auto inputs = deferredDebugOverlayRecordInputs(p, services_, plan, lightingState);
+      recordWireframeOverlay(cmd, p, inputs, lightingState.wireframeSettings.depthTest, overlays.nativeOitSet);
+    }
+  }
   recordBimRasterOverlays(cmd, p, overlays, BimRasterOverlayPhase::Display);
   vkCmdEndRendering(cmd);
   transitionBimDisplayAttachments(cmd, color.image, depth.image, depthLayout, hasStencil, false);
