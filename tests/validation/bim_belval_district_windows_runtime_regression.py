@@ -108,7 +108,8 @@ def build_probe(build, work, recover_surface_budget=False):
             federation.link_probe = link_with_input
         federation.OBSERVATION = federation.replace_once(
             observation, anchor, anchor + '    const auto telemetry = captureTelemetry();\n'
-            '    response["referencePath"] = telemetry.value("referencePath", Json::object());\n' + extra_observation)
+            '    response["referencePath"] = telemetry.value("referencePath", Json::object());\n'
+            '    response["adaptiveRaySurfaceBudget"] = gui.ddgiSettings().adaptiveSurfaceBudget;\n' + extra_observation)
         return federation.build_probe(build, work)
     finally:
         federation.REQUEST, federation.OBSERVATION = request, observation
@@ -355,11 +356,14 @@ def run(probe, work, district, photomesh, revision, path_trace, recover_surface_
         district_flags.remove('--no-ray-query')
         district_flags += ['--path-spp', '2', '--path-samples', str(DISTRICT_PATH_SAMPLES),
                            '--path-bounces', '2', '--path-seed', '23']
-        district_flags += ['--ddgi-surface-memory-mb', '128' if recover_surface_budget else '512']
+        if recover_surface_budget:
+            district_flags += ['--ddgi-surface-memory-mb', '128']
     session = budget_editor if recover_surface_budget else federation.running_editor
     budget_recovery = None
     with session(probe, work / 'editor-district', (env, district_flags), revision) as editor:
         opened = federation.wait_operation(editor, 'open', path=str(wide))
+        if path_trace:
+            assert opened['adaptiveRaySurfaceBudget'] == (not recover_surface_budget), opened['adaptiveRaySurfaceBudget']
         assert opened['site']['frame'] == SITE_FRAME and len(opened['objects']) == 817
         assert opened['siteMap']['draped'] and len(opened['siteMap']['layers']) == 1
         for row in opened['sources'] + opened['site']['layers']:
@@ -380,6 +384,8 @@ def run(probe, work, district, photomesh, revision, path_trace, recover_surface_
     report = {'build': opened['build'], 'siteFrame': SITE_FRAME, 'ifcOccurrences': len(opened['objects']),
               'drapedOrthophoto': True, 'entrance': entrance, 'districtSection': section, 'terrain': tiles,
               'captures': captures}
+    if path_trace:
+        report['adaptiveRaySurfaceBudget'] = opened['adaptiveRaySurfaceBudget']
     if budget_recovery is not None:
         report['raySurfaceBudgetRecovery'] = budget_recovery
     return report
@@ -393,7 +399,8 @@ def main():
     parser.add_argument('--expected-revision', required=True)
     parser.add_argument('--probe-exe', type=Path)
     parser.add_argument('--photomesh', type=Path, help='Capture the standalone Belval district GLB')
-    parser.add_argument('--path-trace', action='store_true', help='Render district views with 32 path samples')
+    parser.add_argument('--path-trace', action='store_true',
+                        help='Render district views with 32 path samples using the default adaptive ray surface budget')
     parser.add_argument('--recover-surface-budget', action='store_true',
                         help='Recover the path-traced district through the native ray surface budget field')
     args = parser.parse_args()
