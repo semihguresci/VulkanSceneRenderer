@@ -63,6 +63,107 @@ class ProbeAvailabilityTests(unittest.TestCase):
         correctness.check_available_probe(None, [frame])
 
 
+class AdaptiveHeadroomFallbackTests(unittest.TestCase):
+    reason = "DDGI fallback: Ray surface buffers exceed current memory heap headroom"
+
+    @classmethod
+    def state(cls, **overrides):
+        return {"ddgi": {
+            "enabled": True, "supported": True, "active": False, "paused": False,
+            "status": cls.reason, "updateFrame": 0, "updatedProbes": 0, "tracedRays": 0,
+            "firstProbe": 0, "nextProbe": 0, "selectedProbes": [],
+            "asyncActive": False, "queueRoute": "serialized", "graphicsQueueFamily": 0,
+            "asyncSubmittedUpdates": 0, "asyncPublishedUpdates": 0,
+            "settings": {"asyncCompute": True}, **overrides},
+            "rayShadows": {"supported": True, "active": False}}
+
+    def test_supported_device_can_report_verified_headroom_fallback(self):
+        for route, family in (("serialized", None), ("same-family", 0), ("dedicated", 2)):
+            with self.subTest(route=route):
+                state = self.state(queueRoute=route, asyncActive=family is not None, asyncQueueFamily=family)
+                correctness.check_available_probe(None, [state])
+                self.assertEqual(correctness.check_fallback(state, forced_off=False), self.reason)
+                self.assertEqual(correctness.check_route(state["ddgi"], "auto")["actual"], route)
+                self.assertIs(state["ddgi"]["supported"], True)
+                with self.assertRaises(AssertionError):
+                    correctness.check_fallback(state, forced_off=True)
+
+    def test_headroom_reason_does_not_hide_work_or_an_inconsistent_state(self):
+        mutations = (
+            ("unknown reason", {"status": "DDGI fallback: unknown problem"}),
+            ("capability reason on supported device", {"status": correctness.FORCED_NO_RAY_QUERY_REASON}),
+            ("headroom reason on unsupported device", {"supported": False}),
+            ("blank reason", {"status": " "}),
+            ("disabled", {"enabled": False}),
+            ("active", {"active": True}),
+            ("paused", {"paused": True}),
+            ("updated probes", {"updatedProbes": 1}),
+            ("traced rays", {"tracedRays": 128}),
+            ("completed update", {"updateFrame": 1}),
+            ("async queue marked active with a serialized route", {"asyncActive": True}),
+            ("async submitted", {"asyncSubmittedUpdates": 1}),
+            ("async published", {"asyncPublishedUpdates": 1}),
+        )
+        for label, overrides in mutations:
+            state = self.state(**overrides)
+            for name, check in (
+                ("availability", lambda: correctness.check_available_probe(None, [state])),
+                ("fallback", lambda: correctness.check_fallback(state, forced_off=False)),
+            ):
+                with self.subTest(state=label, validator=name), self.assertRaises(AssertionError):
+                    check()
+
+    def test_mixed_active_and_headroom_limited_engines_preserve_partial_coverage(self):
+        for limited in correctness.queues.TECHNIQUES:
+            with self.subTest(limited=limited), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                renderer = root / "renderer"
+                renderer.write_bytes(b"fixture")
+                calls = []
+
+                def capture(case, _renderer, _output, environment, _timeout, _revision,
+                            report, _check_layers, *, frame_check):
+                    calls.append(case.name)
+                    forced = "--no-ray-query" in case.extra
+                    state = self.state()
+                    gi = state["ddgi"]
+                    if forced:
+                        # The six-frame forced sequence has its own focused regression.
+                        gi.update(supported=False, status=correctness.FORCED_NO_RAY_QUERY_REASON)
+                        state["rayShadows"]["supported"] = False
+                    elif case.technique != limited:
+                        gi.update(active=True, updatedProbes=8, tracedRays=1024, updateFrame=1,
+                                  status="DDGI active: bounded world-space probe volumes")
+                    else:
+                        gi.update(asyncActive=True, queueRoute="dedicated", asyncQueueFamily=2)
+                    if not forced:
+                        frame_check(case, [state])
+                    record = {"name": case.name, "technique": case.technique, "passed": True}
+                    report["cases"].append(record)
+                    return record, state
+
+                with (patch.object(correctness, "validation_layer", return_value=(None, {}, lambda _: None)),
+                      patch.object(correctness.run_glass, "runtime_shader_hashes", return_value={}),
+                      patch.object(correctness, "runtime_case", side_effect=capture),
+                      patch.object(correctness, "run_native_cases") as native_cases):
+                    report = correctness.run_correctness(renderer, root / "results", "verified", root)
+
+                self.assertEqual(report["status"], "partial", report.get("failure"))
+                self.assertTrue(report["passed"], report.get("failure"))
+                self.assertTrue(report["nativeDdgiSupported"])
+                native_cases.assert_not_called()
+                availability = report["nativeAvailability"]
+                self.assertEqual(set(availability), set(correctness.queues.TECHNIQUES))
+                for technique, entry in availability.items():
+                    self.assertIs(entry["supported"], True)
+                    self.assertIs(entry["active"], technique != limited)
+                self.assertEqual(availability[limited]["fallbackReason"], self.reason)
+                self.assertIn(f"native-fallback-{limited}", calls)
+                self.assertTrue(report["unsupported"], "Partial coverage needs an explicit untested-work reason")
+                saved = correctness.read_json(root / "results" / "correctness-results.json")
+                self.assertEqual(saved, report)
+
+
 class DescriptorBoundaryTests(unittest.TestCase):
     def setUp(self):
         self.limit = 4143

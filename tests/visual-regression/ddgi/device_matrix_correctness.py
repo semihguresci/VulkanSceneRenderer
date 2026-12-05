@@ -27,6 +27,10 @@ LAYER_MANIFEST = "VkLayer_khronos_validation.json"
 FALLBACK_SKY = ("--sky", "plain", "--sky-horizon", "0", "0", "0")
 FORCED_NO_RAY_QUERY_REASON = "DDGI unavailable: ray queries (disabled by configuration)"
 GENERIC_CAPABILITY_REASON = "DDGI unavailable: ray queries, descriptor limits or atlas formats unsupported"
+ADAPTIVE_SURFACE_FALLBACK_REASONS = {
+    "DDGI fallback: Ray surface buffers exceed current memory heap headroom",
+    "DDGI fallback: Ray surface metadata exceeds the adaptive device ceiling",
+}
 FORCED_FALLBACK_ENABLED = (True, False, False, True, True, True)
 require = runtime.require
 
@@ -73,9 +77,10 @@ def check_available_probe(_case, frames):
     for sample in frames:
         gi = sample["ddgi"]
         require(gi["enabled"] is True, "The capture did not request DDGI")
-        require(type(gi["supported"]) is bool and gi["active"] is gi["supported"],
+        require(type(gi["supported"]) is bool and type(gi["active"]) is bool and not gi.get("paused"),
                 f"Unexpected DDGI start state: {gi['status']}")
-        if gi["supported"]:
+        if gi["active"]:
+            require(gi["supported"], "Active DDGI requires device support")
             probes, rays = gi["updatedProbes"], gi["tracedRays"]
             if probes > 0 and rays > 0:
                 continue
@@ -87,8 +92,7 @@ def check_available_probe(_case, frames):
                     and type(submitted) is int and type(published) is int and 0 < published == submitted - 1,
                     "The supported device did not execute DDGI or publish async history before an in-flight update")
         else:
-            require(gi["status"] and gi["updatedProbes"] == gi["tracedRays"] == gi["updateFrame"] == 0,
-                    "Capability fallback must report a reason and execute zero probes")
+            check_fallback(sample, forced_off=False)
 
 
 def check_route(gi, preference):
@@ -103,10 +107,16 @@ def check_route(gi, preference):
         require(not gi["asyncActive"] and family is None and submitted == published == 0,
                 "Serialized DDGI submitted asynchronous work")
     else:
-        require(gi["active"] and gi["asyncActive"] and family is not None and
-                (family == gi["graphicsQueueFamily"]) == (route == "same-family") and
-                0 < published <= submitted <= published + 1,
-                "DDGI asynchronous queue, submission or publication is inconsistent")
+        require(gi["asyncActive"] and family is not None and
+                (family == gi["graphicsQueueFamily"]) == (route == "same-family"),
+                "DDGI asynchronous queue is inconsistent")
+        if gi["active"]:
+            require(0 < published <= submitted <= published + 1,
+                    "DDGI asynchronous submission or publication is inconsistent")
+        else:
+            require(gi["supported"] and gi["status"] in ADAPTIVE_SURFACE_FALLBACK_REASONS
+                    and submitted == published == 0,
+                    "The inactive DDGI queue reported unexpected submissions or fallback")
     return {"requested": preference, "actual": route, "status": gi["status"],
             "graphicsFamily": gi["graphicsQueueFamily"], "asyncFamily": family,
             "asyncSubmittedUpdates": submitted, "asyncPublishedUpdates": published}
@@ -115,17 +125,26 @@ def check_route(gi, preference):
 def check_fallback(state, *, forced_off):
     gi = state["ddgi"]
     reason = gi["status"]
-    require(gi["enabled"] and not gi["supported"] and not gi["active"] and isinstance(reason, str) and reason.strip(),
-            "The unavailable DDGI request did not produce a raster fallback reason")
-    require(not any(gi[key] for key in ("updatedProbes", "tracedRays", "updateFrame",
-                    "asyncSubmittedUpdates", "asyncPublishedUpdates")),
-            "Unavailable DDGI did work")
+    require(gi["enabled"] is True and type(gi["supported"]) is bool and gi["active"] is False
+            and not gi.get("paused") and isinstance(reason, str) and reason.strip(),
+            "Capability fallback must report a reason and leave DDGI inactive")
+    require(all(gi[key] == 0 for key in ("updatedProbes", "tracedRays", "updateFrame",
+                                       "asyncSubmittedUpdates", "asyncPublishedUpdates")),
+            "Inactive DDGI must execute zero probe updates and submit no asynchronous work")
+    async_active = gi.get("asyncActive", False)
+    require(async_active is False or (async_active is True and gi["supported"]
+            and gi.get("queueRoute") in ("dedicated", "same-family")),
+            "The fallback reported an invalid asynchronous queue")
     if forced_off:
-        require(not state["rayShadows"]["supported"] and not state["rayShadows"]["active"] and
+        require(not gi["supported"] and not state["rayShadows"]["supported"] and not state["rayShadows"]["active"] and
                 reason == FORCED_NO_RAY_QUERY_REASON,
                 f"Force-disabled ray queries must report {FORCED_NO_RAY_QUERY_REASON!r}, got {reason!r}")
+    elif gi["supported"]:
+        require(reason in ADAPTIVE_SURFACE_FALLBACK_REASONS,
+                f"DDGI support was present but the renderer reported an unexpected fallback: {reason!r}")
     else:
-        require(reason.strip().casefold() != GENERIC_CAPABILITY_REASON.casefold(),
+        require(reason not in ADAPTIVE_SURFACE_FALLBACK_REASONS
+                and reason.strip().casefold() != GENERIC_CAPABILITY_REASON.casefold(),
                 f"Capability fallback must report a specific reason, got {reason!r}")
     return reason
 
@@ -259,11 +278,12 @@ def run_correctness(renderer, output, revision, validation_dir, *, timeout=240, 
                                preference="auto", frame_check=check_available_probe)
             probe = check_route(state["ddgi"], "auto")
             result = availability[technique] = {
-                "case": name, "supported": state["ddgi"]["supported"], "queue": probe,
+                "case": name, "supported": state["ddgi"]["supported"],
+                "active": state["ddgi"]["active"], "queue": probe,
             }
             if technique == "deferred-raster":
                 report["queueProbes"].append(probe)
-            if not result["supported"]:
+            if not result["active"]:
                 reason = check_fallback(state, forced_off=False)
                 result["fallbackReason"] = reason
                 report["cases"][-1]["fallbackReason"] = reason
@@ -271,10 +291,11 @@ def run_correctness(renderer, output, revision, validation_dir, *, timeout=240, 
         deferred = availability["deferred-raster"]
         forward = availability["forward-raster"]
         require(deferred["supported"] is forward["supported"],
-                "Deferred and Forward raster disagree on native DDGI availability")
+                "Deferred and Forward raster disagree on native DDGI support")
         report["nativeDdgiSupported"] = deferred["supported"]
+        report["nativeDdgiActive"] = deferred["active"] and forward["active"]
         probe = deferred["queue"]
-        if deferred["supported"]:
+        if report["nativeDdgiActive"]:
             expected = [("serialized", "serialized"), ("auto", probe["actual"])]
             if probe["actual"] != "same-family":
                 same_family = run_raster(runtime.Case("same-family-availability", extra=("--ddgi-async",), frame_count=16),
@@ -282,7 +303,7 @@ def run_correctness(renderer, output, revision, validation_dir, *, timeout=240, 
                 require(same_family["ddgi"]["supported"], "The device lost DDGI support between queue probes")
                 actual = check_route(same_family["ddgi"], "same-family")
                 report["queueProbes"].append(actual)
-                if actual["actual"] == "same-family":
+                if same_family["ddgi"]["active"] and actual["actual"] == "same-family":
                     expected.append(("same-family", "same-family"))
             available = {route for _, route in expected}
             for route in ("dedicated", "same-family"):
@@ -290,23 +311,31 @@ def run_correctness(renderer, output, revision, validation_dir, *, timeout=240, 
                     report["unsupported"].append({"case": "DDGI queue lifecycle", "route": route,
                                                    "reason": "Not selected by the requested queue probes"})
         else:
-            # Keep the active availability workload intact. Only when native
-            # DDGI is unavailable, confirm that fallback draws against a flat sky.
+            # With an inactive engine the paired workloads cannot qualify.
+            # Check its raster fallback against a flat sky so the geometry,
+            # rather than the sky gradient, accounts for the image contrast.
             for technique, entry in availability.items():
+                if entry["active"]:
+                    continue
                 name = f"native-fallback-{technique}"
                 state = run_raster(runtime.Case(name, technique, ("--ddgi-async", *FALLBACK_SKY), frame_count=16),
                                    preference="auto", frame_check=check_available_probe)
                 check_route(state["ddgi"], "auto")
+                require(state["ddgi"]["supported"] is entry["supported"],
+                        f"{technique} reported different device support in its fallback replay")
                 entry["fallbackCase"] = name
-                report["cases"][-1]["fallbackReason"] = check_fallback(state, forced_off=False)
-            report["unsupported"].append({"case": "active DDGI runtime, overlay and glass lanes",
-                                          "reason": deferred["fallbackReason"]})
+                if state["ddgi"]["active"]:
+                    entry["activeInFallbackReplay"] = True
+                else:
+                    report["cases"][-1]["fallbackReason"] = check_fallback(state, forced_off=False)
+                report["unsupported"].append({"case": "active DDGI runtime, overlay and glass lanes",
+                                              "technique": technique, "reason": entry["fallbackReason"]})
 
         if expected:
             run_native_cases(renderer, output, revision, validation_dir, timeout, env, report, library,
                              expected, run_raster, check_layers)
         report.update(passed=True, synchronizationValidation=True,
-                      status="passed" if deferred["supported"] else "partial")
+                      status="passed" if report["nativeDdgiActive"] else "partial")
     except (AssertionError, OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         report["failure"] = str(error)
     finally:

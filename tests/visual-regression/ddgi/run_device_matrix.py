@@ -18,7 +18,7 @@ import time
 from urllib.parse import unquote, urlsplit
 
 from device_matrix_capabilities import match_capture_device, parse_vulkaninfo, select_device
-from device_matrix_correctness import CORNELL, run_correctness
+from device_matrix_correctness import CORNELL, check_fallback, run_correctness
 from device_matrix_ctest import (CPU_TESTS, DEVICE_UUID_ENV, GPU_TESTS, SPIRV_TESTS, registered_shader_inputs,
                                  run_registered_tests)
 from device_matrix_timing import run_timing
@@ -389,10 +389,15 @@ def run_matrix(args):
 
         if args.mode in {"all", "timing"}:
             gi = telemetry["ddgi"]
-            if gi["supported"] is False and gi["active"] is False:
+            if not isinstance(gi, dict) or any(type(gi.get(key)) is not bool for key in ("supported", "active")):
+                raise ValueError("Startup telemetry has no valid DDGI support or activity state")
+            if not gi["active"]:
+                reason = check_fallback(telemetry, forced_off=False)
                 phase("release-timing", lambda: {"status": "unsupported", "startupDdgi": gi,
-                                                "reason": "The actual renderer reported unavailable DDGI"})
+                                                "reason": reason})
             else:
+                if not gi["supported"]:
+                    raise ValueError("Startup telemetry reported active DDGI without device support")
                 def timing():
                     config = Config(warmup=args.warmup, samples=args.samples, repeats=args.repeats,
                                     width=args.width, height=args.height)
@@ -402,17 +407,21 @@ def run_matrix(args):
 
                 phase("release-timing", timing)
 
+    completed = False
     try:
         run()
         for path, before in input_files.items():
             if fingerprint(path) != before:
                 raise ValueError(f"Matrix input changed while collecting evidence: {path}")
-    except (AssertionError, KeyError, OSError, RuntimeError, ValueError) as error:
-        report["failure"] = str(error)
+        completed = True
+    except (AssertionError, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+        report["failure"] = str(error) or type(error).__name__
     except KeyboardInterrupt:
         report["failure"] = "Interrupted before completing the requested phases"
         raise
     finally:
+        if not completed:
+            report.setdefault("failure", "The matrix stopped before verifying all requested phases")
         statuses = Counter(phase["status"] for phase in report["phases"].values())
         report.update(finishedUtc=now(), phaseCounts=dict(statuses),
                       status=matrix_status(args.mode, statuses, report.get("failure")))
