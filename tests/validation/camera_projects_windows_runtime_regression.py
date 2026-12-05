@@ -124,7 +124,13 @@ def make_fixture(args, work):
         return frames(rear, (rear_segment, frame), start, requested)
 
     session_time = front_entry[1]["sessionNs"]
-    following = frames(front, front_entry, session_time, session_time)
+    requested_session_time = session_time
+    if args.session_placement_only:
+        session_end = front_entry[1]["sessionEndNs"]
+        requested_session_time = session_time + (session_end - session_time) // 2
+        require(session_time < requested_session_time < session_end,
+                "The synchronized placement test needs an interior session cursor")
+    following = frames(front, front_entry, session_time, requested_session_time)
     independent = independent_seek(5, 3)
     panel = independent_seek(11, 2)
     require(independent.requested_ns != panel.requested_ns and independent.visible_id != panel.visible_id,
@@ -462,6 +468,93 @@ def capture_layout(workspace, fixture, rear_id, name):
     return result
 
 
+def exercise_session_placement(args, work, fixture, open_editor):
+    expected = fixture.following
+    destination = fixture.seed.parent / "session-camera-placement.vsrproject"
+
+    def wait_following_frame(workspace):
+        def ready(document):
+            player = document["cameraPlayer"]
+            tile = named_tile(document, FRONT_ID, "archive")
+            return (player["session"]["cursorNs"] == expected.requested_ns and not player["session"]["playing"]
+                    and frame_visible(tile, expected) and tile["followsSession"]
+                    and tile["sessionTimeNs"] == expected.time_ns and tile["requestedTimeNs"] == expected.requested_ns)
+
+        state = workspace.wait("the followed frame covering the exact shared session cursor", ready, timeout=30)
+        if args.expected_revision:
+            require(state["build"]["revision"] == args.expected_revision, f"Unexpected build {state['build']}")
+        return named_tile(state, FRONT_ID, "archive")
+
+    def observe_panel(author, panel_id, label):
+        def ready(document):
+            panel = nodes(document).get(panel_id)
+            return (panel and panel["overlayDrawn"] and panel["video"]["sessionTime"]
+                    and panel["video"]["status"] == "Paused" and panel["video"]["presentedTimeNs"] == expected.time_ns)
+
+        state = author.wait_scene("a paused session panel displaying the same covering frame", ready, timeout=30)
+        panel = row(state, panel_id)
+        require((panel["video"]["robotId"], panel["video"]["cameraId"]) == FRONT_ID,
+                "The positioned panel selected a different camera track")
+        capture = author.capture(label, visible=[panel_id])
+        editor_video_pixels(capture, panel_id, expected)
+        return {"positionNs": panel["video"]["positionNs"], "presentedTimeNs": panel["video"]["presentedTimeNs"],
+                "asset": panel["asset"], "image": str(capture.path)}
+
+    def place(author):
+        verify_loaded(author, fixture.seed.name, require_objects=False)
+        workspace = show_player(author)
+        workspace.set_sources(True)
+        workspace.enter("##CameraSessionPath", fixture.archive)
+        loaded = workspace.wait("the synchronized recording is loaded", lambda document:
+                                document["cameraPlayer"]["session"]["loaded"]
+                                and named_tile(document, FRONT_ID, "archive"), timeout=30)
+        workspace.set_sources(False)
+        tile_id = named_tile(loaded, FRONT_ID, "archive")["id"]
+        workspace.click(f"Pin:{tile_id}")
+        workspace.enter("##CameraGroupTimeNs", expected.requested_ns)
+        tile = wait_following_frame(workspace)
+        source = workspace.capture("followed-session-source", {"front": (tile, {expected.visible_id})})
+        workspace.click(f"Place in scene:{tile_id}")
+        state = author.wait_scene("native Place in scene created the followed recording panel", lambda document:
+                                  any(item["kind"] == "video" for item in nodes(document).values()))
+        panel_id, = [item["id"] for item in nodes(state).values() if item["kind"] == "video"]
+        placed = row(state, panel_id)
+        placed_position = placed["video"]["positionNs"]
+        set_player_visible(author, False)
+        author.reveal_panel()
+        author.select(placed["name"], "video")
+        author.edit(panel_id, name=VIDEO_NAME, position=VIDEO_ORIGIN, dimensions=VIDEO_DIMENSIONS)
+        panel = observe_panel(author, panel_id, "placed-session-frame")
+        require(panel["positionNs"] == placed_position, "Editing the panel pose changed its original playback cursor")
+        save(author, destination)
+        return panel_id, tile, source, panel
+
+    panel_id, original_tile, source, authored = open_editor("session-placement", fixture.seed, place)
+    manifest = json.loads(destination.read_bytes())
+    persisted_panel, = (item for item in manifest["sceneObjects"]["nodes"] if item["id"] == panel_id)
+    require(persisted_panel["video"]["sessionTime"] and persisted_panel["asset"] == original_tile["assetId"]
+            and manifest["cameraLayout"]["sessionPositionNs"] == expected.requested_ns,
+            "The saved project changed the followed source or group cursor")
+
+    def reopen(author):
+        verify_loaded(author, destination.name, require_objects=True)
+        panel = observe_panel(author, panel_id, "reopened-session-frame")
+        tile = wait_following_frame(show_player(author))
+        require(tile["id"] == original_tile["id"] and panel["asset"] == authored["asset"],
+                "The saved project changed the followed tile or positioned panel asset")
+        return panel
+
+    reopened = open_editor("session-placement-reopened", destination, reopen)
+    positions = {"authored": authored["positionNs"], "saved": persisted_panel["video"]["positionNs"],
+                 "reopened": reopened["positionNs"]}
+    report = {"project": str(destination), "source": source, "authored": authored, "reopened": reopened,
+              "expectedPositionNs": expected.requested_ns, "positionsNs": positions}
+    write_json(work / "session-placement-witness.json", report)
+    require(all(position == expected.requested_ns for position in positions.values()),
+            f"Panel snapped to its image timestamp: expected cursor {expected.requested_ns} ns, got {positions}")
+    return report
+
+
 def exercise(args, probe, work, fixture, profile):
     (work / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="ascii")
     env = {**os.environ, "VK_LAYER_SETTINGS_PATH": str(work), "VK_LOADER_DEBUG": "layer",
@@ -480,6 +573,9 @@ def exercise(args, probe, work, fixture, profile):
         if use_external_profile:
             options.extend(["--live-cameras", str(profile)])
         return run_editor(probe, work, label, env, options, operation)
+
+    if args.session_placement_only:
+        return exercise_session_placement(args, work, fixture, open_editor)
 
     def author_project(author):
         verify_loaded(author, fixture.seed.name, require_objects=False)
@@ -577,7 +673,10 @@ def main():
     parser.add_argument("--mediamtx", type=Path, help="Record the fixture when --archive-witness is omitted")
     parser.add_argument("--probe-exe", type=Path, help="Reuse a matching private editor probe executable")
     parser.add_argument("--expected-revision")
-    parser.add_argument("--fixture-only", action="store_true", help="Verify archive bytes and independent frame IDs without Vulkan")
+    focused = parser.add_mutually_exclusive_group()
+    focused.add_argument("--fixture-only", action="store_true", help="Verify archive bytes and independent frame IDs without Vulkan")
+    focused.add_argument("--session-placement-only", action="store_true",
+                         help="Check the exact shared session cursor when placing and reopening video")
     args = parser.parse_args()
     require(args.archive_witness or args.mediamtx, "Provide --archive-witness or a loopback --mediamtx executable")
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -594,7 +693,11 @@ def main():
                             "committedDependencyCount": len(fixture.committed_dependencies),
                             "following": vars(fixture.following), "independent": vars(fixture.independent),
                             "panel": vars(fixture.panel)}}
-    if not args.fixture_only:
+    if args.session_placement_only:
+        probe = args.probe_exe or build_camera_project_probe(args.build_dir, work)
+        evidence["sessionPlacement"] = exercise(args, probe, work, fixture, None)
+        evidence["probeExecutable"] = str(probe)
+    elif not args.fixture_only:
         probe = args.probe_exe or build_camera_project_probe(args.build_dir, work)
         profile, snapshot = write_external_camera_profile(work)
         with ExitStack() as stack:
