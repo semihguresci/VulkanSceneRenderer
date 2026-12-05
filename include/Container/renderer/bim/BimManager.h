@@ -19,6 +19,7 @@
 #include "Container/renderer/bim/BimSemanticColorMode.h"
 #include "Container/renderer/bim/BimServiceRouteDrawData.h"
 #include "Container/renderer/bim/BimServiceRouteOverlay.h"
+#include "Container/renderer/bim/BimSpatialHierarchy.h"
 #include "Container/renderer/debug/DebugOverlayRenderer.h"
 #include "Container/robotics/SensorAppearance.h"
 #include "Container/scene/SceneProvider.h"
@@ -840,6 +841,9 @@ public:
   sectionPlaneVisualDrawData() const {
     return sectionPlaneVisualDrawData_;
   }
+  [[nodiscard]] const BimSpatialHierarchy &spatialHierarchy() const {
+    return spatialHierarchy_;
+  }
   [[nodiscard]] const BimRelationshipGraph &relationshipGraph() const {
     return relationshipGraph_;
   }
@@ -1261,6 +1265,7 @@ private:
   std::vector<container::geometry::dotbim::SpaceWithoutDrawableGeometry>
       spacesWithoutDrawableGeometry_;
   BimRelationshipGraph relationshipGraph_{};
+  BimSpatialHierarchy spatialHierarchy_{};
   std::vector<DrawCommand> objectDrawCommands_{};
   std::vector<uint32_t> measurementSurfaceOccurrences_{};
   std::vector<uint32_t> sourceTopologyVertexIds_{};

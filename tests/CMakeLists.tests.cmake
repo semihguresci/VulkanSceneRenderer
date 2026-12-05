@@ -3704,6 +3704,11 @@ add_custom_test(scene_hierarchy_ui_tests
     VulkanSceneRenderer_renderer
 )
 
+add_custom_test(bim_spatial_hierarchy_tests
+    ${TEST_RENDERER_BIM_DIR}/bim_spatial_hierarchy_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_bim_ui_support Vulkan::Headers
+)
+
 add_custom_test(bim_relationship_browser_cache_tests
     ${TEST_RENDERER_BIM_DIR}/bim_relationship_browser_cache_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_renderer

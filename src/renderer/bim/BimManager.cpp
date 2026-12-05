@@ -1976,6 +1976,7 @@ struct BimManager::PreparedDrawData {
   BimMetadataStorage metadata;
   BimMetadataIndex index;
   BimRelationshipGraph relationships;
+  BimSpatialHierarchy spatialHierarchy;
 };
 
 BimManager::PreparedScene::PreparedScene() = default;
@@ -2113,6 +2114,7 @@ void BimManager::clear() {
   }
   elementMetadata_.clear();
   spacesWithoutDrawableGeometry_.clear();
+  spatialHierarchy_ = {};
   relationshipGraph_.clear(loadProgressCallback_
       ? std::function<void()>([this] { notifyLoadProgress("Releasing BIM relationships"); })
       : std::function<void()>{});
@@ -4709,6 +4711,7 @@ void BimManager::loadPreparedModel(
   installDrawData(model, drawData, sceneManager, format == "IFC federation");
   logStage("draw metadata");
   relationshipGraph_ = std::move(drawData.relationships);
+  spatialHierarchy_ = std::move(drawData.spatialHierarchy);
   notifyLoadProgress("Uploading BIM residency data");
   uploadMeshletResidencyBuffers();
   logStage("residency upload");
@@ -5002,6 +5005,16 @@ std::unique_ptr<BimManager::PreparedDrawData> BimManager::prepareDrawData(
     if (progress)
       progress("Building BIM relationships");
   });
+  std::vector<BimHierarchyOccurrence> hierarchyOccurrences;
+  hierarchyOccurrences.reserve(result->metadata.size());
+  for (const auto &row : BimMetadataTableView(result->metadata)) {
+    container::util::checkModelImportCancellation(stop);
+    hierarchyOccurrences.push_back({row.objectIndex, row.sourceId, row.displayName,
+                                    row.type, row.storeyId, row.storeyName});
+  }
+  result->spatialHierarchy.build(model.semanticProducts, model.semanticRelationships,
+                                 hierarchyOccurrences, stop);
+  container::util::checkModelImportCancellation(stop);
   return result;
 }
 

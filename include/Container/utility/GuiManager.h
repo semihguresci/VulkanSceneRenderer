@@ -44,6 +44,7 @@
 #include "Container/renderer/bim/BimMetadata.h"
 #include "Container/renderer/bim/BimScheduleExtractor.h"
 #include "Container/renderer/bim/BimServiceRouteOverlay.h"
+#include "Container/renderer/bim/BimSpatialHierarchy.h"
 #include "Container/renderer/bim/BimSunHours.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
 #include "Container/renderer/bim/MeasurementPlanarArea.h"
@@ -1319,6 +1320,7 @@ struct BimInspectionState {
   std::span<const container::util::ContentFingerprint> modelSourceFingerprints{};
   container::renderer::BimElementBounds sunHoursModelBounds{};
   container::renderer::BimMetadataTableView elements{};
+  const container::renderer::BimSpatialHierarchy *spatialHierarchy{};
   std::function<void(uint32_t)> selectObject{};
   std::function<void(uint32_t)> focusObject{};
   const container::geometry::ImportReport *importReport{nullptr};
@@ -2072,6 +2074,8 @@ public:
   void drawMaterialVariantSelector();
   void drawBimElementBrowser(const BimInspectionState &inspection,
                              bool focusSearch = false);
+  void drawBimSpatialHierarchy(const BimInspectionState &inspection,
+                               bool openRequested);
   void drawBimSunHoursPanel(const BimInspectionState &inspection);
   [[nodiscard]] const BimElementSearchCache &bimElementSearchCache() const {
     return bimElementSearchCache_;
@@ -2963,6 +2967,8 @@ private:
   size_t bimElementSearchResult_{0};
   BimElementSearchCache bimElementSearchCache_{};
   BimRelationshipBrowserCache bimRelationshipBrowserCache_{};
+  container::renderer::BimSpatialHierarchyRows bimSpatialHierarchyRows_{};
+  std::string bimSpatialHierarchySearch_{};
   container::renderer::BimSemanticColorMode bimSemanticColorMode_{};
   SectionPlaneState sectionPlaneState_{};
   BimBoxClipUiState bimBoxClipState_{};
