@@ -3020,6 +3020,24 @@ def exercise_site_map(probe, work, expected_revision):
         point(registered['projectMetres'], project)
         assert registered['featureLayer'] == 'Converted survey' and registered['imagePixel'] == [2, 2], registered
 
+        # Pick inside the planning polygon but 5 mm east of the higher-priority survey pin.
+        off_pin_x = project[0] + .005
+        off_pin_height = ramp_elevation(off_pin_x, project[2])
+        off_pin_project = (off_pin_x, off_pin_height - 25., project[2])
+        picked_off_pin = terrain_pick_at(editor, off_pin_project)
+        terrain_hit = check_terrain_pick(picked_off_pin, ground_key, off_pin_project, off_pin_height)
+        picked_east_north = terrain_hit['siteMetres'][:2]
+        linked_off_pin = picked_off_pin['siteMap']['pick']
+        check_map_location(linked_off_pin, picked_east_north, planning_key, '42', tolerance=3e-4)
+        point(linked_off_pin['projectMetres'], terrain_hit['projectMetres'], tolerance=3e-4)
+        assert linked_off_pin['elevationQualified'], linked_off_pin
+        close_number(linked_off_pin['elevationMetres'], terrain_hit['siteMetres'][2], tolerance=3e-4)
+
+        snapped = locate_site_map(editor, picked_east_north, tolerance=.01)
+        check_map_location(snapped, control, control_key, '"survey-control"')
+        point(snapped['projectMetres'], project)
+        assert snapped['elevationQualified'] and snapped['elevationMetres'] == 35.4375, snapped
+
         ordered = wait_operation(editor, 'move-site-map-layer', sourceKey=control_key, siteMapMove=-1)
         assert [row['key'] for row in ordered['siteMap']['layers']] == [raster_key, control_key, planning_key], ordered
         check_map_location(locate_site_map(editor, control), control, planning_key, '42')
