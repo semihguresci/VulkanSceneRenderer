@@ -903,7 +903,7 @@ void TemporalManager::recordResolve(VkCommandBuffer cmd,
   };
   const auto displayMode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
   const bool floorPlanInSceneColor = p.bim.floorPlan.enabled &&
-      !bimFloorPlanUsesPresentationOverlay(p.runtime.activeTechnique, displayMode, p.bim.floorPlan.depthTest);
+      bimFloorPlanUsesRasterSceneOverlay(p.runtime.activeTechnique, displayMode, p.bim.floorPlan.depthTest);
   recordedDisplayOverlays_ = !recordedSceneLinear_ &&
       (p.debug.temporalForceReactive || p.debug.wireframe.enabled || floorPlanInSceneColor ||
        p.debug.geometryOverlay || p.debug.normalValidation.enabled ||

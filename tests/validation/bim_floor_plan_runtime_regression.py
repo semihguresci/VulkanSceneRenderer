@@ -161,6 +161,13 @@ DEPTH_TRANSPARENCY_RUNS = {
     "linear-depth-transparency": tuple(case for case in DEPTH_TRANSPARENCY_CASES if case[1] != "no-depth"),
     "overview-depth-transparency": DEPTH_TRANSPARENCY_CASES,
 }
+OIT_DIAGNOSTIC_MODES = {
+    "capture-occlusion": 17,
+    "transparency": 6,
+    "revealage": 7,
+    "capture-coverage": 15,
+    "capture-overlap": 16,
+}
 SHADOW_PLAN_MODES = ("shadow-cascades", "shadow-cascades-lit-control")
 SHADOW_PLAN_CASES = (
     (4, "deferred-off", "deferred-raster", False), (8, "deferred-on", "deferred-raster", True),
@@ -421,8 +428,8 @@ def sequence_plan(mode, comparison, *, dense=False, replacement=None, drawing_ou
             {"frame": 19, "bimFloorPlan": style},
             {"frame": 23, "technique": "deferred-raster"},
         ]
-    if mode in DEPTH_TRANSPARENCY_RUNS:
-        cases = depth_transparency_cases(mode, dense)
+    if mode in DEPTH_TRANSPARENCY_RUNS or mode in OIT_DIAGNOSTIC_MODES:
+        cases = DEPTH_TRANSPARENCY_CASES if mode in OIT_DIAGNOSTIC_MODES else depth_transparency_cases(mode, dense)
         events = [{"frame": 2, "orthographic": True}]
         last_technique = cases[0][2]
         for frame, stage, technique in cases:
@@ -638,14 +645,15 @@ def record(renderer, model, output, technique, mode, report, *, comparison, gene
     sequence.write_text(json.dumps(sequence_data, indent=2) + "\n", encoding="utf-8")
     extension = "exr" if mode.startswith("linear") else "png"
     screenshot = output / f"{name}.{extension}"
+    depth_roofs = mode in DEPTH_TRANSPARENCY_RUNS or mode in OIT_DIAGNOSTIC_MODES
     roof_fixture = (mode in ("overview-transparency", "lit-occlusion", "linear-occlusion")
-                    or mode in SSR_FLOOR_PLAN_MODES
-                    or mode in DEPTH_TRANSPARENCY_RUNS or mode in SHADOW_PLAN_MODES)
-    display_mode = {"depth-view": "depth", "overview-transparency": "overview",
-                    "overview-depth-transparency": "overview", "shadow-cascades": "shadow-cascades"}.get(mode, "lit")
+                    or mode in SSR_FLOOR_PLAN_MODES or depth_roofs or mode in SHADOW_PLAN_MODES)
+    display_modes = {"depth-view": "depth", "overview-transparency": "overview",
+                     "overview-depth-transparency": "overview", "shadow-cascades": "shadow-cascades"}
+    display_mode = mode if mode in OIT_DIAGNOSTIC_MODES else display_modes.get(mode, "lit")
     width, height = OVERVIEW_EXTENT if roof_fixture else (WIDTH, HEIGHT)
     position, target = ((0, 1.675, 8), (0, 1.675, 0)) if roof_fixture else (POSITION, TARGET)
-    if mode in DEPTH_TRANSPARENCY_RUNS or mode in SHADOW_PLAN_MODES:
+    if depth_roofs or mode in SHADOW_PLAN_MODES:
         position, target = (0, .45, 8), (0, .45, 0)
     temporal = ["--taa", "--taa-history-weight", ".98"] if mode == "lit-occlusion" else ["--no-taa"]
     ui = [] if gui_reload else ["--no-ui"]
@@ -1358,6 +1366,54 @@ def run_depth_transparency(renderer, model, output, report, *, generate_only, de
         checks["msaaSamples"] = 4
 
 
+def run_oit_diagnostics(renderer, model, output, report, *, generate_only):
+    checks = report["checks"].setdefault("oitDiagnostics", {})
+    for mode, display_mode in OIT_DIAGNOSTIC_MODES.items():
+        samples = record(renderer, model, output, "deferred-raster", mode, report,
+                         comparison="forward-raster", generate_only=generate_only, check_telemetry=False,
+                         msaa_samples=4)
+        if not generate_only:
+            check_oit_diagnostics(samples, mode, display_mode, checks.setdefault(mode, {}))
+
+
+def check_oit_diagnostics(samples, mode, display_mode, evidence):
+    import numpy as np
+
+    fixed_camera(samples)
+    projection = samples[0]["state"]["camera"]["unjitteredViewProjColumns"]
+    require([column[3] for column in projection] == [0, 0, 0, 1], "Expected a fixed orthographic camera")
+    baselines = {}
+    for sample, (_, stage, technique) in zip(samples, DEPTH_TRANSPARENCY_CASES, strict=True):
+        state, metadata = sample["state"], sample["metadata"]
+        require(state["technique"] == technique and metadata["displayMode"] == display_mode
+                and state["msaaSamples"] == 4 and not state["taa"]["enabled"], sample["image"])
+        require(state["scene"]["auxiliaryObjectCount"] >= 9, state["scene"])
+        active_passes = {row["name"] for row in state["passes"] if row["active"]}
+        require({"OitClear", "OitResolve"} <= active_passes and not state["oit"]["overflowed"],
+                f"{technique}/{mode}: transparent roofs require active OIT without overflow")
+        plan = state["bim"]["floorPlan"]
+        require(plan["requested"] == plan["enabled"] == (stage != "off")
+                and plan["depthTest"] == (stage != "no-depth") and plan["elevation"] == GROUND
+                and plan["drawCount"] > 0 and plan["pipelineReady"], plan)
+        require(plan["viewportRoute"] == metadata["bimFloorPlanImageRoute"] == "excluded-by-display-mode", metadata)
+        if stage == "off":
+            baselines[technique] = sample["pixels"]
+            # Capture Coverage and Occlusion can be empty without a registered scan.
+            if mode in ("transparency", "revealage", "capture-overlap"):
+                require(np.any(sample["pixels"] != sample["pixels"][0, 0]),
+                        f"{technique}/{mode}: diagnostic control lacks visible transparent geometry")
+        changed = int(np.count_nonzero(np.any(sample["pixels"] != baselines[technique], axis=2)))
+        evidence.setdefault(technique, {})[stage] = {
+            "changedPixels": changed, "recordedRoute": plan["recordedRoute"],
+            "recordedPipeline": plan["recordedPipeline"], "drawCount": plan["drawCount"],
+        }
+    for sample, (_, stage, technique) in zip(samples, DEPTH_TRANSPARENCY_CASES, strict=True):
+        require(evidence[technique][stage]["changedPixels"] == 0,
+                f"{technique}/{mode}/{stage}: floor plan changed the transparency diagnostic pixels")
+        check_floor_plan_recording(sample, "none")
+    print(f"{mode}: both raster engines excluded floor-plan submissions and preserved diagnostic pixels", flush=True)
+
+
 def check_shadow_cascades_plan(samples, evidence, *, lit):
     import numpy as np
 
@@ -1505,6 +1561,8 @@ def main():
                          help="check depth-tested plan visibility and diagnostic isolation over 64 rear roofs")
     focused.add_argument("--msaa-depth-transparency-only", action="store_true",
                          help="check depth-tested plan ordering across both raster engines at 4x MSAA")
+    focused.add_argument("--oit-diagnostics-only", action="store_true",
+                         help="check floor-plan submission and pixel exclusion in standalone OIT diagnostics")
     focused.add_argument("--ssr-glass-only", action="store_true",
                          help="check depth-tested floor plans with reflections and optical transmission at 4x MSAA")
     focused.add_argument("--ssr-diagnostic-only", action="store_true",
@@ -1532,7 +1590,7 @@ def main():
         parser.error("The baseline option must match --comparison")
     expect_missing = args.expect_missing_path_overlay or args.expect_missing_forward_overlay
     depth_only = (args.depth_transparency_only or args.dense_depth_transparency_only
-                  or args.msaa_depth_transparency_only)
+                  or args.msaa_depth_transparency_only or args.oit_diagnostics_only)
     ssr_only = args.ssr_glass_only or args.ssr_diagnostic_only or args.ssr_msaa_diagnostic_only
     if expect_missing and (args.storey_filter_only or args.shadow_cascades_only or args.gui_reload_only or ssr_only
                            or args.terrain_exclusion_only or args.visibility_filter_only or depth_only):
@@ -1607,6 +1665,8 @@ def main():
                 run_shadow_cascades_plan(renderer, model, output, report, generate_only=args.generate_only)
             elif args.terrain_exclusion_only:
                 run_terrain_exclusion(renderer, model, output, report, generate_only=args.generate_only)
+            elif args.oit_diagnostics_only:
+                run_oit_diagnostics(renderer, model, output, report, generate_only=args.generate_only)
             else:
                 run_depth_transparency(renderer, model, output, report, generate_only=args.generate_only,
                                        dense=args.dense_depth_transparency_only,

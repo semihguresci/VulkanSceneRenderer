@@ -509,7 +509,7 @@ BimDepthOverlayAvailability bimDepthOverlayAvailability(const FrameRecordParams 
   add(cap.enabled && bim.sectionClipCapGeometry.valid(), true, bim.sectionClipCapGeometry.scene, bimSet,
       kBimSectionCapFillOitMsaaPipeline, kBimSectionCapHatchOitMsaaPipeline);
   add(bim.floorPlan.enabled && hasDrawCommands(bim.floorPlanDrawCommands) &&
-          !bimFloorPlanUsesPresentationOverlay(technique, displayMode, bim.floorPlan.depthTest),
+          bimFloorPlanUsesRasterSceneOverlay(technique, displayMode, bim.floorPlan.depthTest),
       bim.floorPlan.depthTest, bim.scene, bimSet, kBimFloorPlanOitMsaaPipeline);
   add(markers.issueMarkersEnabled && hasDrawCommands(bim.coordinationIssueMarkerDrawCommands),
       markers.depthTest, bim.coordinationMarkerScene, bimSet, kBimIssueMarkerOitMsaaPipeline);
@@ -887,7 +887,8 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
   };
 
   BimLightingOverlayFrameStyleState floorPlanStyle{
-      .enabled = floorPlan.enabled,
+      .enabled = floorPlan.enabled &&
+          bimFloorPlanUsesRasterSceneOverlay(p.runtime.activeTechnique, displayMode, floorPlan.depthTest),
       .depthTest = floorPlan.depthTest, .color = floorPlan.color,
       .opacity = floorPlan.opacity, .lineWidth = floorPlan.lineWidth};
   const auto floorPlanOit = sortedOverlayPipeline(floorPlanStyle, bimGeometry, bim.floorPlanDrawCommands,
@@ -1021,8 +1022,7 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
       .rect = {.offset = {0, 0}, .extent = inputs.extent},
       .baseArrayLayer = 0u,
       .layerCount = 1u};
-  floorPlanStyle.enabled = floorPlanStyle.enabled && floorPlanOit == VK_NULL_HANDLE &&
-      !bimFloorPlanUsesPresentationOverlay(p.runtime.activeTechnique, displayMode, floorPlan.depthTest);
+  floorPlanStyle.enabled = floorPlanStyle.enabled && floorPlanOit == VK_NULL_HANDLE;
   issueMarkerStyle.enabled = issueMarkerStyle.enabled && issueMarkerOit == VK_NULL_HANDLE;
   clashMarkerStyle.enabled = clashMarkerStyle.enabled && clashMarkerOit == VK_NULL_HANDLE;
   const BimLightingOverlayFrameRecordInputs overlay{
