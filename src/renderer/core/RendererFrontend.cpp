@@ -495,12 +495,11 @@ std::filesystem::path configuredEditorLayout(const container::app::AppConfig& co
                          : "Floor plan (projected ground)";
 }
 
-[[nodiscard]] const std::vector<DrawCommand> &bimFloorPlanDrawCommands(
+[[nodiscard]] BimFloorPlanDrawView bimFloorPlanDrawCommands(
     const BimManager &bim, container::ui::BimFloorPlanElevationMode elevation,
-    BimStoreySelectionView storey) {
-  return elevation == container::ui::BimFloorPlanElevationMode::SourceElevation
-      ? bim.floorPlanSourceElevationDrawCommands(storey.label, storey.id)
-      : bim.floorPlanGroundDrawCommands(storey.label, storey.id);
+    const BimDrawFilter &filter) {
+  return bim.floorPlanDraws(
+      elevation == container::ui::BimFloorPlanElevationMode::SourceElevation, filter);
 }
 
 [[nodiscard]] FrameBimFloorPlanOverlayState bimFloorPlanFrameStyle(
@@ -4195,14 +4194,14 @@ void RendererFrontend::exportBimDrawingSvg(
     const auto *floorPlan = effectiveBimFloorPlanSettings();
     if (!floorPlan)
       floorPlan = &defaultFloorPlan;
-    const auto storey = effectiveBimStoreyFilter();
+    const auto filter = currentBimDrawFilter();
     bool sourceElevation = floorPlan->elevationMode ==
         container::ui::BimFloorPlanElevationMode::SourceElevation;
     request.lines = bim->floorPlanDrawingExportLines(
-        sourceElevation, floorPlan->color, 0.18f, storey.label, storey.id);
+        sourceElevation, floorPlan->color, 0.18f, filter);
     if (request.lines.empty() && sourceElevation) {
       sourceElevation = false;
-      request.lines = bim->floorPlanDrawingExportLines(false, floorPlan->color, 0.18f, storey.label, storey.id);
+      request.lines = bim->floorPlanDrawingExportLines(false, floorPlan->color, 0.18f, filter);
     }
     request.viewName = bimFloorPlanDrawingViewName(sourceElevation);
     if (!legacyPlan && !request.lines.empty()) {
@@ -4385,9 +4384,15 @@ void RendererFrontend::appendBimFloorPlanTelemetry(
 
   const auto elevation = settings ? settings->elevationMode : Elevation::ProjectedGround;
   const auto storey = effectiveBimStoreyFilter();
+  const auto filter = currentBimDrawFilter();
+  const auto groundDraws = hasScene
+      ? std::optional{bim->floorPlanDraws(false, filter)} : std::nullopt;
+  const auto sourceDraws = hasScene
+      ? std::optional{bim->floorPlanDraws(true, filter)} : std::nullopt;
   const auto *draws = frame ? frame->bim.floorPlanDrawCommands : nullptr;
   if (draws == nullptr && hasScene)
-    draws = &bimFloorPlanDrawCommands(*bim, elevation, storey);
+    draws = elevation == Elevation::SourceElevation
+        ? &sourceDraws->commands : &groundDraws->commands;
   const size_t drawCount = draws ? draws->size() : 0u;
   const bool requested = settings && settings->enabled;
   const auto style = frame && frame->bim.floorPlanDrawCommands
@@ -4442,8 +4447,8 @@ void RendererFrontend::appendBimFloorPlanTelemetry(
                      {"rasterLineWidth", rasterBimLightingOverlayLineWidth(overviewOverlay
                           ? overviewLitTileLineWidth(style.lineWidth) : style.lineWidth, wideLines)},
                      {"drawCount", drawCount},
-                     {"projectedGroundDrawCount", hasScene ? bim->floorPlanGroundDrawCommands(storey.label, storey.id).size() : 0u},
-                     {"sourceElevationDrawCount", hasScene ? bim->floorPlanSourceElevationDrawCommands(storey.label, storey.id).size() : 0u},
+                     {"projectedGroundDrawCount", groundDraws ? groundDraws->commands.size() : 0u},
+                     {"sourceElevationDrawCount", sourceDraws ? sourceDraws->commands.size() : 0u},
                      {"pipeline", pipeline.empty() ? nlohmann::json(nullptr) : nlohmann::json(pipeline)},
                      {"pipelineReady", pipelineReady}}}};
 }
@@ -12022,7 +12027,7 @@ void RendererFrontend::presentSceneControls() {
     bimInspection.hasFloorPlanLineworkForView =
         [this](container::ui::BimFloorPlanElevationMode elevation) {
           return !bimFloorPlanDrawCommands(*subs_.bimManager, elevation,
-                                          effectiveBimStoreyFilter()).empty();
+                                          currentBimDrawFilter()).commands.empty();
         };
     bimInspection.uniqueTypeCount = stats.uniqueTypeCount;
     bimInspection.uniqueStoreyCount = stats.uniqueStoreyCount;
@@ -13317,10 +13322,15 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
     p.bim.nativeCurveStrokeDraws.selectedDrawCommands =
         &selectedBimNativeCurveStrokeDrawCommands_;
     if (const auto *floorPlan = effectiveBimFloorPlanSettings()) {
-      p.bim.floorPlanDrawCommands =
-          &bimFloorPlanDrawCommands(*subs_.bimManager, floorPlan->elevationMode,
-                                    {.label = bimFilter.storey, .id = bimFilter.storeyId});
-      p.bim.floorPlan = bimFloorPlanFrameStyle(*floorPlan, !p.bim.floorPlanDrawCommands->empty());
+      bool hasDraws = false;
+      if (floorPlan->enabled) {
+        const auto draws = bimFloorPlanDrawCommands(
+            *subs_.bimManager, floorPlan->elevationMode, bimFilter);
+        p.bim.floorPlanDrawCommandsOwner = draws.retained;
+        p.bim.floorPlanDrawCommands = &draws.commands;
+        hasDraws = !draws.commands.empty();
+      }
+      p.bim.floorPlan = bimFloorPlanFrameStyle(*floorPlan, hasDraws);
     }
 
     BimCoordinationOverlayClashPair computedClash;

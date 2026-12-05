@@ -1533,6 +1533,8 @@ struct FloorPlanGeometry {
 
   std::vector<glm::vec3> positions;
   std::vector<FloorPlanEdgeKey> lines;
+  std::vector<uint32_t> lineOwnerOffsets{0u};
+  std::vector<uint32_t> lineOwnerIndices;
   std::map<std::string_view, LineMembership, std::less<>> storeyLines;
   std::map<std::string_view, StoreyIdentity, std::less<>> storeyIdLines;
 };
@@ -1540,6 +1542,7 @@ struct FloorPlanGeometry {
 class FloorPlanGeometryBuilder {
  public:
   void addSegment(const FloorPlanPointKey &a, const FloorPlanPointKey &b,
+                  uint32_t sourceElement,
                   FloorPlanGeometry::LineMembership *storeyLines,
                   FloorPlanGeometry::LineMembership *storeyIdLines) {
     uint32_t ia = addPoint(a);
@@ -1553,7 +1556,21 @@ class FloorPlanGeometryBuilder {
     const FloorPlanEdgeKey edge{ia, ib};
     const auto [line, inserted] = edges_.try_emplace(edge, geometry.lines.size());
     if (inserted) {
+      if (geometry.lines.size() >= std::numeric_limits<uint32_t>::max() / 2u) {
+        throw std::length_error("BIM floor-plan edges exceed 32-bit indexing");
+      }
       geometry.lines.push_back(edge);
+      geometry.lineOwnerOffsets.push_back(0u);
+      lastOwner_.push_back(std::numeric_limits<uint32_t>::max());
+    }
+    // Edges from the same source element are processed consecutively.
+    if (lastOwner_[line->second] != sourceElement) {
+      if (owners_.size() >= std::numeric_limits<uint32_t>::max()) {
+        throw std::length_error("BIM floor-plan edge owners exceed 32-bit indexing");
+      }
+      lastOwner_[line->second] = sourceElement;
+      owners_.push_back({static_cast<uint32_t>(line->second), sourceElement});
+      ++geometry.lineOwnerOffsets[line->second + 1u];
     }
     if (storeyLines) {
       storeyLines->insert(line->second);
@@ -1563,9 +1580,34 @@ class FloorPlanGeometryBuilder {
     }
   }
 
+  FloorPlanGeometry finish(std::stop_token stop) {
+    auto &offsets = geometry.lineOwnerOffsets;
+    if (geometry.lines.empty()) {
+      offsets.clear();
+      return std::move(geometry);
+    }
+    for (size_t i = 1; i < offsets.size(); ++i) {
+      if (i % 4096u == 0u) container::util::checkModelImportCancellation(stop);
+      offsets[i] += offsets[i - 1];
+    }
+    auto &indices = geometry.lineOwnerIndices;
+    indices.resize(owners_.size());
+    std::copy_n(offsets.begin(), geometry.lines.size(), lastOwner_.begin());
+    for (size_t i = 0; i < owners_.size(); ++i) {
+      if (i % 4096u == 0u) container::util::checkModelImportCancellation(stop);
+      const auto [line, owner] = owners_[i];
+      indices[lastOwner_[line]++] = owner;
+    }
+    return std::move(geometry);
+  }
+
   FloorPlanGeometry geometry;
 
  private:
+  struct LineOwner {
+    uint32_t line;
+    uint32_t sourceElement;
+  };
   uint32_t addPoint(const FloorPlanPointKey &key) {
     if (geometry.positions.size() >= std::numeric_limits<uint32_t>::max()) {
       throw std::length_error("BIM floor-plan vertices exceed 32-bit indexing");
@@ -1584,6 +1626,8 @@ class FloorPlanGeometryBuilder {
   std::unordered_map<FloorPlanPointKey, uint32_t, FloorPlanPointKeyHash>
       pointIndices_;
   std::unordered_map<FloorPlanEdgeKey, size_t, FloorPlanEdgeKeyHash> edges_;
+  std::vector<uint32_t> lastOwner_;
+  std::vector<LineOwner> owners_;
 };
 
 [[nodiscard]] std::pair<FloorPlanGeometry, FloorPlanGeometry>
@@ -1596,6 +1640,9 @@ buildFloorPlanOverlays(const container::geometry::dotbim::Model &model,
 
   using container::geometry::dotbim::Element;
   using container::geometry::dotbim::MeshRange;
+  if (model.elements.size() > std::numeric_limits<uint32_t>::max()) {
+    throw std::length_error("BIM floor-plan source elements exceed 32-bit indexing");
+  }
   std::unordered_map<uint32_t, const MeshRange *> rangesByMeshId;
   rangesByMeshId.reserve(model.meshRanges.size());
   for (const auto &range : model.meshRanges) {
@@ -1695,6 +1742,7 @@ buildFloorPlanOverlays(const container::geometry::dotbim::Model &model,
   for (const auto &projection : elements) {
     container::util::checkModelImportCancellation(stop);
     const auto &element = *projection.element;
+    const auto sourceElement = static_cast<uint32_t>(projection.element - model.elements.data());
     const auto &range = *projection.range;
     const size_t begin = range.firstIndex;
     const float baseElevation = projection.storeyElevations
@@ -1731,10 +1779,10 @@ buildFloorPlanOverlays(const container::geometry::dotbim::Model &model,
                                quantizeFloorPlanCoordinate(a.z)};
       FloorPlanPointKey pointB{quantizeFloorPlanCoordinate(b.x), 0,
                                quantizeFloorPlanCoordinate(b.z)};
-      ground.addSegment(pointA, pointB, groundStorey, groundStoreyId);
+      ground.addSegment(pointA, pointB, sourceElement, groundStorey, groundStoreyId);
       pointA.y = elevation;
       pointB.y = elevation;
-      elevated.addSegment(pointA, pointB, elevatedStorey, elevatedStoreyId);
+      elevated.addSegment(pointA, pointB, sourceElement, elevatedStorey, elevatedStoreyId);
     };
     for (size_t index = begin; index + 2u < projection.endIndex; index += 3u) {
       const bool checkpoint = (index - begin) % 3072u == 0u;
@@ -1775,7 +1823,7 @@ buildFloorPlanOverlays(const container::geometry::dotbim::Model &model,
       }
     }
   }
-  return {std::move(ground.geometry), std::move(elevated.geometry)};
+  return {ground.finish(stop), elevated.finish(stop)};
 }
 
 void appendFloorPlanOverlays(
@@ -1784,7 +1832,7 @@ void appendFloorPlanOverlays(
     std::vector<uint32_t> &indices, BimFloorPlanOverlayData &groundOverlay,
     BimFloorPlanOverlayData &elevatedOverlay, std::stop_token stop = {},
     const std::function<void(std::string_view)> &progress = {}) {
-  const auto [ground, elevated] = buildFloorPlanOverlays(model, stop, progress);
+  auto [ground, elevated] = buildFloorPlanOverlays(model, stop, progress);
   container::util::checkModelImportCancellation(stop);
 
   // Keep ground and source-elevation geometry contiguous in the upload buffers.
@@ -1803,7 +1851,7 @@ void appendFloorPlanOverlays(
   indices.reserve(checkedSize(checkedSize(indices.size(), ground.lines.size(), 2u),
                               elevated.lines.size(), 2u));
 
-  const auto append = [&](const FloorPlanGeometry &geometry,
+  const auto append = [&](FloorPlanGeometry &geometry,
                           BimFloorPlanOverlayData &overlay) {
     const size_t firstVertex = vertices.size();
     const size_t firstIndex = indices.size();
@@ -1811,6 +1859,8 @@ void appendFloorPlanOverlays(
     overlay.indexCount = 0u;
     overlay.boundsCenter = glm::vec3(0.0f);
     overlay.boundsRadius = 0.0f;
+    overlay.lineOwnerOffsets = std::move(geometry.lineOwnerOffsets);
+    overlay.lineOwnerIndices = std::move(geometry.lineOwnerIndices);
     if (geometry.lines.empty()) {
       return;
     }
@@ -2095,6 +2145,7 @@ void BimManager::clear() {
   destroyDrawCompactionBuffers();
   floorPlanGround_ = {};
   floorPlanSourceElevation_ = {};
+  floorPlanFilterCache_ = {};
   semanticColorMode_ = BimSemanticColorMode::Off;
   semanticColorIdsDirty_ = true;
   modelPath_.clear();
@@ -3049,40 +3100,88 @@ BimManager::modelGeoreferenceMetadata() const {
   return metadataCatalog_->modelGeoreferenceMetadata();
 }
 
+BimFloorPlanDrawView BimManager::floorPlanDraws(bool sourceElevation,
+                                              const BimDrawFilter &filter) const {
+  const auto &overlay = sourceElevation ? floorPlanSourceElevation_ : floorPlanGround_;
+  auto visibility = filter;
+  visibility.drawBudgetEnabled = false;
+  visibility.drawBudgetMaxObjects = 0u;
+  if (!visibility.hideSelection && !visibility.isolateSelection)
+    visibility.selectedObjectIndex = std::numeric_limits<uint32_t>::max();
+  const bool filterStorey = visibility.storeyFilterEnabled;
+  visibility.storeyFilterEnabled = false;
+  if (!visibility.active() || overlay.drawCommands.empty()) {
+    return {overlay.commands(filterStorey ? filter.storey : std::string_view{},
+                             filterStorey ? filter.storeyId : std::string_view{}), {}};
+  }
+  visibility.storeyFilterEnabled = filterStorey;
+
+  auto &cache = floorPlanFilterCache_[sourceElevation ? 1u : 0u];
+  if (cache.draws && cache.metadataRevision == metadataRevision() && cache.filter == visibility) {
+    return {*cache.draws, cache.draws};
+  }
+
+  auto draws = std::make_shared<std::vector<DrawCommand>>();
+  constexpr uint8_t unchecked = 2u;
+  std::vector<uint8_t> ownerVisibility(elementMetadata_.size(), unchecked);
+  const auto inputs = drawFilterStateInputs();
+  const auto visible = [&](uint32_t object) {
+    if (object >= ownerVisibility.size()) return false;
+    auto &state = ownerVisibility[object];
+    if (state == unchecked) state = drawFilterState_->objectMatchesFilter(object, visibility, inputs) ? 1u : 0u;
+    return state != 0u;
+  };
+  const std::span owners{overlay.lineOwnerIndices};
+  for (size_t line = 0; line + 1u < overlay.lineOwnerOffsets.size(); ++line) {
+    const auto start = overlay.lineOwnerOffsets[line];
+    const auto count = overlay.lineOwnerOffsets[line + 1u] - start;
+    if (!std::ranges::any_of(owners.subspan(start, count), visible)) continue;
+    const auto firstIndex = overlay.firstIndex + 2u * static_cast<uint32_t>(line);
+    if (!draws->empty() && draws->back().firstIndex + draws->back().indexCount == firstIndex) {
+      draws->back().indexCount += 2u;
+    } else {
+      draws->push_back({.objectIndex = overlay.objectIndex, .firstIndex = firstIndex,
+                        .indexCount = 2u, .instanceCount = 1u});
+    }
+  }
+  cache = {.metadataRevision = metadataRevision(), .filter = std::move(visibility), .draws = std::move(draws)};
+  return {*cache.draws, cache.draws};
+}
+
 std::vector<BimDrawingExportLine> BimManager::floorPlanDrawingExportLines(
     bool sourceElevation, glm::vec3 color, float lineWidthMm,
     std::string_view storey, std::string_view storeyId) const {
-  const auto &commands = sourceElevation ? floorPlanSourceElevationDrawCommands(storey, storeyId)
-                                         : floorPlanGroundDrawCommands(storey, storeyId);
-  if (commands.empty() || commands.front().firstIndex >= indices_.size()) {
-    return {};
-  }
+  return floorPlanDrawingExportLines(sourceElevation, color, lineWidthMm,
+      BimDrawFilter{.storeyFilterEnabled = !storey.empty() || !storeyId.empty(),
+                    .storey = std::string(storey), .storeyId = std::string(storeyId)});
+}
 
-  const auto &draw = commands.front();
-  const size_t firstIndex = draw.firstIndex;
-  const size_t endIndex = std::min(
-      indices_.size(), firstIndex + static_cast<size_t>(draw.indexCount));
+std::vector<BimDrawingExportLine> BimManager::floorPlanDrawingExportLines(
+    bool sourceElevation, glm::vec3 color, float lineWidthMm, const BimDrawFilter &filter) const {
+  const auto plan = floorPlanDraws(sourceElevation, filter);
   std::vector<BimDrawingExportLine> lines;
-  lines.reserve((endIndex - firstIndex) / 2u);
+  size_t lineCount = 0u;
+  for (const auto &draw : plan.commands) lineCount += draw.indexCount / 2u;
+  lines.reserve(lineCount);
 
   const char *layer = sourceElevation ? "floor-plan-source-elevation"
                                       : "floor-plan-ground";
-  for (size_t index = firstIndex; index + 1u < endIndex; index += 2u) {
-    const uint32_t ia = indices_[index];
-    const uint32_t ib = indices_[index + 1u];
-    if (ia >= vertices_.size() || ib >= vertices_.size()) {
-      continue;
+  for (const auto &draw : plan.commands) {
+    const size_t firstIndex = draw.firstIndex;
+    const size_t endIndex = std::min(indices_.size(), firstIndex + draw.indexCount);
+    for (size_t index = firstIndex; index + 1u < endIndex; index += 2u) {
+      const uint32_t ia = indices_[index];
+      const uint32_t ib = indices_[index + 1u];
+      if (ia >= vertices_.size() || ib >= vertices_.size()) continue;
+      const glm::vec3 a = vertices_[ia].position;
+      const glm::vec3 b = vertices_[ib].position;
+      if (!isFiniteVec3(a) || !isFiniteVec3(b)) continue;
+      lines.push_back(BimDrawingExportLine{.a = glm::dvec3{a},
+                                           .b = glm::dvec3{b},
+                                           .color = color,
+                                           .lineWidthMm = lineWidthMm,
+                                           .layer = layer});
     }
-    const glm::vec3 a = vertices_[ia].position;
-    const glm::vec3 b = vertices_[ib].position;
-    if (!isFiniteVec3(a) || !isFiniteVec3(b)) {
-      continue;
-    }
-    lines.push_back(BimDrawingExportLine{.a = glm::dvec3{a},
-                                         .b = glm::dvec3{b},
-                                         .color = color,
-                                         .lineWidthMm = lineWidthMm,
-                                         .layer = layer});
   }
   return lines;
 }
@@ -4569,8 +4668,8 @@ void BimManager::loadPreparedModel(
   std::vector<container::geometry::Vertex> localUploadVertices;
   std::vector<uint32_t> localUploadIndices;
   if (prepared) {
-    floorPlanGround_ = prepared->floorPlanGround;
-    floorPlanSourceElevation_ = prepared->floorPlanSourceElevation;
+    floorPlanGround_ = std::move(prepared->floorPlanGround);
+    floorPlanSourceElevation_ = std::move(prepared->floorPlanSourceElevation);
   } else {
     localUploadVertices = model.vertices;
     localUploadIndices = model.indices;
@@ -5174,9 +5273,12 @@ void BimManager::installDrawData(const container::geometry::dotbim::Model &model
                                      objectLodMetadata_);
 
   auto appendFloorPlanOverlay =
-      [this, &sceneManager](BimFloorPlanOverlayData &overlay) {
+      [this, &sceneManager, &sourceObjects](BimFloorPlanOverlayData &overlay) {
         if (overlay.indexCount < 2u) {
           return;
+        }
+        for (auto &owner : overlay.lineOwnerIndices) {
+          owner = owner < sourceObjects.size() ? sourceObjects[owner] : kInvalidMaterialIndex;
         }
         overlay.objectIndex = static_cast<uint32_t>(objectData_.size());
         container::gpu::ObjectData floorPlanObject =

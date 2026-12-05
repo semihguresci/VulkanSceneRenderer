@@ -17,8 +17,8 @@ namespace {
 
 using util::DerivedAssetCacheStatus;
 
-constexpr uint32_t kBimDerivedVersion = 2;
-constexpr uint32_t kFloorPlanAlgorithmVersion = 5;
+constexpr uint32_t kBimDerivedVersion = 3;
+constexpr uint32_t kFloorPlanAlgorithmVersion = 6;
 constexpr size_t kMaximumPayload = 128u * 1024u * 1024u;
 
 void require(bool valid) {
@@ -189,6 +189,16 @@ void writeOverlay(Writer &out, const BimFloorPlanOverlayData &overlay, std::stop
   out.integer(overlay.indexCount);
   out.vec(overlay.boundsCenter);
   out.real(overlay.boundsRadius);
+  const auto writeOwners = [&](const std::vector<uint32_t> &values) {
+    out.count(values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+      if (i % 4096u == 0u) util::checkModelImportCancellation(stop);
+      out.integer(values[i]);
+    }
+  };
+  writeOwners(overlay.lineOwnerOffsets);
+  writeOwners(overlay.lineOwnerIndices);
+
   const auto writeStoreys = [&](const BimFloorPlanOverlayData::StoreyDrawCommands &storeys) {
     out.count(storeys.size());
     for (const auto &[storey, draws] : storeys) {
@@ -205,7 +215,8 @@ void writeOverlay(Writer &out, const BimFloorPlanOverlayData &overlay, std::stop
   writeStoreys(overlay.storeyIdDrawCommands);
 }
 
-BimFloorPlanOverlayData readOverlay(Reader &in, size_t begin, size_t end, std::stop_token stop) {
+BimFloorPlanOverlayData readOverlay(Reader &in, size_t begin, size_t end, size_t elementCount,
+                                    std::stop_token stop) {
   BimFloorPlanOverlayData overlay;
   overlay.firstIndex = in.integer();
   overlay.indexCount = in.integer();
@@ -213,6 +224,31 @@ BimFloorPlanOverlayData readOverlay(Reader &in, size_t begin, size_t end, std::s
   overlay.boundsRadius = in.real();
   require(overlay.boundsRadius >= 0 && overlay.indexCount % 2u == 0 &&
           contained(overlay.firstIndex, overlay.indexCount, begin, end));
+
+  const auto lineCount = overlay.indexCount / 2u;
+  const auto offsetCount = in.count(sizeof(uint32_t));
+  require(offsetCount == (lineCount ? lineCount + 1u : 0u));
+  overlay.lineOwnerOffsets.reserve(offsetCount);
+  for (uint32_t i = 0; i < offsetCount; ++i) {
+    if (i % 4096u == 0u) util::checkModelImportCancellation(stop);
+    const auto offset = in.integer();
+    require(i == 0u ? offset == 0u : offset > overlay.lineOwnerOffsets.back());
+    overlay.lineOwnerOffsets.push_back(offset);
+  }
+  const auto ownerCount = in.count(sizeof(uint32_t));
+  require(ownerCount == (lineCount ? overlay.lineOwnerOffsets.back() : 0u));
+  overlay.lineOwnerIndices.reserve(ownerCount);
+  for (uint32_t line = 0; line < lineCount; ++line) {
+    const auto ownerBegin = overlay.lineOwnerOffsets[line];
+    const auto ownerEnd = overlay.lineOwnerOffsets[line + 1u];
+    for (uint32_t i = ownerBegin; i < ownerEnd; ++i) {
+      if (i % 4096u == 0u) util::checkModelImportCancellation(stop);
+      const auto element = in.integer();
+      require(element < elementCount && (i == ownerBegin || element > overlay.lineOwnerIndices.back()));
+      overlay.lineOwnerIndices.push_back(element);
+    }
+  }
+
   const auto readStoreys = [&](BimFloorPlanOverlayData::StoreyDrawCommands &storeys) {
     const auto storeyCount = in.count(8);
     for (uint32_t i = 0; i < storeyCount; ++i) {
@@ -276,8 +312,8 @@ GeometrySuffix decode(std::string_view payload, const geometry::dotbim::Model &m
     }
     result.indices.push_back(index);
   }
-  result.ground = readOverlay(in, base, result.sourceIndexCount, stop);
-  result.elevated = readOverlay(in, base, result.sourceIndexCount, stop);
+  result.ground = readOverlay(in, base, result.sourceIndexCount, model.elements.size(), stop);
+  result.elevated = readOverlay(in, base, result.sourceIndexCount, model.elements.size(), stop);
   require(result.ground.firstIndex == base &&
           result.elevated.firstIndex == base + result.ground.indexCount);
 

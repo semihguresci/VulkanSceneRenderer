@@ -3112,10 +3112,10 @@ TEST(RenderingConventionTests, BimFloorPlanOverlayCanBeEnabledInViewer) {
                         "return floorPlanSourceElevation_.commands(storey, storeyId); }"));
   EXPECT_TRUE(contains(bimManagerHeader, "hasFloorPlanOverlay()"));
   EXPECT_TRUE(containsIgnoringWhitespace(
-      bimManager, "floorPlanGround_ = prepared->floorPlanGround;"));
+      bimManager, "floorPlanGround_ = std::move(prepared->floorPlanGround);"));
   EXPECT_TRUE(containsIgnoringWhitespace(
       bimManager,
-      "floorPlanSourceElevation_ = prepared->floorPlanSourceElevation;"));
+      "floorPlanSourceElevation_ = std::move(prepared->floorPlanSourceElevation);"));
   EXPECT_TRUE(containsIgnoringWhitespace(
       bimManager,
       "appendFloorPlanOverlays(model, localUploadVertices, localUploadIndices,"
@@ -3141,12 +3141,14 @@ TEST(RenderingConventionTests, BimFloorPlanOverlayCanBeEnabledInViewer) {
   EXPECT_TRUE(contains(rendererFrontend, "bimFloorPlanOverlayState()"));
   EXPECT_TRUE(
       contains(rendererFrontend, "BimFloorPlanElevationMode::SourceElevation"));
-  EXPECT_TRUE(contains(rendererFrontend, "floorPlanGroundDrawCommands(storey.label, storey.id)"));
-  EXPECT_TRUE(
-      contains(rendererFrontend, "floorPlanSourceElevationDrawCommands(storey.label, storey.id)"));
   EXPECT_TRUE(containsIgnoringWhitespace(rendererFrontend,
-      "bimFloorPlanDrawCommands(*subs_.bimManager, floorPlan->elevationMode,"
-      "{.label = bimFilter.storey, .id = bimFilter.storeyId})"));
+      "bim.floorPlanDraws(elevation == container::ui::BimFloorPlanElevationMode::SourceElevation, filter)"));
+  EXPECT_TRUE(containsIgnoringWhitespace(rendererFrontend,
+      "bimFloorPlanDrawCommands(*subs_.bimManager, floorPlan->elevationMode, bimFilter)"));
+  EXPECT_TRUE(contains(frameRecorderHeader, "floorPlanDrawCommandsOwner"));
+  EXPECT_TRUE(containsIgnoringWhitespace(rendererFrontend,
+      "p.bim.floorPlanDrawCommandsOwner = draws.retained;"
+      "p.bim.floorPlanDrawCommands = &draws.commands;"));
   EXPECT_FALSE(contains(frameRecorder, "buildBimLightingOverlayPlan"));
   EXPECT_TRUE(contains(lightingPassRecorder, "recordBimRasterOverlays"));
   EXPECT_TRUE(contains(forwardLightingPassRecorder, "recordBimRasterOverlays"));
