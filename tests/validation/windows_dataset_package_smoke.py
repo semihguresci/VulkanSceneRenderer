@@ -48,6 +48,7 @@ ROBOTICS_PREVIEW_LOCAL_LINKS = {
 }
 PREVIEW_COLLISION_PATH = "tools/robotics_preview_dataset.py"
 PREVIEW_COLLISION_DIAGNOSTIC = "Setup would replace a file it cannot verify as part of the current robotics preview: "
+LOADER_COLLISION_DIAGNOSTIC = "Setup cannot verify the app-local vulkan-1.dll for this system-loader upgrade."
 # The staged guides use same-line links and images with a bare or angle-wrapped
 # destination, optionally followed by a quoted title. Code examples are prose data.
 HELP_LINK = re.compile(
@@ -534,10 +535,22 @@ def loader_failure_checks(run, runtime, recipe, old_loader):
     return failures
 
 
-def system_loader_layout_failure_check(run, runtime, recipe):
+def system_vulkan_loader():
     import ctypes
     from ctypes import wintypes
 
+    get_system_directory = ctypes.WinDLL("kernel32", use_last_error=True).GetSystemDirectoryW
+    get_system_directory.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+    get_system_directory.restype = wintypes.UINT
+    directory = ctypes.create_unicode_buffer(32768)
+    require(0 < get_system_directory(directory, len(directory)) < len(directory),
+            "Could not identify the Windows system directory")
+    loader = Path(directory.value) / "vulkan-1.dll"
+    require(loader.is_file(), f"Missing system Vulkan loader: {loader}")
+    return loader
+
+
+def system_loader_layout_failure_check(run, runtime, recipe):
     manifest_path = runtime / "build-info.json"
     manifest = read_json(manifest_path)
     loader_name = "vulkan-1.dll"
@@ -547,14 +560,7 @@ def system_loader_layout_failure_check(run, runtime, recipe):
             "--verify-system-loader-layout requires a verified archive that uses the system Vulkan loader")
     manifest_hash = sha256(manifest_path)
 
-    get_system_directory = ctypes.WinDLL("kernel32", use_last_error=True).GetSystemDirectoryW
-    get_system_directory.argtypes = [wintypes.LPWSTR, wintypes.UINT]
-    get_system_directory.restype = wintypes.UINT
-    directory = ctypes.create_unicode_buffer(32768)
-    require(0 < get_system_directory(directory, len(directory)) < len(directory),
-            "Could not identify the Windows system directory")
-    system_loader = Path(directory.value) / loader_name
-    require(system_loader.is_file(), f"Missing system Vulkan loader: {system_loader}")
+    system_loader = system_vulkan_loader()
     loader_fingerprint = fingerprint(system_loader)
 
     detached = run.directory / "unexpected app-local Vulkan loader runtime"
@@ -1071,7 +1077,7 @@ def installer_lock():
 
 
 def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, expect_vulkan_loader_retirement=False,
-                        expect_unowned_preview_collision=False):
+                        expect_unowned_preview_collision=False, expect_modified_vulkan_loader_collision=False):
     first, first_version = installer_descriptor(v1, app_id=app_id)
     second, second_version = installer_descriptor(v2, app_id=app_id)
     require(first_version < second_version, "The second installer must carry a newer version")
@@ -1083,6 +1089,9 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
     if expect_unowned_preview_collision:
         require(app_id == SMOKE_APP_ID and not first_preview and second_preview and not expect_vulkan_loader_retirement,
                 "Preview collision smoke requires an ordinary smoke installer followed by a newer robotics preview smoke installer")
+    if expect_modified_vulkan_loader_collision:
+        require(app_id == SMOKE_APP_ID and expect_vulkan_loader_retirement and not first_preview and not second_preview,
+                "Modified Vulkan loader collision requires two ordinary payloads with the smoke AppId")
     loader_name = "vulkan-1.dll"
     if preview_upgrade or expect_vulkan_loader_retirement or expect_unowned_preview_collision:
         upgrade_manifest = read_json(upgrade_runtime / "build-info.json")
@@ -1102,12 +1111,12 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         groups = release_program_groups()
         require(not any(os.path.lexists(group) for group in groups),
                 "A VulkanSceneRenderer Start menu group already exists. Refusing to replace it.")
-    elif expect_unowned_preview_collision:
+    elif expect_unowned_preview_collision or expect_modified_vulkan_loader_collision:
         groups = tuple(group.with_name("VulkanSceneRenderer Installer Smoke Test") for group in release_program_groups())
         require(not any(os.path.lexists(group) for group in groups),
                 "A VulkanSceneRenderer smoke Start menu group already exists. Refusing to replace it.")
     run = runner(work, timeout)
-    if release or preview_upgrade or expect_unowned_preview_collision:
+    if release or preview_upgrade or expect_unowned_preview_collision or expect_modified_vulkan_loader_collision:
         first_archive_work = work / "initial portable package"
         first_archive_work.mkdir()
         first_runtime, first_archive = extract_archive(v1.with_name(first["portableZip"]), first_archive_work,
@@ -1175,6 +1184,51 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         # A historical preview is only the installed payload being retired. Use the verified current ZIP to seed user data.
         capture_runtime = upgrade_runtime if preview_upgrade else install
         recipe = shutil.copytree(capture_runtime / "examples" / "dataset", project / "recipe") / "capture.json"
+        registrations = registry_rows(app_id)
+        require(owned_registrations(registrations, install) and all(row[2] == first["packageVersion"] for row in registrations)
+                and registry_rows(other_app_id) == other_before, "Installer registration changed before the upgrade")
+        if expect_modified_vulkan_loader_collision:
+            user_output = project / "existing-user-output.txt"
+            with user_output.open("xb") as stream:
+                stream.write(b"User-owned output predating the upgrade.\n")
+            project_before = file_snapshot(project)
+            system_loader = system_vulkan_loader()
+            modified_loader = fingerprint(system_loader)
+            require(modified_loader["sha256"] != installed_loader["sha256"],
+                    "The test needs a genuine System32 loader different from the first package's bundled loader")
+            require(app_loader.resolve(strict=True) == app_loader, "Refusing to replace a linked application loader")
+            packaged_loader = work / "previous packaged vulkan-1.dll"
+            shutil.copyfile(app_loader, packaged_loader)
+            require(fingerprint(packaged_loader) == installed_loader, "The loader backup differs from the verified package")
+            shutil.copyfile(system_loader, app_loader)
+            require(fingerprint(app_loader) == modified_loader, "The modified application loader differs from System32")
+            installed_before = file_snapshot(install)
+            shortcuts_before = [(os.path.lexists(group), file_snapshot(group)) for group in groups]
+            rejection_log = work / "modified-vulkan-loader-collision.log"
+            rejected = run.run("reject-modified-vulkan-loader", upgrade_setup, *args,
+                               f"/DIR={install}", f"/LOG={rejection_log}", expected=7)
+            log_text = rejection_log.read_text(encoding="utf-8-sig", errors="replace")
+            require(LOADER_COLLISION_DIAGNOSTIC in log_text and "Move the file out of the application directory" in log_text,
+                    f"Setup did not explain how to resolve the app-local Vulkan loader conflict. See {rejection_log}")
+            require(file_snapshot(install) == installed_before and fingerprint(app_loader) == modified_loader,
+                    "Rejected setup changed the existing application or the modified Vulkan loader")
+            require(file_snapshot(project) == project_before, "Rejected setup changed user-owned recipe or output bytes")
+            require(registry_rows(app_id) == registrations and registry_rows(other_app_id) == other_before
+                    and [(os.path.lexists(group), file_snapshot(group)) for group in groups] == shortcuts_before,
+                    "Rejected setup changed installer registrations or shortcuts")
+            require(fingerprint(system_loader) == modified_loader, "The System32 loader changed during verification")
+            # Move the user-supplied DLL aside within the scratch directory and restore the old package's loader.
+            preserved_loader = work / "preserved modified vulkan-1.dll"
+            require(app_loader.resolve(strict=True) == app_loader and not os.path.lexists(preserved_loader),
+                    "Refusing to move the modified loader outside the owned scratch directory")
+            app_loader.rename(preserved_loader)
+            shutil.copyfile(packaged_loader, app_loader)
+            require(fingerprint(app_loader) == installed_loader, "The restored application loader differs from the old package")
+            loader_collision = {"file": loader_name, "exitCode": rejected.returncode,
+                                "diagnostic": LOADER_COLLISION_DIAGNOSTIC, "setupLog": str(rejection_log),
+                                "unchangedApplicationFiles": len(installed_before), "unchangedProjectFiles": len(project_before),
+                                "registrationsAndShortcutsUnchanged": True,
+                                "preservedLoader": {"file": str(preserved_loader), **modified_loader}}
         smoke = exercise(run, capture_runtime, recipe, capture_runtime / "tools/export_sensor_annotations.py", project,
                          negative_case=False, legacy_install=True)
         sample = Path(smoke["sample"])
@@ -1187,9 +1241,8 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
             initial_equipment = verify_equipment_review(run, install, project / "initial equipment replay",
                                                         initial_manifest["source_commit"], label="equipment-initial")
         original = file_snapshot(project)
-        registrations = registry_rows(app_id)
-        require(owned_registrations(registrations, install) and all(row[2] == first["packageVersion"] for row in registrations)
-                and registry_rows(other_app_id) == other_before, "Installer registration changed before the upgrade")
+        require(registry_rows(app_id) == registrations and registry_rows(other_app_id) == other_before,
+                "Installer registration changed before the upgrade")
         if expect_unowned_preview_collision:
             collision = install / collision_path
             backup = work / "preserved collision.py"
@@ -1292,6 +1345,9 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         receipt["vulkanLoaderRetirement"] = {"file": loader_name, "installedBeforeUpgrade": installed_loader,
                                             "absentAfterUpgrade": True, "upgradedDiagnostics": upgraded_diagnostics,
                                             "preservedApplicationFile": receipt["preservedApplicationFile"]}
+    if expect_modified_vulkan_loader_collision:
+        require(fingerprint(preserved_loader) == modified_loader, "Retry or uninstall changed the preserved Vulkan loader")
+        receipt["modifiedVulkanLoaderCollision"] = {**loader_collision, "upgradeAfterRestoringPackagedLoader": True}
     if preview_upgrade:
         receipt["roboticsPreviewRetirement"] = {
             "installedBeforeUpgrade": installed_preview, "absentAfterUpgrade": True,
@@ -1316,6 +1372,8 @@ def main(argv=None):
                         help="Exercise the ordinary installer identity on a clean host instead of the smoke identity")
     parser.add_argument("--expect-vulkan-loader-retirement", action="store_true",
                         help="Verify an installer upgrade from a bundled Vulkan loader to the installed system loader")
+    parser.add_argument("--expect-modified-vulkan-loader-collision", action="store_true",
+                        help="Verify a smoke installer preserves a modified app-local Vulkan loader and rejects the upgrade")
     parser.add_argument("--expect-unowned-preview-collision", action="store_true",
                         help="Run the installer lifecycle for an unowned robotics preview script collision")
     parser.add_argument("--unsupported-icd", type=Path, help="Optional installed ICD for an adapter below the renderer's Vulkan requirements")
@@ -1332,6 +1390,8 @@ def main(argv=None):
         parser.error("--release-installers requires the release ZIP and both ordinary installers")
     if args.expect_vulkan_loader_retirement and not (args.archive and args.installer_v1 and args.installer_v2):
         parser.error("--expect-vulkan-loader-retirement requires the upgrade archive and both installers")
+    if args.expect_modified_vulkan_loader_collision and (args.release_installers or not args.expect_vulkan_loader_retirement):
+        parser.error("--expect-modified-vulkan-loader-collision requires smoke installers and --expect-vulkan-loader-retirement")
     if args.expect_unowned_preview_collision and (not (args.archive and args.installer_v1 and args.installer_v2)
                                                   or args.release_installers or args.expect_vulkan_loader_retirement):
         parser.error("--expect-unowned-preview-collision requires the preview ZIP and both smoke installers")
@@ -1361,8 +1421,9 @@ def main(argv=None):
             runtime = args.host_runtime.resolve(strict=True)
             recipe, exporter = ROOT / "examples/dataset/capture.json", ROOT / "tools/export_sensor_annotations.py"
         report["workingDirectory"] = str(run.cwd)
-        # The collision lane captures and reopens its dataset within the installed lifecycle.
-        if not args.expect_unowned_preview_collision or unsupported_icd or old_loader:
+        # Collision lanes capture and reopen their datasets within the installed lifecycle.
+        collision = args.expect_unowned_preview_collision or args.expect_modified_vulkan_loader_collision
+        if not collision or unsupported_icd or old_loader:
             userdata = work / "user output"
             userdata.mkdir()
             report["dataset"] = exercise(run, runtime, recipe, exporter, userdata, negative_case=True,
@@ -1377,7 +1438,8 @@ def main(argv=None):
                     args.installer_v2.resolve(strict=True), report["archive"],
                     app_id=RELEASE_APP_ID if args.release_installers else SMOKE_APP_ID,
                     expect_vulkan_loader_retirement=args.expect_vulkan_loader_retirement,
-                    expect_unowned_preview_collision=args.expect_unowned_preview_collision)
+                    expect_unowned_preview_collision=args.expect_unowned_preview_collision,
+                    expect_modified_vulkan_loader_collision=args.expect_modified_vulkan_loader_collision)
         report["passed"] = True
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, AssertionError,
             subprocess.SubprocessError, zipfile.BadZipFile) as error:

@@ -23,6 +23,12 @@
 #endsub
 #for {PreviewPathIndex = 0; PreviewPathIndex < DimOf(RoboticsPreviewPaths); PreviewPathIndex++} CollectPreviewPath
 
+#if FileExists(AddBackslash(StageDirectory) + "vulkan-1.dll")
+  #define StagedAppLocalVulkan "True"
+#else
+  #define StagedAppLocalVulkan "False"
+#endif
+
 [Setup]
 AppId={#SetupAppId}
 AppName={#SetupName}
@@ -62,6 +68,8 @@ const
   MaxManifestBytes = 1024 * 1024;
   ShaderDirectory = 'spv_shaders/';
   RendererName = 'vulkanscenerenderer.exe';
+  VulkanLoaderName = 'vulkan-1.dll';
+  IncomingHasAppLocalVulkan = {#StagedAppLocalVulkan};
   PreviewPaths = '{#KnownPreviewPaths}';
   IncomingPreviewPaths = '{#StagedPreviewPaths}';
 
@@ -344,12 +352,39 @@ begin
   end;
 end;
 
+function MatchesPreviousRuntimeFile(const Target, Name, Path: String): Boolean;
+var
+  PreviousIndex: Integer;
+begin
+  Result := False;
+  PreviousIndex := RuntimeIndex(PreviousRuntime, Name);
+  if (UpgradeDirectory <> Target) or (PreviousIndex < 0) or
+      not PlainDirectoryTree(ExtractFileDir(Path)) or not PlainFile(Path) then Exit;
+  try
+    Result := CompareText(GetSHA256OfFile(Path), PreviousRuntime[PreviousIndex].Hash) = 0;
+  except
+    Log('Could not verify the installed runtime file: ' + Name + '. ' + GetExceptionMessage);
+  end;
+end;
+
+function SystemVulkanUpgradeConflict(const Target: String): String;
+var
+  Path: String;
+begin
+  Result := '';
+  if IncomingHasAppLocalVulkan then Exit;
+  Path := AddBackslash(Target) + VulkanLoaderName;
+  if ReadPathAttributes(Path) = InvalidFileAttributes then Exit;
+  if MatchesPreviousRuntimeFile(Target, VulkanLoaderName, Path) then Exit;
+  Result := 'Setup cannot verify the app-local vulkan-1.dll for this system-loader upgrade. ' +
+      'Move the file out of the application directory, then run Setup again.';
+end;
+
 function PreviewUpgradeConflict(const Target: String): String;
 var
   Names: TArrayOfString;
   Name, Path: String;
-  I, PreviousIndex: Integer;
-  MatchesPrevious: Boolean;
+  I: Integer;
 begin
   Result := '';
   Names := StringSplit(IncomingPreviewPaths, ['|'], stExcludeEmpty);
@@ -360,18 +395,7 @@ begin
     StringChangeEx(Path, '/', '\', True);
     Path := AddBackslash(Target) + Path;
     if ReadPathAttributes(Path) = InvalidFileAttributes then Continue;
-    PreviousIndex := RuntimeIndex(PreviousRuntime, Name);
-    MatchesPrevious := False;
-    if (UpgradeDirectory = Target) and (PreviousIndex >= 0) and
-        PlainDirectoryTree(ExtractFileDir(Path)) and PlainFile(Path) then
-    begin
-      try
-        MatchesPrevious := CompareText(GetSHA256OfFile(Path), PreviousRuntime[PreviousIndex].Hash) = 0;
-      except
-        Log('Could not verify the installed preview file: ' + Name + '. ' + GetExceptionMessage);
-      end;
-    end;
-    if not MatchesPrevious then
+    if not MatchesPreviousRuntimeFile(Target, Name, Path) then
     begin
       Result := 'Setup would replace a file it cannot verify as part of the current robotics preview: ' + Name +
           '. Move the file out of the application directory, then run Setup again.';
@@ -405,6 +429,7 @@ begin
         Log('Could not read the previous runtime inventory. ' + GetExceptionMessage);
       end;
     end;
+    if Result = '' then Result := SystemVulkanUpgradeConflict(Target);
     if Result = '' then Result := PreviewUpgradeConflict(Target);
   end else if DirectoryHasContents(Target) then
     Result := 'Choose a new or empty application directory. Keep recipes and capture output in a separate folder.';
