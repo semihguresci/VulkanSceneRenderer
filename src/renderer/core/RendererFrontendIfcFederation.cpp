@@ -1136,10 +1136,17 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
     if (entering) document.workspace.key = NewWorkspaceKey();
     if (!document.workspace.site) document.workspace.site.emplace();
     auto& site = *document.workspace.site;
+    const bool heightReferenceChanged =
+        util::NormalizeSiteReference(site.frame.verticalReference) != frame.verticalReference;
+    if (heightReferenceChanged && !request.discardHeightConversions &&
+        std::ranges::any_of(site.layers, [](const auto& layer) { return layer.heightConversion.has_value(); }))
+      throw std::runtime_error(
+          "Changing the site height reference requires confirmation to discard conversions to the previous datum.");
     if (util::NormalizeSiteReference(site.frame.horizontalReference) != frame.horizontalReference)
       site.mapSelection.reset();
     site.frame = std::move(frame);
     for (auto& layer : site.layers) {
+      if (heightReferenceChanged) layer.heightConversion.reset();
       if (layer.neuralCapture) {
         util::RebuildSiteNeuralCaptureLayer(site.frame, layer);
         if (const auto loaded = document.neuralCaptures.find(layer.key); loaded != document.neuralCaptures.end())

@@ -62,6 +62,13 @@ fingerprint and the applied project transform for use by site layer importers.
 For a layer in a different known height datum, enter a surveyed offset in
 metres and document the conversion method.
 
+When you change the site height datum, **Apply site frame** lists any layer
+offsets tied to the previous datum. Confirm to clear those offsets and
+apply the new frame. The workspace keeps its layer references, control
+points and section settings. Layers in the new site datum use their
+native heights. Layers in a different datum need a documented conversion
+for verified height comparisons.
+
 Under **Control checks**, use a viewport pick or enter the project position.
 Enter the corresponding observed point in the layer's original axis order
 and units. The check displays horizontal distance and signed easting and

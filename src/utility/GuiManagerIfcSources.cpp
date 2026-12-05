@@ -1007,6 +1007,8 @@ void GuiManager::setIfcSourcesUiState(IfcSourcesUiState state) {
       (!state.workspacePath.empty() && !ifcSourcesUiState_.workspacePath.empty() &&
        state.workspacePath != ifcSourcesUiState_.workspacePath);
   const bool frameChanged = state.site && oldSite && state.site->frame != oldSite->frame;
+  if (siteWorkspaceChanged || frameChanged || state.documentGeneration != ifcSiteFramePendingGeneration_)
+    ifcSiteFramePending_.reset();
   if (siteWorkspaceChanged || frameChanged) {
     ifcEarthworksPanel_.reset();
     ifcSectionGeologyPanel_.reset();
@@ -1333,6 +1335,8 @@ void GuiManager::drawIfcSources(const GuiPanelBounds &workArea) {
 void GuiManager::drawIfcSiteFrame() {
   if (!ImGui::CollapsingHeader("Site frame")) return;
 
+  constexpr const char* heightDatumConfirmation = "Change site height datum";
+  bool confirmHeightDatum{};
   const auto &state = ifcSourcesUiState_;
   if (state.site) {
     const auto &frame = state.site->frame;
@@ -1354,11 +1358,79 @@ void GuiManager::drawIfcSiteFrame() {
     const bool valid = HasSiteText(draft.horizontalReference) && FiniteSitePoint(draft.originMetres) &&
         std::isfinite(draft.projectXAngleDegrees);
     ImGui::BeginDisabled(!valid);
-    if (ImGui::Button("Apply site frame"))
-      queueIfcSourcesRequest({.command = IfcSourcesCommand::SetSiteFrame, .siteFrame = draft});
+    if (ImGui::Button("Apply site frame")) {
+      const bool changesHeightDatum = state.site &&
+          util::NormalizeSiteReference(draft.verticalReference) !=
+              util::NormalizeSiteReference(state.site->frame.verticalReference);
+      const bool clearsOffsets = changesHeightDatum && std::ranges::any_of(state.site->layers,
+          [](const auto& layer) { return layer.heightConversion.has_value(); });
+      if (clearsOffsets) {
+        ifcSiteFramePending_ = draft;
+        ifcSiteFramePendingGeneration_ = state.documentGeneration;
+        confirmHeightDatum = true;
+      } else {
+        queueIfcSourcesRequest({.command = IfcSourcesCommand::SetSiteFrame, .siteFrame = draft});
+      }
+    }
     ImGui::EndDisabled();
     ImGui::EndDisabled();
     ImGui::TreePop();
+  }
+
+  if (confirmHeightDatum) ImGui::OpenPopup(heightDatumConfirmation);
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  const auto workSize = ImGui::GetMainViewport()->WorkSize;
+  const float dialogWidth = std::min(460.0f * dpi, workSize.x * 0.90f);
+  ImGui::SetNextWindowSizeConstraints({dialogWidth, 0.0f}, {dialogWidth, workSize.y * 0.90f});
+  if (ImGui::BeginPopupModal(heightDatumConfirmation, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (!ifcSiteFramePending_ || !state.site ||
+        ifcSiteFramePendingGeneration_ != state.documentGeneration) {
+      ifcSiteFramePending_.reset();
+      ImGui::CloseCurrentPopup();
+    } else {
+      const auto currentDatum = util::NormalizeSiteReference(state.site->frame.verticalReference);
+      const auto proposedDatum = util::NormalizeSiteReference(ifcSiteFramePending_->verticalReference);
+      const auto affected = static_cast<size_t>(std::ranges::count_if(state.site->layers,
+          [](const auto& layer) { return layer.heightConversion.has_value(); }));
+      ImGui::TextWrapped("Apply the staged site frame and clear the documented height offsets for %zu layer%s?",
+          affected, affected == 1 ? "" : "s");
+      ImGui::TextWrapped("Current datum: %s", currentDatum.empty() ? "Unknown" : currentDatum.c_str());
+      ImGui::TextWrapped("New datum: %s", proposedDatum.empty() ? "Unknown" : proposedDatum.c_str());
+      ImGui::TextWrapped("These offsets were documented against the current site datum. "
+                         "Height comparisons may be unavailable until offsets are documented for the new datum.");
+
+      const float listHeight = std::min(static_cast<float>(std::min(affected, size_t{5})) *
+          ImGui::GetTextLineHeightWithSpacing() * 3.5f, workSize.y * 0.35f);
+      if (ImGui::BeginChild("##DatumHeightOffsets", {0.0f, listHeight}, ImGuiChildFlags_Borders)) {
+        for (const auto& layer : state.site->layers) {
+          if (!layer.heightConversion) continue;
+          auto name = layer.name.empty() ? util::pathToUtf8(layer.path.filename()) : layer.name;
+          if (name.empty()) name = layer.key;
+          ImGui::TextWrapped("%s  (%+.12g m)", name.c_str(), layer.heightConversion->offsetMetres);
+          ImGui::TextWrapped("%s", layer.heightConversion->method.c_str());
+          ImGui::Spacing();
+        }
+      }
+      ImGui::EndChild();
+      const bool cancel = ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+      ImGui::SetItemDefaultFocus();
+      const auto& style = ImGui::GetStyle();
+      constexpr const char* changeLabel = "Change datum and clear offsets";
+      if (ImGui::GetContentRegionAvail().x >= ImGui::CalcTextSize("Cancel").x +
+          ImGui::CalcTextSize(changeLabel).x + 4.0f * style.FramePadding.x + style.ItemSpacing.x)
+        ImGui::SameLine();
+      ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
+      const bool change = ImGui::Button(changeLabel);
+      ImGui::EndDisabled();
+      if (cancel || change) {
+        if (change && !cancel)
+          queueIfcSourcesRequest({.command = IfcSourcesCommand::SetSiteFrame,
+              .siteFrame = std::move(*ifcSiteFramePending_), .discardHeightConversions = true});
+        ifcSiteFramePending_.reset();
+        ImGui::CloseCurrentPopup();
+      }
+    }
+    ImGui::EndPopup();
   }
 
   if (!state.site) return;

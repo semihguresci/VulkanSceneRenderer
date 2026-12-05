@@ -201,6 +201,7 @@ REQUEST = r'''
               .verticalReference = data.at("verticalReference").get<std::string>(),
               .originMetres = data.at("originMetres").get<util::SitePoint>(),
               .projectXAngleDegrees = data.at("projectXAngleDegrees").get<double>()};
+          request->discardHeightConversions = data.value("discardHeightConversions", false);
         } else if (request->command == Command::AddSiteLayer) {
           auto layer = util::SiteLayer{
               .name = request->name,
@@ -233,7 +234,9 @@ REQUEST = r'''
               .name = request->name,
               .layerKey = data.at("layerKey").get<std::string>(),
               .layerCoordinates = data.at("layerCoordinates").get<util::SitePoint>()};
-          request->useSitePick = true;
+          request->useSitePick = !data.contains("projectMetres");
+          if (!request->useSitePick)
+            request->siteCheck->projectMetres = data.at("projectMetres").get<util::SitePoint>();
         } else if (request->command == Command::SetTerrainWindow) {
           request->terrainSettings = terrainSettings(data.at("terrain"));
         } else if (request->command == Command::AnalyzeEarthworks) {
@@ -1123,14 +1126,18 @@ def exercise_site(probe, work, expected_revision):
     registered = surveys / 'registered-contrôle.csv'
     unknown = surveys / 'unknown-height.csv'
     converted = surveys / 'benchmarks.csv'
+    other_converted = surveys / 'other-benchmarks.csv'
     survey_a = (5410000375, 450000250, 26375)  # northing, easting, height in mm
     survey_b = (5410002250, 450012375, 27000)
     unknown_a = (449999.75, 5410000.125, 80)
     converted_a = (450000.125, 5409999.75, 24)
+    converted_b = (450000.625, 5410000.5, 30)
     write_survey(registered, 'northing_mm,easting_mm,height_mm', survey_a, survey_b)
     write_survey(unknown, 'easting_m,northing_m,height_m', unknown_a)
     write_survey(converted, 'easting_m,northing_m,height_m', converted_a)
+    write_survey(other_converted, 'easting_m,northing_m,height_m', converted_b)
     workspace = reviews / 'site-épreuve.vsrfederation'
+    switched_workspace = reviews / 'site-datum-c.vsrfederation'
     settings = editor_settings(work)
     method = 'Local benchmark transfer, control BM-27'
 
@@ -1203,7 +1210,62 @@ def exercise_site(probe, work, expected_revision):
             assert check['ifcSourceKey'] == expected_key and check['ifcFingerprint'] == fingerprint(path), check
             assert check['ifcProjectFromSourceMetres'] == row['projectFromSourceMeters'], check
 
+        other_method = 'Benchmark transfer for the second source'
+        added = wait_operation(editor, 'add-site-layer', **common, name='Second converted benchmark',
+                               path=str(other_converted), verticalReference='SITE DATUM B',
+                               heightOffsetMetres=-1.75, heightMethod=other_method)
+        other = added['site']['layers'][-1]
+        offset_records = [offset['heightConversion'], {'offsetMetres': -1.75, 'method': other_method}]
+        assert other['heightConversion'] == offset_records[-1], other
+        shifted = wait_operation(editor, 'set-site-frame',
+                                 **{**typed_frame, 'originMetres': [450000, 5410000, 26]})
+        assert shifted['site']['frame'] == {**SITE_FRAME, 'originMetres': [450000, 5410000, 26]}, shifted
+        assert [layer['heightConversion'] for layer in shifted['site']['layers'][-2:]] == offset_records, shifted
+        point(apply_site_layer(shifted['site']['layers'][-2]['projectFromSource'], converted_a), (0.125, 0.5, 0.25))
+        wait_operation(editor, 'set-site-frame', **SITE_FRAME)
+
+        wait_operation(editor, 'save-site-check', name='Typed benchmark in Datum C', layerKey=offset['key'],
+                       projectMetres=(0.125, -1, 0.25), layerCoordinates=converted_a)
+        before_switch = wait_operation(editor, 'save-site-check', name='Typed benchmark in Datum B', layerKey=other['key'],
+                                       projectMetres=(0.625, 5, -0.5), layerCoordinates=converted_b)
+        check_residual(before_switch['siteResiduals'][-2], (*converted_a[:2], 26.5), converted_a, True, method)
+        check_residual(before_switch['siteResiduals'][-1], (*converted_b[:2], 28.25), converted_b, True, other_method)
+
+        datum_c = {**SITE_FRAME, 'verticalReference': 'SITE DATUM C'}
+        editor.command('set-site-frame', **datum_c)
+        rejected = editor.state('datum change without discarding offsets', lambda state: not state['busy'] and (
+            state['failed'] or state['generation'] > before_switch['generation']))
+        assert rejected['failed'] and rejected['generation'] == before_switch['generation'], rejected
+        diagnostic = rejected['diagnostic'].lower()
+        assert 'height' in diagnostic and 'conversion' in diagnostic and 'discard' in diagnostic, rejected
+        for field in ('site', 'siteResiduals', 'sources', 'objects', 'installedFingerprints'):
+            assert rejected[field] == before_switch[field], (field, rejected)
+
+        switched = wait_operation(editor, 'set-site-frame', **datum_c, discardHeightConversions=True)
+        assert switched['site']['frame'] == datum_c and switched['site']['checks'] == before_switch['site']['checks'], switched
+        for field in ('sources', 'objects', 'installedFingerprints'):
+            assert switched[field] == before_switch[field], (field, switched)
+        old_layers, new_layers = before_switch['site']['layers'], switched['site']['layers']
+        assert new_layers[:2] == old_layers[:2], switched
+        for old, new in zip(old_layers[2:], new_layers[2:], strict=True):
+            assert new == {**old, 'heightConversion': None, 'projectFromSource': new['projectFromSource']}, new
+        point(apply_site_layer(new_layers[-2]['projectFromSource'], converted_a), (0.125, -1, 0.25))
+        point(apply_site_layer(new_layers[-1]['projectFromSource'], converted_b), (0.625, 5, -0.5))
+        assert all(result['vertical'] is None for result in switched['siteResiduals'][:4]), switched
+        check_residual(switched['siteResiduals'][-2], converted_a, converted_a, True)
+        check_residual(switched['siteResiduals'][-1], converted_b, converted_b, False)
+
+        datum_saved = wait_operation(editor, 'save', path=str(switched_workspace))
+        assert datum_saved['site'] == switched['site'] and datum_saved['siteResiduals'] == switched['siteResiduals'], datum_saved
+        switched_disk = json.loads(switched_workspace.read_bytes())
+        assert switched_disk['site']['frame'] == datum_c, switched_disk
+        assert all(layer['heightConversion'] is None for layer in switched_disk['site']['layers']), switched_disk
+
     with running_editor(probe, work / 'editor-site-reopen', settings, expected_revision) as editor:
+        datum_reopened = wait_operation(editor, 'open', path=str(switched_workspace))
+        assert datum_reopened['site'] == switched['site'], datum_reopened
+        assert datum_reopened['siteResiduals'] == switched['siteResiduals'], datum_reopened
+        assert datum_reopened['siteLayerDiagnostics'] == ['', '', '', ''], datum_reopened
         reopened = wait_operation(editor, 'open', path=str(workspace))
         assert reopened['site'] == checked['site'] and reopened['siteResiduals'] == residuals, reopened
         assert reopened['siteLayerDiagnostics'] == ['', '', ''], reopened
@@ -1220,7 +1282,7 @@ def exercise_site(probe, work, expected_revision):
         assert not known_issue and unknown_issue and not converted_issue, changed
         assert changed['siteResiduals'] == [residuals[0], None, residuals[2], residuals[3]], changed
 
-    print('Verified scoped site picks, independent horizontal and vertical residuals, site reopen, and changed layer handling.', flush=True)
+    print('Verified scoped site picks, explicit datum switching, retained control checks, site reopen, and changed layer handling.', flush=True)
 
 
 def terrain_row(state, key):
@@ -1515,7 +1577,64 @@ def exercise_terrain(probe, work, expected_revision, large_terrain=False):
         if large_terrain:
             verify_large_terrain_crop(editor, models / 'large-raster.tif', registration)
 
-    print(f'Verified IFC with DTM/DSM, exact masked picks and CSV, and terrain rollback/reopen. '
+    native_frame = {**SITE_FRAME, 'verticalReference': 'EPSG:5783'}
+    offset = 2.5
+    method = 'Local benchmark transfer, control BM-27'
+    datum_workspace = reviews / 'terrain-native-datum.vsrfederation'
+
+    def pick_ground_datum(editor, key, offset_metres):
+        x, y, z = expected_dtm_point
+        project = (x, y + offset_metres, z)
+        state = terrain_pick_at(editor, project)
+        pick = state['terrainPick']
+        assert state['gpuPickId'] is not None and pick and pick['key'] == key and pick['heightVerified'], state
+        point(pick['projectMetres'], project, tolerance=3e-4)
+        point(pick['siteMetres'], (450000 + x, 5410000 - z, 35.4375 + offset_metres), tolerance=3e-4)
+        close_number(pick['rawElevation'], 35.4375, tolerance=3e-4)
+        return state
+
+    with running_editor(probe, work / 'editor-terrain-datum', settings, expected_revision) as editor:
+        wait_operation(editor, 'set-site-frame', **SITE_FRAME)
+        registered = wait_operation(editor, 'add-site-layer', **registration, name='Converted ground DTM',
+                                    path=str(ground), terrain=dtm, heightOffsetMetres=offset, heightMethod=method)
+        layer, = registered['site']['layers']
+        key = layer['key']
+        assert registered['site']['frame'] == SITE_FRAME and layer['verticalReference'] == 'EPSG:5783', registered
+        assert layer['heightConversion'] == {'offsetMetres': offset, 'method': method}, layer
+        converted = pick_ground_datum(editor, key, offset)
+
+        editor.command('set-site-frame', **native_frame)
+        rejected = editor.state('datum change without explicit terrain conversion discard',
+                                lambda state: not state['busy'] and
+                                (state['failed'] or state['generation'] > converted['generation']))
+        assert rejected['failed'] and 'conversion' in rejected['diagnostic'].lower(), rejected
+        assert rejected['generation'] == converted['generation'], rejected
+        for field in ('site', 'terrainLayers', 'terrainObjects', 'terrainPick'):
+            assert rejected[field] == converted[field], rejected
+
+        switched = wait_operation(editor, 'set-site-frame', **native_frame, discardHeightConversions=True)
+        assert switched['site']['frame'] == native_frame and visible_terrain(switched) == {key}, switched
+        assert switched['siteLayerDiagnostics'] == [''], switched
+        native_layer, = switched['site']['layers']
+        assert native_layer['heightConversion'] is None, native_layer
+        assert native_layer['projectFromSource'] != layer['projectFromSource'], native_layer
+        for field in ('key', 'fingerprint', 'terrain', 'horizontalReference', 'verticalReference'):
+            assert native_layer[field] == layer[field], native_layer
+        pick_ground_datum(editor, key, 0)
+        native_csv = reviews / 'ground-native-datum.csv'
+        wait_operation(editor, 'export-terrain', sourceKey=key, path=str(native_csv))
+        assert native_csv.read_bytes() == original_csv.read_bytes(), native_csv
+
+        wait_operation(editor, 'save', path=str(datum_workspace))
+        saved = json.loads(datum_workspace.read_bytes())
+        saved_layer, = saved['site']['layers']
+        assert saved['site']['frame'] == native_frame and saved_layer['heightConversion'] is None, saved
+        assert saved_layer['projectFromSource'] == native_layer['projectFromSource'], saved_layer
+        reopened = wait_operation(editor, 'open', path=str(datum_workspace))
+        assert reopened['site'] == switched['site'] and visible_terrain(reopened) == {key}, reopened
+        pick_ground_datum(editor, key, 0)
+
+    print(f'Verified IFC with DTM/DSM, masked picks and CSV, terrain rollback/reopen, and explicit datum conversion discard. '
           f'Two-tile crop peak {ground_stats["peakWorkingBytes"]} bytes.', flush=True)
 
 
