@@ -190,7 +190,6 @@ def build_probe(build, work, smoke_only, diagnostics_workflow=False, diagnostics
             '                  ImGui::TableNextColumn();'))
         expected_widgets = {
             'ImGui::SmallButton("Add point")': 'Add point',
-            'ImGui::Button("Finish")': 'Finish',
             'ImGui::SmallButton("Undo annotation")': 'Undo annotation',
             'ImGui::SmallButton(editableOutline ? "Edit saved outline" : "Edit saved measurement")': 'Edit saved measurement',
             'ImGui::TreeNode("Export annotations")': 'Export annotations',
@@ -203,6 +202,10 @@ def build_probe(build, work, smoke_only, diagnostics_workflow=False, diagnostics
         }
         for expression, label in expected_widgets.items():
             source = replace_once(source, expression, f'keyboard_review_test::ObserveWidget("{label}", {expression})')
+        measurements = source.index('void GuiManager::drawMeasurementsWindow(')
+        finish = 'ImGui::Button("Finish")'
+        source = source[:measurements] + replace_once(source[measurements:], finish,
+            f'keyboard_review_test::ObserveWidget("Finish", {finish})')
         numeric_start = 'const bool valid = FiniteMeasurementPosition(measurementNumericEdit_);'
         numeric_tail = source.index(numeric_start)
         source = source[:numeric_tail] + source[numeric_tail:].replace('ImGui::SmallButton("Use coordinates")',
