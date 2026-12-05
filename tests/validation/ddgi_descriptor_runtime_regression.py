@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the DDGI raster descriptor boundary and optional automatic queue routing."""
+"""Check DDGI raster descriptor limits, automatic queue routing and Forward reflections."""
 
 import argparse
 import math
@@ -21,6 +21,8 @@ from device_matrix_validation import clean_validation_environment, require_sync_
 
 
 MIN_RESOURCES = 4143
+FORWARD_REFLECTION_RESOURCES = MIN_RESOURCES + 4
+FORWARD_REFLECTION_NO_DDGI_RESOURCES = FORWARD_REFLECTION_RESOURCES - 5
 IDENTITY_FIELDS = ("gpu", "vendorId", "deviceId", "vulkanApiVersion", "driverVersion")
 
 
@@ -127,6 +129,18 @@ def check_case(state, inventory, limit, *, stock_inventory=None):
     return {**result, "autoQueueInventory": capability, "queue": route}
 
 
+def check_reflections(state, limit, technique):
+    minimum = (FORWARD_REFLECTION_RESOURCES if limit >= MIN_RESOURCES
+               else FORWARD_REFLECTION_NO_DDGI_RESOURCES)
+    active = technique != "forward-raster" or limit >= minimum
+    reason = "" if active else f"Forward screen reflections require maxPerStageResources >= {minimum} (device reports {limit})"
+    reflections = state["screenReflections"]
+    correctness.require(reflections["mode"] == 2 and reflections["active"] is active and
+                        (reflections["recordedSamples"] > 0) is active and reflections["unavailableReason"] == reason,
+                        f"Expected {technique} SSR High active={active} with reason {reason!r}: {reflections}")
+    return reflections
+
+
 def run(args):
     renderer = args.renderer.resolve(strict=True)
     validation = args.validation_layer.resolve(strict=True)
@@ -146,7 +160,7 @@ def run(args):
               "profilesLayer": profiles_identity, "runtimeShaderSha256": correctness.run_glass.runtime_shader_hashes(renderer)}
     capture_devices = []
 
-    def run_cases(limit, context, *, stock_inventory=None):
+    def run_cases(limit, context, *, stock_inventory=None, techniques=correctness.queues.TECHNIQUES, reflections=False):
         case_output, profile_name, environment, inventory, inventory_log = context
         automatic = stock_inventory is not None
         preference = "auto" if automatic else "serialized"
@@ -158,10 +172,13 @@ def run(args):
             verify_layers(log, validation_library, profiles_library, profile_name=profile_name)
             correctness.require("Ray queries: enabled" in log, "The profile unexpectedly disabled ray queries")
 
-        for technique in correctness.queues.TECHNIQUES:
+        for technique in techniques:
             name = f"descriptor-{limit}-auto-{technique}" if automatic else f"descriptor-{limit}-{technique}"
-            case = correctness.runtime.Case(name, technique,
-                ("--ray-shadows", "hard", "--ddgi-async", *correctness.FALLBACK_SKY),
+            extra = ("--ray-shadows", "hard", "--ddgi-async", *correctness.FALLBACK_SKY)
+            if reflections:
+                name += "-ssr"
+                extra += ("--screen-reflections", "high", "--no-screen-reflections-history")
+            case = correctness.runtime.Case(name, technique, extra,
                 frame_count=16 if automatic and not unavailable else 4,
                 kind="unsupported" if unavailable else "static")
             frame_check = (correctness.check_available_probe if automatic and not unavailable
@@ -172,6 +189,8 @@ def run(args):
             item["deviceInventory"] = inventory_log
             try:
                 item.update(check_case(state, inventory, limit, stock_inventory=stock_inventory))
+                if reflections:
+                    item["screenReflections"] = check_reflections(state, limit, technique)
             except (AssertionError, KeyError, ValueError) as error:
                 item.update(passed=False, failure=str(error))
                 raise
@@ -179,14 +198,25 @@ def run(args):
 
     try:
         contexts = {}
-        for limit in (MIN_RESOURCES - 1, MIN_RESOURCES):
-            case_output = output / str(limit)
-            case_output.mkdir()
-            profile_name = f"VP_CONTAINER_DDGI_RESOURCES_{limit}"
-            environment = profile_environment(case_output, limit, validation, profiles, profile_name)
-            inventory, inventory_log = query_inventory(args.vulkaninfo, environment, case_output, args.timeout)
-            contexts[limit] = (case_output, profile_name, environment, inventory, inventory_log)
-            run_cases(limit, contexts[limit])
+
+        def context_for(limit):
+            if limit not in contexts:
+                case_output = output / str(limit)
+                case_output.mkdir()
+                profile_name = f"VP_CONTAINER_DDGI_RESOURCES_{limit}"
+                environment = profile_environment(case_output, limit, validation, profiles, profile_name)
+                inventory, inventory_log = query_inventory(args.vulkaninfo, environment, case_output, args.timeout)
+                contexts[limit] = (case_output, profile_name, environment, inventory, inventory_log)
+            return contexts[limit]
+
+        if not args.verify_forward_reflections or args.verify_auto_queue:
+            for limit in (MIN_RESOURCES - 1, MIN_RESOURCES):
+                run_cases(limit, context_for(limit))
+        if args.verify_forward_reflections:
+            for limit in (FORWARD_REFLECTION_RESOURCES - 1, FORWARD_REFLECTION_RESOURCES,
+                          FORWARD_REFLECTION_NO_DDGI_RESOURCES, FORWARD_REFLECTION_NO_DDGI_RESOURCES - 1):
+                techniques = correctness.queues.TECHNIQUES if limit == FORWARD_REFLECTION_RESOURCES - 1 else ("forward-raster",)
+                run_cases(limit, context_for(limit), techniques=techniques, reflections=True)
         if args.verify_auto_queue:
             native_output = output / "physical-device"
             native_output.mkdir()
@@ -220,6 +250,8 @@ def main():
     parser.add_argument("--timeout", type=float, default=180, help="Timeout in seconds for each subprocess")
     parser.add_argument("--verify-auto-queue", action="store_true",
                         help="Also exercise automatic DDGI routing against the physical device queue inventory")
+    parser.add_argument("--verify-forward-reflections", action="store_true",
+                        help="Exercise the Forward SSR resource boundary with and without the DDGI read layout")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be finite and positive")
