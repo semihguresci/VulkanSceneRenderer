@@ -12,6 +12,7 @@ from unittest.mock import patch
 from PIL import Image
 
 import device_matrix_correctness as correctness
+import ddgi_descriptor_runtime_regression as descriptor
 import run_runtime as runtime
 
 
@@ -60,6 +61,73 @@ class ProbeAvailabilityTests(unittest.TestCase):
                                    queueRoute="serialized", asyncSubmittedUpdates=0, asyncPublishedUpdates=0,
                                    status=correctness.FORCED_NO_RAY_QUERY_REASON)
         correctness.check_available_probe(None, [frame])
+
+
+class DescriptorBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.limit = 4143
+        device = {
+            "index": 0,
+            "identity": {"deviceName": "Example Adapter", "vendorId": 0x1002, "deviceId": 0x1234,
+                         "apiVersion": 4210693, "driverVersion": 12345},
+            "features": {"timelineSemaphore": True, "rayQuery": True},
+            "queueFamilies": [
+                {"index": 0, "queueCount": 2, "queueFlags": ["QUEUE_GRAPHICS_BIT", "QUEUE_COMPUTE_BIT"],
+                 "presentSupport": True},
+                {"index": 1, "queueCount": 1, "queueFlags": ["QUEUE_COMPUTE_BIT"], "presentSupport": False},
+            ],
+        }
+        self.profiled = {"devices": [dict(device, limits={"maxPerStageResources": self.limit})]}
+        self.physical = {"devices": [dict(device, limits={"maxPerStageResources": 8192})]}
+        self.state = {
+            "gpu": "Example Adapter", "vendorId": 0x1002, "deviceId": 0x1234,
+            "vulkanApiVersion": 4210693, "driverVersion": 12345,
+            "rayShadows": {"supported": True},
+            "ddgi": {"enabled": True, "supported": True, "active": True, "paused": False,
+                     "status": "DDGI active: asynchronous update in flight", "updateFrame": 7,
+                     "updatedProbes": 0, "tracedRays": 0, "asyncActive": True,
+                     "queueRoute": "dedicated", "graphicsQueueFamily": 0, "asyncQueueFamily": 1,
+                     "asyncSubmittedUpdates": 8, "asyncPublishedUpdates": 7,
+                     "settings": {"asyncCompute": True}},
+        }
+
+    def test_exact_limit_accepts_published_history_with_an_update_in_flight(self):
+        result = descriptor.check_case(self.state, self.profiled, self.limit, stock_inventory=self.physical)
+        self.assertEqual(result["maxPerStageResources"], 4143)
+        self.assertEqual(result["tracedRays"], 0)
+        self.assertEqual(result["queue"]["actual"], "dedicated")
+        self.assertEqual(result["queue"]["asyncFamily"], 1)
+        self.assertEqual(result["queue"]["asyncPublishedUpdates"], 7)
+
+    def test_exact_limit_rejects_an_update_in_flight_without_prior_publication(self):
+        self.state["ddgi"].update(updateFrame=0, asyncSubmittedUpdates=1, asyncPublishedUpdates=0,
+                                  status="DDGI waiting: asynchronous update in flight")
+        with self.assertRaises(AssertionError):
+            descriptor.check_case(self.state, self.profiled, self.limit, stock_inventory=self.physical)
+
+    def test_exact_limit_requires_ddgi_support(self):
+        gi = self.state["ddgi"]
+        gi.update(supported=False, active=False, updateFrame=0, asyncActive=False, queueRoute="serialized",
+                  asyncSubmittedUpdates=0, asyncPublishedUpdates=0, status="DDGI unavailable: test capability")
+        del gi["asyncQueueFamily"]
+        with self.assertRaisesRegex(AssertionError, "exact required resource limit did not permit DDGI updates"):
+            descriptor.check_case(self.state, self.profiled, self.limit)
+
+    def test_exact_limit_rejects_a_queue_that_differs_from_inventory(self):
+        self.state["ddgi"].update(updatedProbes=8, tracedRays=1024, queueRoute="same-family", asyncQueueFamily=0)
+        with self.assertRaisesRegex(AssertionError, "expected dedicated queue family 1"):
+            descriptor.check_case(self.state, self.profiled, self.limit, stock_inventory=self.physical)
+
+    def test_exact_limit_requires_current_work_when_serialized(self):
+        gi = self.state["ddgi"]
+        gi.update(updatedProbes=8, tracedRays=1024, asyncActive=False, queueRoute="serialized",
+                  asyncSubmittedUpdates=0, asyncPublishedUpdates=0, status="DDGI active: bounded world-space probe volumes")
+        del gi["asyncQueueFamily"]
+        result = descriptor.check_case(self.state, self.profiled, self.limit)
+        self.assertEqual(result["tracedRays"], 1024)
+        gi.update(updatedProbes=0, tracedRays=0)
+        with self.assertRaises(AssertionError):
+            descriptor.check_case(self.state, self.profiled, self.limit)
 
 
 class RuntimeCaptureReceiptTests(unittest.TestCase):

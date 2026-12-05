@@ -134,6 +134,8 @@ Add `--verify-auto-queue` to check automatic queue selection in the same run.
 It records the GPU's physical queue families and timeline support. At the lower
 limit, the fallback must leave the DDGI async route inactive. At the required
 limit, DDGI must publish probe updates using the route supported by that device.
+A capture with no new work can qualify when a previous async batch is published
+and exactly one more update is in flight.
 
 Use `--verify-forward-reflections` for the Forward screen-reflection boundary.
 It checks the limit and the value immediately below it for the DDGI read
