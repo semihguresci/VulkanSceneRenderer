@@ -150,7 +150,8 @@ DeferredRasterFrameGraphContext::lightingPassRecorder(const FrameRecordParams &p
        .guiManager = services_.guiManager,
        .fallbackDisplayMode = displayMode(),
        .debugOverlay = &debugOverlay_,
-       .tileCullPassActive = isPassActive(RenderPassId::TileCull)});
+       .tileCullPassActive = isPassActive(RenderPassId::TileCull),
+       .screenReflectionsPassActive = isPassActive(RenderPassId::ScreenReflections)});
 }
 
 void DeferredRasterFrameGraphContext::recordShadowPass(
