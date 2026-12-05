@@ -7,11 +7,17 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace container::renderer {
+
+struct BimFloorPlanDrawView {
+  const std::vector<DrawCommand> &commands;
+  std::shared_ptr<const std::vector<DrawCommand>> retained;
+};
 
 class BimFloorPlanOverlayData {
  public:
@@ -23,6 +29,10 @@ class BimFloorPlanOverlayData {
   // aggregate command. Prepared scenes fill in the object index on install.
   StoreyDrawCommands storeyDrawCommands;
   StoreyDrawCommands storeyIdDrawCommands;
+  // Packed owners of each line in the aggregate index slice. Prepared scenes
+  // store source element ordinals. Installation resolves them to object indices.
+  std::vector<uint32_t> lineOwnerOffsets;
+  std::vector<uint32_t> lineOwnerIndices;
   uint32_t firstIndex{0};
   uint32_t indexCount{0};
   uint32_t objectIndex{std::numeric_limits<uint32_t>::max()};

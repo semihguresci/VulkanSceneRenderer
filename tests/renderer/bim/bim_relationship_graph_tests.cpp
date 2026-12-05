@@ -694,7 +694,7 @@ TEST_F(BimPreparationTests, FingerprintsImportedBytesAcrossRelocationAndReplacem
 TEST_F(BimPreparationTests, RestoresDerivedGeometryAndRejectsInternalCorruptionAndChangedInputs) {
   using container::renderer::BimManager;
   using container::util::DerivedAssetCacheStatus;
-  constexpr uint32_t cacheVersion = 2;
+  constexpr uint32_t cacheVersion = 3;
   const std::string source = container::util::pathToUtf8(fixturePath());
   auto directory = fixturePath();
   directory += ".derived";
@@ -726,6 +726,8 @@ TEST_F(BimPreparationTests, RestoresDerivedGeometryAndRejectsInternalCorruptionA
     }
   }
   grid << R"(]}],"elements":[{"mesh_id":1,"guid":"wall","type":"IfcWall","storeyName":"Ground floor",
+                           "storeyId":"ground-id"},
+                          {"mesh_id":1,"guid":"coincident-wall","type":"IfcWall","storeyName":"Ground floor",
                            "storeyId":"ground-id"}]})";
   auto fixture = grid.str();
   const auto writeFixture = [&] {
@@ -763,13 +765,28 @@ TEST_F(BimPreparationTests, RestoresDerivedGeometryAndRejectsInternalCorruptionA
   EXPECT_EQ(warm.metadata()[0].guid, cold.metadata()[0].guid);
   EXPECT_EQ(warm.floorPlanGround.commands("Ground floor").front().indexCount,
             cold.floorPlanGround.commands("Ground floor").front().indexCount);
-  for (const auto *plan : {&warm.floorPlanGround, &warm.floorPlanSourceElevation}) {
+  const std::array coldPlans{&cold.floorPlanGround, &cold.floorPlanSourceElevation};
+  const std::array warmPlans{&warm.floorPlanGround, &warm.floorPlanSourceElevation};
+  for (size_t i = 0; i < warmPlans.size(); ++i) {
+    const auto *plan = warmPlans[i];
     const auto &named = plan->commands("Ground floor");
     const auto &exact = plan->commands({}, "ground-id");
     ASSERT_EQ(named.size(), 1u);
     ASSERT_EQ(exact.size(), 1u);
     EXPECT_EQ(exact.front().firstIndex, named.front().firstIndex);
     EXPECT_EQ(exact.front().indexCount, named.front().indexCount);
+    EXPECT_EQ(plan->lineOwnerOffsets, coldPlans[i]->lineOwnerOffsets);
+    EXPECT_EQ(plan->lineOwnerIndices, coldPlans[i]->lineOwnerIndices);
+    const size_t lineCount = plan->indexCount / 2u;
+    ASSERT_GT(lineCount, 0u);
+    ASSERT_EQ(plan->lineOwnerOffsets.size(), lineCount + 1u);
+    ASSERT_EQ(plan->lineOwnerIndices.size(), 2u * lineCount);
+    EXPECT_EQ(plan->lineOwnerOffsets.back(), 2u * lineCount);
+    for (size_t line = 0; line < lineCount; ++line) {
+      EXPECT_EQ(plan->lineOwnerOffsets[line], 2u * line);
+      EXPECT_EQ(plan->lineOwnerIndices[2u * line], 0u);
+      EXPECT_EQ(plan->lineOwnerIndices[2u * line + 1u], 1u);
+    }
   }
   EXPECT_EQ(std::ranges::find(stages, "floorPlans"), stages.end());
   EXPECT_EQ(std::ranges::find(stages, "geometryLods"), stages.end());
@@ -789,21 +806,44 @@ TEST_F(BimPreparationTests, RestoresDerivedGeometryAndRejectsInternalCorruptionA
   EXPECT_NE(alternate.derivedCache.key, cold.derivedCache.key);
 
   // Recompute the envelope checksum to exercise payload validation directly.
-  auto blob = container::util::readDerivedAssetCache(
+  const auto blob = container::util::readDerivedAssetCache(
       cleanup.file, cacheVersion, cold.derivedCache.key, cold.derivedCache.bytesWritten);
   ASSERT_EQ(blob.status, DerivedAssetCacheStatus::Hit);
-  ASSERT_GE(blob.payload.size(), 4u);
-  std::fill_n(blob.payload.begin(), 4, '\0');
-  ASSERT_GT(container::util::writeDerivedAssetCache(
-      cleanup.file, cacheVersion, cold.derivedCache.key, blob.payload), 0u);
-  const auto repaired = prepare();
-  EXPECT_EQ(repaired.derivedCache.status, DerivedAssetCacheStatus::Corrupt);
-  EXPECT_GT(repaired.derivedCache.bytesWritten, 0u);
-  EXPECT_EQ(repaired.uploadIndices, cold.uploadIndices);
+  const auto rejectPayload = [&](const std::string &payload) {
+    ASSERT_GT(container::util::writeDerivedAssetCache(
+        cleanup.file, cacheVersion, cold.derivedCache.key, payload), 0u);
+    const auto repaired = prepare();
+    EXPECT_EQ(repaired.derivedCache.status, DerivedAssetCacheStatus::Corrupt);
+    EXPECT_GT(repaired.derivedCache.bytesWritten, 0u);
+    EXPECT_EQ(repaired.uploadIndices, cold.uploadIndices);
+    EXPECT_EQ(repaired.floorPlanGround.lineOwnerOffsets, cold.floorPlanGround.lineOwnerOffsets);
+    EXPECT_EQ(repaired.floorPlanGround.lineOwnerIndices, cold.floorPlanGround.lineOwnerIndices);
+  };
+  auto corruptPayload = blob.payload;
+  ASSERT_GE(corruptPayload.size(), 4u);
+  std::fill_n(corruptPayload.begin(), 4, '\0');
+  rejectPayload(corruptPayload);
 
-  const auto label = fixture.find("Ground floor");
-  ASSERT_NE(label, std::string::npos);
-  fixture.replace(label, 12, "Second floor");
+  corruptPayload = blob.payload;
+  // The aggregate ground header follows the cached vertex and index suffixes.
+  // Skip its fixed fields, offsets count and data, owner count, and first owner.
+  constexpr size_t wordBytes = sizeof(uint32_t);
+  const size_t suffixVertices = cold.uploadVertices.size() - cold.model.vertices.size();
+  const size_t suffixIndices = cold.uploadIndices.size() - cold.model.indices.size();
+  const size_t secondGroundOwner = wordBytes *
+      (3u + 3u * suffixVertices + suffixIndices + 6u + cold.floorPlanGround.lineOwnerOffsets.size() + 3u);
+  ASSERT_GE(corruptPayload.size(), secondGroundOwner + wordBytes);
+  ASSERT_EQ(corruptPayload.substr(secondGroundOwner, wordBytes), std::string("\x01\0\0\0", wordBytes));
+  for (const char invalidOwner : {'\0', '\x02'}) {
+    corruptPayload[secondGroundOwner] = invalidOwner;
+    rejectPayload(corruptPayload);
+  }
+
+  for (int i = 0; i < 2; ++i) {
+    const auto label = fixture.find("Ground floor");
+    ASSERT_NE(label, std::string::npos);
+    fixture.replace(label, 12, "Second floor");
+  }
   writeFixture();
   const auto changed = prepare();
   EXPECT_EQ(changed.derivedCache.status, DerivedAssetCacheStatus::Miss);

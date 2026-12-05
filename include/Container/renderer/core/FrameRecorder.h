@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -270,6 +271,8 @@ struct FrameBimResources {
   const std::vector<DrawCommand> *coordinationClashMarkerDrawCommands{nullptr};
   const std::vector<DrawCommand> *sectionPlaneVisualDrawCommands{nullptr};
   const std::vector<DrawCommand> *floorPlanDrawCommands{nullptr};
+  // Filtered plan commands retain their immutable storage across frame copies.
+  std::shared_ptr<const std::vector<DrawCommand>> floorPlanDrawCommandsOwner;
   FrameBimFloorPlanOverlayState floorPlan{};
   FrameBimServiceRouteDraws serviceRoutes{};
   FrameBimPointCurveStyleState pointCurveStyle{};

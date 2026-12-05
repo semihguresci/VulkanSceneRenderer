@@ -1012,10 +1012,15 @@ public:
   [[nodiscard]] const std::vector<DrawCommand> &floorPlanDrawCommands() const {
     return floorPlanGroundDrawCommands();
   }
+  [[nodiscard]] BimFloorPlanDrawView floorPlanDraws(bool sourceElevation,
+                                                  const BimDrawFilter &filter) const;
   [[nodiscard]] std::vector<BimDrawingExportLine>
   floorPlanDrawingExportLines(bool sourceElevation, glm::vec3 color,
                                float lineWidthMm, std::string_view storey = {},
                                std::string_view storeyId = {}) const;
+  [[nodiscard]] std::vector<BimDrawingExportLine>
+  floorPlanDrawingExportLines(bool sourceElevation, glm::vec3 color,
+                             float lineWidthMm, const BimDrawFilter &filter) const;
   [[nodiscard]] std::vector<BimDrawingExportLine> elevationDrawingExportLines(
       glm::vec3 towardViewer, const BimDrawFilter &filter, bool curvesVisible,
       std::optional<glm::vec4> sectionPlane = {},
@@ -1337,6 +1342,12 @@ private:
   VkDescriptorPool visibilityDescriptorPool_{};
   BimFloorPlanOverlayData floorPlanGround_{};
   BimFloorPlanOverlayData floorPlanSourceElevation_{};
+  struct FloorPlanFilterCache {
+    uint64_t metadataRevision{};
+    BimDrawFilter filter;
+    std::shared_ptr<const std::vector<DrawCommand>> draws;
+  };
+  mutable std::array<FloorPlanFilterCache, 2> floorPlanFilterCache_;
   struct ServiceRouteRange {
     uint32_t sourceObjectIndex{};
     geometry::dotbim::ServiceRouteDiscipline discipline{};
