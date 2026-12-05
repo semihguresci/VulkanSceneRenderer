@@ -69,6 +69,12 @@ points and section settings. Layers in the new site datum use their
 native heights. Layers in a different datum need a documented conversion
 for verified height comparisons.
 
+To update an existing registration, expand its row under **Layer references**
+and open **Edit height offset**. Enter the offset in metres and its survey
+method, then choose **Apply offset**. Use **Clear offset** to remove a stored
+conversion. The edit updates the layer's qualified heights and its linked
+section and control checks. Save the IFC workspace to keep the edit.
+
 Under **Control checks**, use a viewport pick or enter the project position.
 Enter the corresponding observed point in the layer's original axis order
 and units. The check displays horizontal distance and signed easting and

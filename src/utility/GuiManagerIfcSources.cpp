@@ -1028,6 +1028,20 @@ void GuiManager::setIfcSourcesUiState(IfcSourcesUiState state) {
   if (siteWorkspaceChanged || frameChanged) {
     ifcSiteFrameDraft_ = state.site ? state.site->frame : util::SiteFrame{};
   }
+  if (siteWorkspaceChanged || !state.site || (oldSite &&
+      util::NormalizeSiteReference(state.site->frame.verticalReference) !=
+          util::NormalizeSiteReference(oldSite->frame.verticalReference))) {
+    ifcSiteHeightConversionDrafts_.clear();
+  } else if (oldSite && state.site != oldSite) {
+    std::erase_if(ifcSiteHeightConversionDrafts_, [&](const auto& entry) {
+      const auto layer = std::ranges::find(state.site->layers, entry.first, &util::SiteLayer::key);
+      const auto old = std::ranges::find(oldSite->layers, entry.first, &util::SiteLayer::key);
+      return layer == state.site->layers.end() || old == oldSite->layers.end() ||
+          layer->heightConversion != entry.second.applied || layer->fingerprint != old->fingerprint ||
+          layer->path != old->path || util::NormalizeSiteReference(layer->verticalReference) !=
+              util::NormalizeSiteReference(old->verticalReference);
+    });
+  }
   if (!state.site) {
     ifcSiteSectionDraft_ = {};
     ifcSiteSectionDraftApplied_.reset();
@@ -2190,6 +2204,55 @@ void GuiManager::drawIfcSiteLayers(const util::SiteWorkspace &site) {
   drawIfcNeuralCaptures(site);
   ImGui::TextWrapped("Register local terrain, imagery, or survey files in the site's projected CRS. "
                      "Reproject data in another CRS before registering it.");
+  const auto drawHeightConversion = [&](const util::SiteLayer& layer) {
+    if (layer.map || layer.neuralCapture || layer.kind == util::SiteLayerKind::NeuralCapture) return;
+    const bool eligible = util::CanDocumentSiteHeightConversion(site.frame, layer);
+    if ((!eligible && !layer.heightConversion) || !ImGui::TreeNode("Edit height offset")) return;
+
+    const auto sourceDatum = util::NormalizeSiteReference(layer.verticalReference);
+    const auto targetDatum = util::NormalizeSiteReference(site.frame.verticalReference);
+    ImGui::TextWrapped("Source datum: %s", sourceDatum.empty() ? "Unknown" : sourceDatum.c_str());
+    ImGui::TextWrapped("Site datum: %s", targetDatum.empty() ? "Unknown" : targetDatum.c_str());
+    ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
+    if (eligible) {
+      auto [entry, inserted] = ifcSiteHeightConversionDrafts_.try_emplace(layer.key);
+      auto& draft = entry->second;
+      if (inserted) {
+        draft.applied = layer.heightConversion;
+        draft.value = layer.heightConversion.value_or(util::SiteVerticalConversion{});
+      }
+      SiteNumberInput("Add to layer height (m)", draft.value.offsetMetres);
+      ImGui::SetItemTooltip("Add this offset to the source height in metres to reach the current site datum.");
+      SiteTextInput("Offset method or evidence", draft.value.method);
+      const bool validMethod = HasSiteText(draft.value.method) && draft.value.method.size() <= 4096 &&
+          std::ranges::none_of(draft.value.method, [](unsigned char c) { return c < 0x20 || c == 0x7f; });
+      const bool finiteOffset = std::isfinite(draft.value.offsetMetres);
+      const bool changed = !draft.applied || draft.value != *draft.applied;
+      if (!finiteOffset) ImGui::TextWrapped("Enter a finite height offset in metres.");
+      if (!validMethod) ImGui::TextWrapped("Enter a concise, single-line offset method or evidence.");
+      ImGui::BeginDisabled(!finiteOffset || !validMethod || !changed);
+      if (ImGui::Button("Apply offset"))
+        queueIfcSourcesRequest({.command = IfcSourcesCommand::SetSiteLayerHeightConversion,
+            .sourceKey = layer.key, .siteHeightConversion = draft.value});
+      ImGui::EndDisabled();
+    } else {
+      ImGui::TextWrapped("A documented offset requires two named, different height references. "
+                         "The stored offset can be cleared.");
+    }
+    if (layer.heightConversion) {
+      if (eligible) {
+        const auto& style = ImGui::GetStyle();
+        if (ImGui::GetContentRegionAvail().x >= ImGui::CalcTextSize("Apply offset").x +
+            ImGui::CalcTextSize("Clear offset").x + 4.0f * style.FramePadding.x + style.ItemSpacing.x)
+          ImGui::SameLine();
+      }
+      if (ImGui::Button("Clear offset"))
+        queueIfcSourcesRequest({.command = IfcSourcesCommand::SetSiteLayerHeightConversion,
+            .sourceKey = layer.key, .siteHeightConversion = std::nullopt});
+    }
+    ImGui::EndDisabled();
+    ImGui::TreePop();
+  };
   for (size_t index = 0; index < site.layers.size(); ++index) {
     const auto &layer = site.layers[index];
     if (layer.neuralCapture) continue;
@@ -2211,6 +2274,7 @@ void GuiManager::drawIfcSiteLayers(const util::SiteWorkspace &site) {
       if (layer.heightConversion)
         ImGui::TextWrapped("Height offset to site: %+.12g m (%s)",
             layer.heightConversion->offsetMetres, layer.heightConversion->method.c_str());
+      drawHeightConversion(layer);
       if (layer.kind == util::SiteLayerKind::Terrain) drawIfcTerrainLayer(layer);
       if (!layer.fingerprint.digest.empty() && ImGui::TreeNode("Source fingerprint and placement")) {
         ImGui::TextWrapped("SHA-256: %s", layer.fingerprint.digest.c_str());

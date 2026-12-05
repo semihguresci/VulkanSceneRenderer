@@ -226,6 +226,7 @@ inline constexpr std::size_t kMaxSiteTerrainSamples = 1024 * 1024;
 inline constexpr uint32_t kMaxSiteTerrainEdge = 1024;
 
 [[nodiscard]] bool CompatibleSiteHeights(std::string_view first, std::string_view second);
+[[nodiscard]] bool CanDocumentSiteHeightConversion(const SiteFrame& frame, const SiteLayer& layer);
 [[nodiscard]] bool IsRigidSiteTransform(const SiteMatrix& matrix);
 
 // The site origin and SiteCoordinates use easting, northing and height in

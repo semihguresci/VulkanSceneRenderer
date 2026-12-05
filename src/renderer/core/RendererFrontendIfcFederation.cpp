@@ -1160,6 +1160,24 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
       return {.document = std::move(document), .replaceGeometry = false};
     break;
   }
+  case Command::SetSiteLayerHeightConversion: {
+    if (!document.workspace.site) throw std::runtime_error("Set the site frame first.");
+    auto& site = *document.workspace.site;
+    const auto index = SiteLayerPosition(site, request.sourceKey);
+    auto& layer = site.layers[index];
+    if (layer.map || layer.kind == util::SiteLayerKind::NeuralCapture)
+      throw std::runtime_error("Choose a site layer that supports height conversions.");
+    if (request.siteHeightConversion && !util::CanDocumentSiteHeightConversion(site.frame, layer))
+      throw std::runtime_error("A height conversion needs different named site and source height references.");
+    if (layer.heightConversion == request.siteHeightConversion)
+      return {.document = std::move(document), .replaceGeometry = false};
+    layer.heightConversion = request.siteHeightConversion;
+    layer.projectFromSource = util::BuildSiteLayerTransform(site.frame, layer);
+    util::ValidateIfcFederationWorkspace(document.workspace);
+    if (!layer.terrain || !layer.terrain->visible || !document.terrainRasters[index])
+      return {.document = std::move(document), .replaceGeometry = false};
+    break;
+  }
   case Command::SetTerrainWindow:
   case Command::SetTerrainVisibility:
   case Command::ExportTerrainSamples:
@@ -1315,7 +1333,8 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
   std::array<std::vector<std::byte>, 2> drapePixels;
   if (document.workspace.site) {
     try {
-      PrepareMapAtlas(document, stop);
+      // Height conversions leave the map overlays and terrain footprints unchanged.
+      if (request.command != Command::SetSiteLayerHeightConversion) PrepareMapAtlas(document, stop);
     } catch (const std::exception& error) {
       if (request.command != Command::Open || stop.stop_requested()) throw;
       document.mapDiagnostic = error.what();
@@ -2662,7 +2681,7 @@ void RendererFrontend::processIfcFederationUi() {
         }
         if (candidate.document.earthworks && !HasCurrentEarthworksInputs(candidate.document)) {
           candidate.document.earthworks.reset();
-          session.earthworksDiagnostic = "A ground crop or the site frame changed. Run the comparison again.";
+          session.earthworksDiagnostic = "A ground registration or the site frame changed. Run the comparison again.";
           session.earthworksError = false;
         } else if (opening) {
           session.earthworksDiagnostic.clear();
@@ -2690,6 +2709,7 @@ void RendererFrontend::processIfcFederationUi() {
         switch (session.preparing) {
         case Command::Reload: session.diagnostic = "Reloaded IFC source."; break;
         case Command::SetSiteFrame: session.diagnostic = "Applied site frame."; break;
+        case Command::SetSiteLayerHeightConversion: session.diagnostic = "Updated site layer height conversion."; break;
         case Command::AddSiteLayer: session.diagnostic = "Registered site layer."; break;
         case Command::RegisterNeuralCapture: session.diagnostic = "Registered neural capture."; break;
         case Command::SetNeuralCaptureVisibility: session.diagnostic = "Updated neural capture visibility."; break;

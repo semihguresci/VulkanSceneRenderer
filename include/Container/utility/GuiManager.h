@@ -916,7 +916,8 @@ enum class IfcSourcesCommand {
   AnalyzeEarthworks, CancelEarthworks, ExportEarthworks,
   RegisterNeuralCapture, SetNeuralCaptureVisibility, FrameNeuralCapture,
   RetryGaussianTiles,
-  SetRadianceFieldPlacement, PreviewNeuralCamera, ExitNeuralCamera, SetNeuralCaptureExclusionRegions
+  SetRadianceFieldPlacement, PreviewNeuralCamera, ExitNeuralCamera, SetNeuralCaptureExclusionRegions,
+  SetSiteLayerHeightConversion
 };
 
 enum class SurveyDeviationDisplay { Original, Tolerance, Coverage };
@@ -972,6 +973,7 @@ struct IfcSourcesRequest {
   std::optional<util::SiteNeuralCapturePlacement> radiancePlacement;
   std::vector<util::SiteNeuralCaptureExclusionRegion> neuralCaptureExclusionRegions;
   bool discardHeightConversions{};
+  std::optional<util::SiteVerticalConversion> siteHeightConversion;
 };
 
 struct IfcSourcesUiRow {
@@ -3041,6 +3043,11 @@ private:
   std::optional<util::SiteFrame> ifcSiteFramePending_;
   uint64_t ifcSiteFramePendingGeneration_{};
   util::SiteLayer ifcSiteLayerDraft_;
+  struct IfcSiteHeightConversionDraft {
+    std::optional<util::SiteVerticalConversion> applied;
+    util::SiteVerticalConversion value;
+  };
+  std::unordered_map<std::string, IfcSiteHeightConversionDraft> ifcSiteHeightConversionDrafts_;
   std::string ifcSiteLayerPath_;
   std::string ifcNeuralCapturePath_, ifcNeuralCapturePickerError_;
   std::unordered_map<std::string, util::SiteNeuralCapturePlacement> ifcRadiancePlacementDrafts_;

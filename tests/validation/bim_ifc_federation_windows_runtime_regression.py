@@ -137,6 +137,7 @@ REQUEST = r'''
           if (action == "reload") return Command::Reload;
           if (action == "set-site-frame") return Command::SetSiteFrame;
           if (action == "add-site-layer") return Command::AddSiteLayer;
+          if (action == "set-site-layer-height-conversion") return Command::SetSiteLayerHeightConversion;
           if (action == "save-site-check") return Command::SaveSiteCheck;
           if (action == "set-terrain-window") return Command::SetTerrainWindow;
           if (action == "terrain-visibility") return Command::SetTerrainVisibility;
@@ -229,6 +230,12 @@ REQUEST = r'''
             layer.map = mapSettings(map);
           }
           request->siteLayer = std::move(layer);
+        } else if (request->command == Command::SetSiteLayerHeightConversion) {
+          if (data.contains("heightOffsetMetres")) {
+            request->siteHeightConversion = util::SiteVerticalConversion{
+                .offsetMetres = data.at("heightOffsetMetres").get<double>(),
+                .method = data.value("heightMethod", std::string{})};
+          }
         } else if (request->command == Command::SaveSiteCheck) {
           request->siteCheck = util::SiteCheckPoint{
               .name = request->name,
@@ -1580,18 +1587,48 @@ def exercise_terrain(probe, work, expected_revision, large_terrain=False):
     native_frame = {**SITE_FRAME, 'verticalReference': 'EPSG:5783'}
     offset = 2.5
     method = 'Local benchmark transfer, control BM-27'
+    raw_height = 35.4375
     datum_workspace = reviews / 'terrain-native-datum.vsrfederation'
+    conversion_workspace = reviews / 'terrain-edited-conversion.vsrfederation'
 
-    def pick_ground_datum(editor, key, offset_metres):
+    def pick_ground_datum(editor, key, offset_metres, *, qualified=True):
         x, y, z = expected_dtm_point
         project = (x, y + offset_metres, z)
         state = terrain_pick_at(editor, project)
         pick = state['terrainPick']
-        assert state['gpuPickId'] is not None and pick and pick['key'] == key and pick['heightVerified'], state
+        assert state['gpuPickId'] is not None and pick and pick['key'] == key and pick['heightVerified'] is qualified, state
         point(pick['projectMetres'], project, tolerance=3e-4)
-        point(pick['siteMetres'], (450000 + x, 5410000 - z, 35.4375 + offset_metres), tolerance=3e-4)
-        close_number(pick['rawElevation'], 35.4375, tolerance=3e-4)
+        point(pick['siteMetres'], (450000 + x, 5410000 - z, raw_height + offset_metres), tolerance=3e-4)
+        close_number(pick['rawElevation'], raw_height, tolerance=3e-4)
         return state
+
+    def check_conversion_profile(state, offset_metres, *, qualified):
+        profile = state['siteSectionProfile']
+        assert profile and not profile['diagnostic'] and profile['terrainHeightQualified'] is qualified, profile
+        assert profile['verticalReference'] == SITE_FRAME['verticalReference'], profile
+        close_number(profile['lengthMetres'], 10.0)
+        segments = profile['terrain']
+        assert segments, profile
+        close_number(segments[0]['fromStationMetres'], 0.0)
+        close_number(segments[-1]['toStationMetres'], 10.0)
+        for segment in segments:
+            for end in ('from', 'to'):
+                elevation = ramp_elevation(31 + segment[end + 'StationMetres'], expected_dtm_point[2])
+                close_number(segment[end + 'ElevationMetres'], elevation + offset_metres)
+        return profile
+
+    def check_conversion_csv(editor, key, filename, offset_metres):
+        exported = reviews / filename
+        wait_operation(editor, 'export-terrain', sourceKey=key, path=str(exported))
+        with original_csv.open(encoding='ascii', newline='') as source, exported.open(encoding='ascii', newline='') as result:
+            for raw, actual in zip(csv.DictReader(source), csv.DictReader(result), strict=True):
+                height = actual.pop('site_height_m')
+                raw.pop('site_height_m')
+                assert raw == actual, actual
+                if offset_metres is not None and raw['valid'] == '1':
+                    close_number(float(height), float(raw['elevation_source_units']) + offset_metres)
+                else:
+                    assert height == '', actual
 
     with running_editor(probe, work / 'editor-terrain-datum', settings, expected_revision) as editor:
         wait_operation(editor, 'set-site-frame', **SITE_FRAME)
@@ -1634,7 +1671,74 @@ def exercise_terrain(probe, work, expected_revision, large_terrain=False):
         assert reopened['site'] == switched['site'] and visible_terrain(reopened) == {key}, reopened
         pick_ground_datum(editor, key, 0)
 
-    print(f'Verified IFC with DTM/DSM, masked picks and CSV, terrain rollback/reopen, and explicit datum conversion discard. '
+        wait_operation(editor, 'set-site-frame', **SITE_FRAME)
+        x, y, z = expected_dtm_point
+        north = 5410000 - z
+        raw_control = (450000 + x, north, raw_height)
+        section = {'terrainLayerKey': key, 'startEastNorthMetres': [450031, north],
+                   'endEastNorthMetres': [450041, north]}
+        wait_operation(editor, 'set-site-section', section=section)
+        wait_operation(editor, 'save-site-check', name='Terrain benchmark BM-27', layerKey=key,
+                       projectMetres=(x, y, z), layerCoordinates=raw_control)
+        unqualified = pick_ground_datum(editor, key, 0, qualified=False)
+        unqualified_profile = check_conversion_profile(unqualified, 0, qualified=False)
+        check_residual(unqualified['siteResiduals'][0], raw_control, raw_control, False)
+
+        change_conversion = 'set-site-layer-height-conversion'
+        editor.command(change_conversion, sourceKey=key, heightOffsetMetres=offset)
+        rejected = editor.state('height conversion without a method', lambda state: not state['busy'] and (
+            state['failed'] or state['generation'] > unqualified['generation']))
+        assert rejected['failed'] and 'method' in rejected['diagnostic'].lower(), rejected
+        assert rejected['generation'] == unqualified['generation'], rejected
+        for field in ('site', 'terrainLayers', 'terrainObjects', 'terrainPick', 'siteResiduals', 'siteSectionProfile'):
+            assert rejected[field] == unqualified[field], (field, rejected)
+
+        applied = wait_operation(editor, change_conversion, sourceKey=key, heightOffsetMetres=offset, heightMethod=method)
+        applied_layer, = applied['site']['layers']
+        conversion = {'offsetMetres': offset, 'method': method}
+        assert applied_layer == {**native_layer, 'heightConversion': conversion,
+                                 'projectFromSource': applied_layer['projectFromSource']}, applied_layer
+        assert applied_layer['projectFromSource'] != native_layer['projectFromSource'], applied_layer
+        assert applied['site'] == {**unqualified['site'], 'layers': [applied_layer]}, applied
+        qualified_profile = check_conversion_profile(applied, offset, qualified=True)
+        assert qualified_profile['revision'] > unqualified_profile['revision'], qualified_profile
+        qualified_control = (*raw_control[:2], raw_height + offset)
+        check_residual(applied['siteResiduals'][0], qualified_control, raw_control, True, method)
+        pick_ground_datum(editor, key, offset)
+        check_conversion_csv(editor, key, 'ground-offset-edited.csv', offset)
+
+        revised_offset = 1.25
+        revised_method = 'Rechecked benchmark BM-27'
+        revised = wait_operation(editor, change_conversion, sourceKey=key, heightOffsetMetres=revised_offset,
+                                 heightMethod=revised_method)
+        revised_layer, = revised['site']['layers']
+        assert revised_layer == {**applied_layer, 'heightConversion': {
+            'offsetMetres': revised_offset, 'method': revised_method},
+            'projectFromSource': revised_layer['projectFromSource']}, revised_layer
+        assert revised['site'] == {**applied['site'], 'layers': [revised_layer]}, revised
+        check_conversion_profile(revised, revised_offset, qualified=True)
+        check_residual(revised['siteResiduals'][0], (*raw_control[:2], raw_height + revised_offset),
+                       raw_control, True, revised_method)
+        pick_ground_datum(editor, key, revised_offset)
+
+        wait_operation(editor, 'save', path=str(conversion_workspace))
+        persisted = json.loads(conversion_workspace.read_bytes())['site']
+        assert persisted['section'] == section and persisted['checks'] == unqualified['site']['checks'], persisted
+        persisted_layer, = persisted['layers']
+        for field in ('key', 'fingerprint', 'terrain', 'heightConversion', 'projectFromSource'):
+            assert persisted_layer[field] == revised_layer[field], persisted_layer
+        reopened = wait_operation(editor, 'open', path=str(conversion_workspace))
+        assert reopened['site'] == revised['site'] and reopened['siteResiduals'] == revised['siteResiduals'], reopened
+        check_conversion_profile(reopened, revised_offset, qualified=True)
+        pick_ground_datum(editor, key, revised_offset)
+
+        cleared = wait_operation(editor, change_conversion, sourceKey=key)
+        assert cleared['site'] == unqualified['site'] and cleared['siteResiduals'] == unqualified['siteResiduals'], cleared
+        check_conversion_profile(cleared, 0, qualified=False)
+        pick_ground_datum(editor, key, 0, qualified=False)
+        check_conversion_csv(editor, key, 'ground-offset-cleared.csv', None)
+
+    print(f'Verified IFC with DTM/DSM, masked picks and CSV, terrain rollback/reopen, and datum conversion edits. '
           f'Two-tile crop peak {ground_stats["peakWorkingBytes"]} bytes.', flush=True)
 
 
@@ -2067,6 +2171,47 @@ def exercise_section_geology(probe, work, expected_revision):
         reopened = wait_operation(editor, 'open', path=str(workspace))
         assert reopened['site'] == committed['site'], reopened
         assert section_geology_datasets(editor, 1.0) == [dataset]
+        change_conversion = 'set-site-layer-height-conversion'
+        geology_layer = reopened['site']['layers'][1]
+        editor.command(change_conversion, sourceKey=geology_key, heightOffsetMetres=1.25,
+                       heightMethod='Surveyed benchmark BM-27')
+        rejected = editor.state('conversion between matching datums', lambda state: not state['busy'] and (
+            state['failed'] or state['generation'] > reopened['generation']))
+        assert rejected['failed'] and 'different named' in rejected['diagnostic'], rejected
+        assert rejected['generation'] == reopened['generation'] and rejected['site'] == reopened['site'], rejected
+
+        alternate_frame = {**reopened['site']['frame'], 'verticalReference': 'SITE DATUM A'}
+        unmatched = wait_operation(editor, 'set-site-frame', **alternate_frame)
+        unavailable, = section_geology_datasets(editor, 1.0)
+        assert unavailable['layerKey'] == geology_key and unavailable['diagnostic'], unavailable
+        assert unavailable['boreholes'] == unavailable['surfaces'] == [], unavailable
+
+        applied = wait_operation(editor, change_conversion, sourceKey=geology_key, heightOffsetMetres=1.25,
+                                 heightMethod='Surveyed benchmark BM-27')
+        updated = applied['site']['layers'][1]
+        assert updated == {**geology_layer, 'heightConversion': {
+            'offsetMetres': 1.25, 'method': 'Surveyed benchmark BM-27'},
+            'projectFromSource': updated['projectFromSource']}, updated
+        assert applied['site']['section'] == line, applied
+        converted, = section_geology_datasets(editor, 1.0)
+        assert converted['layerKey'] == geology_key and not converted['diagnostic'], converted
+        for before, after in zip(dataset['boreholes'], converted['boreholes'], strict=True):
+            assert before['id'] == after['id'] and before['station'] == after['station'], after
+            close_number(after['collar'], before['collar'] + 1.25)
+            for old_interval, new_interval in zip(before['intervals'], after['intervals'], strict=True):
+                assert new_interval['depth'] == old_interval['depth'], new_interval
+                assert new_interval['height'] == [height + 1.25 for height in old_interval['height']], new_interval
+        before_surface, = dataset['surfaces']
+        after_surface, = converted['surfaces']
+        for before, after in zip(before_surface['segments'], after_surface['segments'], strict=True):
+            assert before['station'] == after['station'], after
+            for earlier, current in zip(before['height'], after['height'], strict=True):
+                close_number(current, earlier + 1.25)
+
+        cleared = wait_operation(editor, change_conversion, sourceKey=geology_key)
+        assert cleared['site'] == unmatched['site'], cleared
+        assert section_geology_datasets(editor, 1.0) == [unavailable]
+
         original = evidence.read_bytes()
         try:
             evidence.write_bytes(original + b'\n')
@@ -2077,8 +2222,8 @@ def exercise_section_geology(probe, work, expected_revision):
         finally:
             evidence.write_bytes(original)
 
-    print('Geology replay verified two vertical logs, explicit gaps, an unsupported deviated hole, '
-          'an independent clipped horizon, regional context, corridor changes and a stale source.', flush=True)
+    print('Geology replay verified vertical logs, a clipped horizon, regional context, corridor changes, '
+          'in-place conversion and removal, and a stale source.', flush=True)
 
 
 def exercise_section_survey(probe, work, expected_revision):
