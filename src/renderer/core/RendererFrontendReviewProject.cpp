@@ -1328,7 +1328,9 @@ RendererFrontend::CapturedReviewProject RendererFrontend::captureReviewProjectSn
   project.constructionSchedule = constructionSchedule_.document;
   captureReviewSceneObjects(project, forceRevalidation);
   captureReviewCameraLayout(project, forceRevalidation);
-  if (project.sources.empty() && project.sceneObjects.nodes.empty() && !project.cameraLayout && project.inspectionChecks.empty() &&
+  // Recovery can snapshot a draft after its last object or recording is removed.
+  if (forceRevalidation && project.sources.empty() && project.sceneObjects.nodes.empty() &&
+      !project.cameraLayout && project.inspectionChecks.empty() &&
       !reviewInspection_ && !reviewProject_)
     throw std::runtime_error("Open a model, camera layout, authored object or inspection characteristic before saving a review project.");
   if (forceRevalidation) revalidateReviewMeasurements(project.measurements);

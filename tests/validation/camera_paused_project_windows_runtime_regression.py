@@ -9,8 +9,11 @@ from pathlib import Path
 import shutil
 from tempfile import mkdtemp
 import time
+from unittest.mock import patch
 
+import camera_projects_windows_runtime_regression as camera_projects
 from camera_projects_windows_runtime_regression import build_camera_project_probe, set_player_visible, show_player
+from keyboard_review_windows_runtime_regression import replace_once
 from review_attachments_windows_runtime_regression import PANEL, run_editor, save
 from review_project_windows_runtime_regression import REPO
 from review_scene_objects_windows_runtime_regression import nodes, verify_loaded
@@ -387,6 +390,136 @@ def compact_player(author):
     return workspace
 
 
+def build_camera_recovery_probe(directory, work):
+    build = camera_projects.build_probe
+
+    def observe_recovery(directory, work, *, gui_probe, **kwargs):
+        def gui(code):
+            code = gui_probe(code)
+            candidate = ('ImGui::Selectable(label.c_str(), selectedReviewRecoveryCandidate_ == row.id, '
+                         'ImGuiSelectableFlags_SpanAllColumns)')
+            code = replace_once(code, candidate,
+                f'keyboard_review_test::ObserveNativeWidget("Recovery checkpoint " + row.id, {candidate})')
+            button = 'ImGui::Button("Recover checkpoint")'
+            return replace_once(code, button,
+                f'keyboard_review_test::ObserveNativeWidget("Recover checkpoint", {button})')
+
+        return build(directory, work, gui_probe=gui, **kwargs)
+
+    with patch.object(camera_projects, "build_probe", observe_recovery):
+        return build_camera_project_probe(directory, work)
+
+
+def verify_untitled_camera_recovery(probe, work, env, flags, recording, fixture, report):
+    recovery = work / "camera-recovery-store"
+    options = [*flags, "--review-recovery-dir", str(recovery)]
+    start = fixture["fileStartNs"]
+    position = start + 1_234_567_890
+    assert position < start + fixture["sampleDurationNs"], fixture
+
+    def file_tile(document):
+        return next((row for row in document["cameraPlayer"]["tiles"] if row["source"] == "file"), None)
+
+    def model_free(document):
+        assert not document["scene"]["primary"] and not document["scene"]["auxiliary"], document["scene"]
+
+    def prepare(author):
+        workspace = compact_player(author)
+        workspace.set_sources(True)
+        # An empty visible panel is enough to allow Save Project As, but does
+        # not contain reviewed content. Let the periodic recovery probe run.
+        time.sleep(2.4)
+        empty = workspace.observe()
+        model_free(empty)
+        report["empty"] = empty["reviewRecovery"]
+        assert empty["cameraPlayer"]["tileCount"] == 0 and not report["empty"]["dirty"], report["empty"]
+        assert not report["empty"]["lastCheckpointSequence"] and not list(recovery.rglob("checkpoint-*.json"))
+
+        workspace.enter("##CameraRecordingPath", recording)
+        loaded = workspace.wait("the paused recording in an untitled model-free editor", lambda document:
+            (tile := file_tile(document)) and tile["visible"] and tile["status"] == "Paused"
+            and tile["frameTimeNs"] == start and tile["assetId"], timeout=30)
+        model_free(loaded)
+        report["build"] = loaded["build"]
+        if report["expectedRevision"]:
+            assert report["build"]["revision"] == report["expectedRevision"], report["build"]
+        first = file_tile(loaded)
+        report["loaded"] = first
+        assert first["decodeHardware"]["backend"] == report["decoder"], first
+
+        try:
+            checkpoint = workspace.wait("the first untitled camera checkpoint", lambda document:
+                document["reviewRecovery"]["lastCheckpointSequence"] > 0, timeout=8)
+        except TimeoutError:
+            # Keep the clean-close witness on affected builds too.
+            checkpoint = workspace.observe()
+        report["firstCheckpoint"] = checkpoint["reviewRecovery"]
+        time.sleep(4.5)
+        report["unchangedAfterProbes"] = workspace.observe()["reviewRecovery"]
+
+        workspace.enter(f"##CameraTileTimeNs:{first['id']}", position)
+        paused = workspace.wait("the exact paused file position before clean close", lambda document:
+            (tile := file_tile(document)) and tile["visible"] and tile["status"] == "Paused"
+            and tile["positionNs"] == tile["requestedTimeNs"] == position and tile["frameTimeNs"] == start)
+        report["beforeClose"] = file_tile(paused)
+
+    run_editor(probe, work, "untitled-camera", env,
+               [*options, "--editor-layout", str(work / "untitled-camera-layout.ini")], prepare)
+    report["cleanClose"] = True
+    descriptors = [(path, json.loads(path.read_bytes())) for path in recovery.rglob("checkpoint-*.json")]
+    report["retainedCheckpoints"] = [str(path) for path, _ in descriptors]
+    first, unchanged = (report[key] for key in ("firstCheckpoint", "unchangedAfterProbes"))
+    assert first["dirty"] and first["lastCheckpointSequence"] > 0, first
+    assert unchanged["dirty"] and unchanged["lastCheckpointSequence"] == first["lastCheckpointSequence"], unchanged
+    assert descriptors, report
+    descriptor, checkpoint = max(descriptors, key=lambda one: one[1]["sequence"])
+    payload = descriptor.with_suffix(".vsrproject")
+    payload_bytes = payload.read_bytes()
+    document = json.loads(payload_bytes)
+    saved, = document["cameraLayout"]["tiles"]
+    report["retained"] = {"descriptor": str(descriptor), "payload": str(payload), "checkpoint": checkpoint, "tile": saved}
+    assert not checkpoint["manualPath"] and checkpoint["manualFingerprint"] is None, checkpoint
+    assert hashlib.sha256(payload_bytes).hexdigest() == checkpoint["payloadFingerprint"]["sha256"], checkpoint
+    assert checkpoint["sequence"] > first["lastCheckpointSequence"], checkpoint
+    assert not document["sources"] and not document["sceneObjects"]["nodes"], document
+    assert (saved["id"], saved["asset"], saved["positionNs"], saved["source"], saved["followSession"]) == (
+        report["loaded"]["id"], report["loaded"]["assetId"], position, "file", False), saved
+    asset, = document["sceneObjects"]["assets"]
+    assert asset["id"] == saved["asset"] and asset["fingerprint"]["sha256"] == fixture["recordingSha256"], asset
+
+    def recover(author):
+        def offered_on_startup():
+            state = author.snapshot()
+            recovery_state = state["reviewRecovery"]
+            return state if recovery_state["offerOnStartup"] and recovery_state["candidates"] else None
+
+        offered = author.editor.wait("the unsaved camera checkpoint on a fresh startup", offered_on_startup)
+        model_free(offered)
+        assert not offered.get("cameraPlayer", {}).get("tiles"), offered.get("cameraPlayer")
+        candidate, = offered["reviewRecovery"]["candidates"]
+        report["offered"] = candidate
+        assert candidate["id"] == checkpoint["id"] and candidate["sequence"] == checkpoint["sequence"], candidate
+        author.click(f"Recovery checkpoint {candidate['id']}")
+        author.click("Recover checkpoint")
+        author.editor.wait("the selected Project Recovery checkpoint to open",
+                           lambda: author.snapshot()["reviewRecovery"]["recovered"], timeout=30)
+        workspace = compact_player(author)
+        restored = workspace.wait("the paused recording restored through Project Recovery", lambda document:
+            document["reviewRecovery"]["recovered"] and (tile := file_tile(document)) and tile["visible"]
+            and tile["status"] == "Paused" and tile["positionNs"] == position and tile["frameTimeNs"] == start, timeout=30)
+        model_free(restored)
+        tile = file_tile(restored)
+        report["restored"] = {"tile": tile, "recovery": restored["reviewRecovery"]}
+        assert (tile["id"], tile["assetId"], tile["requestedTimeNs"], tile["playing"]) == (
+            saved["id"], saved["asset"], position, False), tile
+        if (center := report["beforeClose"].get("centerRgb")) is not None:
+            assert tile["centerRgb"] == center, report["restored"]
+        assert restored["reviewRecovery"]["dirty"] and not restored["reviewRecovery"]["base"], report["restored"]
+
+    run_editor(probe, work, "recover-untitled-camera", env,
+               [*options, "--editor-layout", str(work / "recover-untitled-camera-layout.ini")], recover)
+
+
 def archive_tile(document):
     return next((row for row in document["cameraPlayer"]["tiles"] if row["source"] == "archive"), None)
 
@@ -695,11 +828,13 @@ def main():
     parser.add_argument("--gap-step-only", action="store_true", help="Check native Previous/Next from a blank independent archive gap")
     parser.add_argument("--active-save-only", action="store_true", help="Save while tile and positioned video clocks are running, then reopen paused")
     parser.add_argument("--archive-natural-end-only", action="store_true", help="Save and reopen a held final frame and a blank explicit end seek")
+    parser.add_argument("--untitled-camera-recovery-only", action="store_true", help="Recover an unsaved camera-only review after clean close")
     parser.add_argument("--archive", type=Path, help="Reuse a paused-project archive for a focused replay")
     args = parser.parse_args()
     if args.archive and not (args.gap_step_only or args.active_save_only or args.archive_natural_end_only):
         parser.error("--archive requires a focused replay")
-    if sum((args.gap_step_only, args.active_save_only, args.archive_natural_end_only, args.fixture_only)) > 1:
+    if sum((args.gap_step_only, args.active_save_only, args.archive_natural_end_only,
+            args.untitled_camera_recovery_only, args.fixture_only)) > 1:
         parser.error("Choose at most one focused replay or --fixture-only")
     for name in ("build_dir", "fixtures", "ffmpeg", "ffprobe", "probe_exe", "archive"):
         if getattr(args, name) is not None:
@@ -718,16 +853,25 @@ def main():
         if args.fixture_only:
             report["passed"] = True
             return 0
-        probe = args.probe_exe or build_camera_project_probe(args.build_dir, work)
+        build_probe = build_camera_recovery_probe if args.untitled_camera_recovery_only else build_camera_project_probe
+        probe = args.probe_exe or build_probe(args.build_dir, work)
         report["probeExecutable"] = str(probe)
         (work / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="ascii")
         env = {**os.environ, "VK_LAYER_SETTINGS_PATH": str(work), "VK_LOADER_DEBUG": "layer",
                "VK_LOADER_LAYERS_DISABLE": "~implicit~", "CONTAINER_VIDEO_DECODE": args.decoder}
         env.pop("CONTAINER_VIDEO_DECODE_DEVICE", None)
         env["PATH"] = str(args.ffmpeg.parent) + os.pathsep + env["PATH"]
+        model = "" if args.untitled_camera_recovery_only else str(REPO / "models/validation/cornell_box_local_light.gltf")
         flags = ["--hidden", "--validation", "--width", "1720", "--height", "1080", "--msaa", "1",
                  "--no-taa", "--no-bloom", "--no-ddgi", "--render-technique", "deferred-raster",
-                 "--model", str(REPO / "models/validation/cornell_box_local_light.gltf")]
+                 "--model", model]
+        if args.untitled_camera_recovery_only:
+            case = report["sources"]["untitledCameraRecovery"] = {
+                "decoder": args.decoder, "expectedRevision": args.expected_revision,
+            }
+            verify_untitled_camera_recovery(probe, work, env, flags, inputs["file"], fixture, case)
+            report["passed"] = True
+            return 0
         if args.archive_natural_end_only:
             witness = archive_gap_witness(args, inputs["archive"])
             case = report["sources"]["archiveNaturalEnd"] = {
