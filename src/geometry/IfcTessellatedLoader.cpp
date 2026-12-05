@@ -4425,7 +4425,7 @@ private:
 
   std::vector<MeshGroup> appendFaceBasedSurfaceGeometry(const Entity &item) {
     const auto fail = [&](std::string reason) -> std::vector<MeshGroup> {
-      conversionErrors_[item.id] = std::move(reason);
+      faceBasedSurfaceErrors_[item.id] = std::move(reason);
       return {};
     };
     constexpr size_t faceBudget = 65536;
@@ -4498,7 +4498,7 @@ private:
       }
     }
     if (rejected)
-      conversionErrors_[item.id] = "Skipped " + std::to_string(rejected) +
+      faceBasedSurfaceErrors_[item.id] = "Skipped " + std::to_string(rejected) +
           " invalid faces or face sets. " + firstFailure;
     return appendStyledFaceGroups(groups, true);
   }
@@ -7054,15 +7054,15 @@ private:
     const auto *item = entity(ref);
     if (!item)
       return fail("Missing solid operand #" + std::to_string(ref));
+    if (item->type == "IFCFACEBASEDSURFACEMODEL")
+      return fail("Surface model cannot be used as a solid operand #" +
+                  std::to_string(ref));
     if (item->type != "IFCBOOLEANRESULT" &&
         item->type != "IFCBOOLEANCLIPPINGRESULT") {
       const auto groups = groupsByItem_.find(ref);
       if (groups == groupsByItem_.end())
         return fail("Unsupported or invalid solid operand " + item->type +
                     " #" + std::to_string(ref));
-      if (groups->second.front().surfaceOnly)
-        return fail("Surface model cannot be used as a solid operand #" +
-                    std::to_string(ref));
       auto result = solidFromGroups(groups->second);
       if (!result)
         return fail(
@@ -7637,6 +7637,8 @@ private:
     return appendTriangleMesh(triangles, host.color);
   }
 
+  enum class RepresentationUse { Drawable, OpeningCutter };
+
   struct RepresentationWalk {
     ReferenceWalkBudget budget{65'536};
     std::unordered_set<uint32_t> visiting;
@@ -7644,6 +7646,7 @@ private:
     uint32_t scope{};
     bool gatheredGuides{};
     bool invalidGuideScope{};
+    RepresentationUse use{RepresentationUse::Drawable};
     struct Guide {
       uint32_t id, context;
       glm::mat4 transform;
@@ -7912,9 +7915,11 @@ private:
 
   void collectGeometryInstances(uint32_t ref, const glm::mat4 &transform,
                                 std::vector<GeometryInstance> &instances,
-                                const Entity *product = nullptr) {
+                                const Entity *product = nullptr,
+                                RepresentationUse use = RepresentationUse::Drawable) {
     RepresentationWalk walk;
     walk.scope = ref;
+    walk.use = use;
     const auto originalSize = instances.size();
     collectGeometryInstances(ref, transform, instances, walk, product);
     if (walk.exceeded) {
@@ -8120,9 +8125,21 @@ private:
         reportGeometryIssue(ref, product, conversionErrors_.at(ref));
       return;
     }
+    if (source->type == "IFCFACEBASEDSURFACEMODEL") {
+      if (walk.use == RepresentationUse::OpeningCutter)
+        return;
+      const bool drawable = groupsByItem_.contains(ref);
+      if (drawable)
+        instances.push_back({ref, transform, curveColor});
+      if (const auto error = faceBasedSurfaceErrors_.find(ref);
+          error != faceBasedSurfaceErrors_.end())
+        reportGeometryIssue(ref, product, error->second);
+      else if (!drawable)
+        reportGeometryIssue(ref, product, "Invalid or unsupported shape data");
+      return;
+    }
     if (source->type == "IFCTRIANGULATEDFACESET" ||
         source->type == "IFCPOLYGONALFACESET" ||
-        source->type == "IFCFACEBASEDSURFACEMODEL" ||
         source->type == "IFCFACETEDBREP" ||
         source->type == "IFCFACETEDBREPWITHVOIDS" ||
         source->type == "IFCADVANCEDBREP" ||
@@ -8130,11 +8147,9 @@ private:
         source->type == "IFCEXTRUDEDAREASOLID" ||
         source->type == "IFCSWEPTDISKSOLID" ||
         source->type == "IFCSWEPTDISKSOLIDPOLYGONAL") {
-      if (groupsByItem_.contains(ref)) {
+      if (groupsByItem_.contains(ref))
         instances.push_back({ref, transform, curveColor});
-        if (source->type == "IFCFACEBASEDSURFACEMODEL" && conversionErrors_.contains(ref))
-          reportGeometryIssue(ref, product, conversionErrors_.at(ref));
-      } else {
+      else {
         std::string reason = conversionErrors_.contains(ref)
                                  ? conversionErrors_.at(ref)
                                  : "Invalid or unsupported shape data";
@@ -8313,7 +8328,7 @@ private:
 
       std::vector<GeometryInstance> openingInstances;
       collectGeometryInstances(*openingRepresentationRef, glm::mat4(1.0f),
-                               openingInstances);
+                               openingInstances, nullptr, RepresentationUse::OpeningCutter);
       std::erase_if(openingInstances, [&](const auto &instance) {
         return !canUseAsSolid(instance);
       });
@@ -8412,7 +8427,8 @@ private:
         return false;
       std::vector<GeometryInstance> openingInstances;
       const size_t warningStart = model_.importReport.diagnostics.size();
-      collectGeometryInstances(*rep, glm::mat4(1), openingInstances, &product);
+      collectGeometryInstances(*rep, glm::mat4(1), openingInstances, &product,
+                               RepresentationUse::OpeningCutter);
       std::erase_if(openingInstances, [&](const auto &instance) {
         return !canUseAsSolid(instance);
       });
@@ -8649,7 +8665,8 @@ private:
     if (!aperture) return std::nullopt;
 
     std::vector<GeometryInstance> instances;
-    collectGeometryInstances(*aperture, glm::mat4(1.0f), instances);
+    collectGeometryInstances(*aperture, glm::mat4(1.0f), instances, nullptr,
+                             RepresentationUse::OpeningCutter);
     std::erase_if(instances, [&](const auto &instance) {
       return !canUseAsSolid(instance);
     });
@@ -8836,6 +8853,7 @@ private:
   std::unordered_map<uint32_t, manifold::Manifold> solidCache_{};
   std::unordered_set<uint32_t> failedSolids_{};
   std::unordered_map<uint32_t, std::string> conversionErrors_{};
+  std::unordered_map<uint32_t, std::string> faceBasedSurfaceErrors_{};
   std::unordered_map<uint32_t, glm::vec4> solidColors_{};
   std::unordered_set<uint64_t> diagnosedItems_{};
   std::unordered_map<uint32_t, BoxSolid> boxSolidsByItem_{};

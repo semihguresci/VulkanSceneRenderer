@@ -1711,10 +1711,17 @@ TEST(IfcFaceBasedSurface, NonplanarFaceRetainsValidFacesInBothSets) {
 }
 
 TEST(IfcFaceBasedSurface, DrawableSurfacesStaySeparateFromOpeningSolids) {
-  enum class Cutter { Solid, SolidWithSurface, ClosedSurface };
+  enum class Cutter {
+    Solid,
+    SolidWithSurface,
+    CircularWithInvalidSurface,
+    ClosedSurface
+  };
   for (const auto cutter : {Cutter::Solid, Cutter::SolidWithSurface,
+                            Cutter::CircularWithInvalidSurface,
                             Cutter::ClosedSurface}) {
     SCOPED_TRACE(static_cast<int>(cutter));
+    const bool circular = cutter == Cutter::CircularWithInvalidSurface;
     StepBuilder step;
     const auto direction = step.add("IFCDIRECTION((0.,0.,1.))");
     const auto hostProfile = step.add("IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,4.)");
@@ -1738,14 +1745,23 @@ TEST(IfcFaceBasedSurface, DrawableSurfacesStaySeparateFromOpeningSolids) {
     } else {
       const auto origin = step.point({0, 0, -1});
       const auto axis = step.add("IFCAXIS2PLACEMENT3D(" + origin + ",$,$)");
-      const auto profile = step.add("IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.)");
+      const auto profile = step.add(circular ? "IFCCIRCLEPROFILEDEF(.AREA.,$,$,1.)"
+                                             : "IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.)");
       const auto solid = step.add("IFCEXTRUDEDAREASOLID(" + profile + "," +
                                   axis + "," + direction + ",6.)");
       openingRepresentations.push_back(step.add(
           "IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(" + solid + "))"));
-      if (cutter == Cutter::SolidWithSurface) {
+      if (cutter == Cutter::SolidWithSurface || circular) {
         const auto face = surfaceFace(step, {{0, 0, 6}, {2, 0, 6}, {0, 2, 6}});
-        const auto set = step.add("IFCCONNECTEDFACESET((" + face + "))");
+        std::vector<std::string> faces{face};
+        if (circular) {
+          // A circle forces kernel subtraction, so this also exercises its
+          // handling of an invalid face in an auxiliary representation.
+          faces.push_back(surfaceFace(
+              step, {{2, 0, 6}, {0, 0, 6}, {0, 0, 7}, {2, 1, 7}}));
+        }
+        const auto set =
+            step.add("IFCCONNECTEDFACESET((" + step.refs(faces) + "))");
         openingRepresentations.push_back(surfaceRepresentation(set));
       }
     }
@@ -1801,8 +1817,64 @@ TEST(IfcFaceBasedSurface, DrawableSurfacesStaySeparateFromOpeningSolids) {
         }
       }
     }
-    EXPECT_NEAR(solidVolume, cutter == Cutter::ClosedSurface ? 64. : 48., 1e-5);
+    const double expectedVolume =
+        circular ? 64. - 4. * pi : cutter == Cutter::ClosedSurface ? 64. : 48.;
+    EXPECT_NEAR(solidVolume, expectedVolume, circular ? .09 : 1e-5);
     EXPECT_NEAR(surfaceArea, 4., 1e-5);
+  }
+}
+
+TEST(IfcFaceBasedSurface, FailedBooleanDoesNotReplaceDrawableSurfaceDiagnostics) {
+  for (const bool partiallyInvalid : {false, true}) {
+    SCOPED_TRACE(partiallyInvalid);
+    StepBuilder step;
+    const auto planar = surfaceFace(step, {{0, 0, 0}, {4, 0, 0}, {0, 2, 0}});
+    std::vector<std::string> faces{planar};
+    std::string nonplanar;
+    if (partiallyInvalid) {
+      nonplanar = surfaceFace(step, {{4, 0, 0}, {0, 0, 0}, {0, 0, 1}, {4, 1, 1}});
+      faces.push_back(nonplanar);
+    }
+    const auto set =
+        step.add("IFCCONNECTEDFACESET((" + step.refs(faces) + "))");
+    const auto surface = step.add("IFCFACEBASEDSURFACEMODEL((" + set + "))");
+    const auto direction = step.add("IFCDIRECTION((0.,0.,1.))");
+    const auto profile = step.add("IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.)");
+    const auto solid = step.add("IFCEXTRUDEDAREASOLID(" + profile + ",$," +
+                                direction + ",2.)");
+    const auto boolean = step.add("IFCBOOLEANRESULT(.DIFFERENCE.," + surface +
+                                  "," + solid + ")");
+    const auto booleanRep = step.add("IFCSHAPEREPRESENTATION($,'Body','CSG',(" +
+                                     boolean + "))");
+    const auto booleanShape =
+        step.add("IFCPRODUCTDEFINITIONSHAPE($,$,(" + booleanRep + "))");
+    // Its lower STEP ID makes the invalid Boolean occurrence import before
+    // the product that lawfully reuses the same drawable surface item.
+    step.add("IFCBUILDINGELEMENTPROXY('invalid-boolean',$,$,$,$,$," +
+             booleanShape + ",$,$)");
+    const auto model =
+        LoadFromStep(fixture(step.definitions, surface, "'Body','SurfaceModel'"));
+
+    EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Partial);
+    EXPECT_EQ(model.importReport.importedProductCount, 1u);
+    EXPECT_EQ(model.importReport.skippedProductCount, 1u);
+    EXPECT_EQ(model.importReport.partialProductCount, partiallyInvalid ? 1u : 0u);
+    ASSERT_EQ(model.elements.size(), 1u);
+    EXPECT_EQ(model.elements.front().guid, "brep-profile");
+    EXPECT_EQ(model.indices.size(), 3u);
+    const auto &diagnostics = model.importReport.diagnostics;
+    ASSERT_EQ(diagnostics.size(), partiallyInvalid ? 2u : 1u);
+    const auto &booleanDiagnostic = diagnostics.front();
+    EXPECT_EQ(booleanDiagnostic.productGuid, "invalid-boolean");
+    EXPECT_EQ(booleanDiagnostic.entityId, std::stoul(boolean.substr(1)));
+    EXPECT_NE(booleanDiagnostic.reason.find("solid operand"), std::string::npos);
+    if (partiallyInvalid) {
+      const auto &surfaceDiagnostic = diagnostics.back();
+      EXPECT_EQ(surfaceDiagnostic.productGuid, "brep-profile");
+      EXPECT_EQ(surfaceDiagnostic.entityId, std::stoul(surface.substr(1)));
+      EXPECT_NE(surfaceDiagnostic.reason.find("Face " + nonplanar), std::string::npos);
+      EXPECT_EQ(surfaceDiagnostic.reason.find("solid operand"), std::string::npos);
+    }
   }
 }
 
