@@ -1705,15 +1705,6 @@ util::SiteMapSelection SelectMapLocation(const FederationDocument& document, uti
   return {.eastNorthMetres = en};
 }
 
-bool InsideTerrainCrop(const geometry::TerrainGridView& grid, double easting, double northing) {
-  const auto& a = grid.pixelCenterTransform;
-  const auto determinant = a[1] * a[5] - a[2] * a[4];
-  const double e = easting - a[0], n = northing - a[3];
-  const double column = (a[5] * e - a[2] * n) / determinant;
-  const double row = (a[1] * n - a[4] * e) / determinant;
-  return column >= 0 && column <= grid.width - 1.0 && row >= 0 && row <= grid.height - 1.0;
-}
-
 ui::IfcSiteMapPickUi ReadSiteMapSelection(const FederationDocument& document, const util::SiteMapSelection& selected) {
   const auto& site = *document.workspace.site;
   const auto& en = selected.eastNorthMetres;
@@ -1752,16 +1743,16 @@ ui::IfcSiteMapPickUi ReadSiteMapSelection(const FederationDocument& document, co
     const auto& layer = site.layers[index];
     const auto& raster = document.terrainRasters[index];
     if (!raster || !layer.terrain || !layer.terrain->visible) return false;
-    const auto grid = raster->grid();
     const double e = en[0] / layer.metresPerUnit, n = en[1] / layer.metresPerUnit;
-    if (const auto sample = geometry::SampleTerrainElevation(grid, e, n)) {
-      const auto project = glm::make_mat4(layer.projectFromSource.data()) * glm::dvec4{e, n, *sample, 1.0};
+    const auto sample = geometry::QueryTerrainElevation(raster->grid(), e, n);
+    if (sample.coverage == geometry::TerrainElevationCoverage::Covered) {
+      const auto project = glm::make_mat4(layer.projectFromSource.data()) * glm::dvec4{e, n, sample.elevation, 1.0};
       result.projectMetres = SitePointFrom(glm::dvec3(project));
       result.elevationMetres = util::SiteCoordinates(site.frame, *result.projectMetres)[2];
       result.elevationQualified = HasQualifiedTerrainHeight(site.frame, layer);
       result.terrainLayerName = layer.name;
     } else {
-      insideTerrain |= InsideTerrainCrop(grid, e, n);
+      insideTerrain |= sample.coverage == geometry::TerrainElevationCoverage::NoData;
     }
     return true;
   };

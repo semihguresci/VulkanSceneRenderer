@@ -48,6 +48,13 @@ struct TerrainSightline {
   std::optional<double> firstMissingParameter;
 };
 
+enum class TerrainElevationCoverage { Outside, NoData, Covered };
+
+struct TerrainElevationSample {
+  TerrainElevationCoverage coverage{TerrainElevationCoverage::Outside};
+  double elevation{}; // Valid when coverage is Covered.
+};
+
 // The supplied affine maps raw (easting, northing, elevation) to rebased
 // project Y-up metres. It accounts for both horizontal and vertical units.
 [[nodiscard]] TerrainSurface BuildTerrainSurface(const TerrainGridView& grid,
@@ -55,7 +62,11 @@ struct TerrainSightline {
 
 // Exact valid sample centres return the measured value. Elsewhere, evaluate
 // the original centre-to-centre triangles in complete four-sample cells.
-// No interpolation crosses a NoData cell, and no sampling extrapolates.
+// Coverage distinguishes unavailable heights inside the crop from positions
+// outside the sample-centre bounds. No sampling extrapolates.
+[[nodiscard]] TerrainElevationSample QueryTerrainElevation(const TerrainGridView& grid,
+    double easting, double northing);
+
 [[nodiscard]] std::optional<double> SampleTerrainElevation(const TerrainGridView& grid,
     double easting, double northing);
 
