@@ -536,6 +536,38 @@ struct ArchiveMediaGap {
   video::CameraSessionFrameRef previous, next;
 };
 
+TEST(CameraSessionReader, MapsSharedGapsOntoTheIndependentTimeline) {
+  const auto* path = std::getenv("CONTAINER_CAMERA_SESSION_TEST_ARCHIVE");
+  if (!path || !*path) GTEST_SKIP() << "Set CONTAINER_CAMERA_SESSION_TEST_ARCHIVE to a finalized camera recording.";
+  const video::CameraSessionReader catalog(std::filesystem::u8path(path));
+  ASSERT_FALSE(catalog.tracks().empty());
+  const auto& track = catalog.tracks().front();
+  if (!track.firstSessionNs || !track.endSessionNs || !track.mediaEndNs)
+    GTEST_SKIP() << "The first track needs both timeline mappings.";
+  EXPECT_EQ(catalog.mediaTimeForSession(0, *track.endSessionNs), track.mediaEndNs);
+
+  std::size_t gaps{};
+  for (std::size_t i = 1; i < track.frameCount; ++i) {
+    const auto previous = catalog.frame(0, i - 1), next = catalog.frame(0, i);
+    if (!previous || !next || !previous->sessionEndNs || !next->sessionNs ||
+        !previous->mediaEndNs || !next->mediaNs || *previous->sessionEndNs >= *next->sessionNs) continue;
+    ++gaps;
+    const auto sessionCursor = std::midpoint(*previous->sessionEndNs, *next->sessionNs);
+    ASSERT_EQ(catalog.at(0, sessionCursor).status, video::CameraTimelineStatus::Gap);
+    const auto mapped = catalog.mediaTimeForSession(0, sessionCursor);
+    ASSERT_TRUE(mapped);
+    if (*previous->mediaEndNs < *next->mediaNs) {
+      EXPECT_EQ(catalog.mediaTimeForSession(0, *previous->sessionEndNs), previous->mediaEndNs);
+      EXPECT_GE(*mapped, *previous->mediaEndNs);
+      EXPECT_LT(*mapped, *next->mediaNs);
+      EXPECT_EQ(catalog.atMedia(0, *mapped).status, video::CameraTimelineStatus::Gap);
+    } else {
+      EXPECT_EQ(mapped, next->mediaNs);
+    }
+  }
+  if (gaps == 0) GTEST_SKIP() << "The first track needs a gap between adjacent mapped samples.";
+}
+
 std::optional<ArchiveMediaGap> firstArchiveMediaGap(const video::CameraSessionReader& catalog) {
   for (std::size_t i = 1; i < catalog.tracks().front().frameCount; ++i) {
     const auto previous = catalog.frame(0, i - 1);

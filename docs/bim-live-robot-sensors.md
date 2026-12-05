@@ -175,6 +175,9 @@ tile uses the media timeline of its playable segments. In a gap, **Previous
 frame** and **Next frame** select the frames immediately before and after the
 gap. **Follow session** uses the authored session clock and preserves gaps,
 late starts, and unsynchronized tracks.
+Turning it off converts the shared cursor to the tile's independent media
+time. A gap that was compressed in the recording resumes at the next mapped
+frame. A track that has ended stays at its end until you seek or play it.
 Use the shared **Session timeline** to scrub, play, or seek all following
 archive tiles. A linked live tile keeps presenting its newest frame and
 reports skew against the timeline when its robot/camera identity and ROS or

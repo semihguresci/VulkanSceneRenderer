@@ -234,15 +234,9 @@ class CameraArchivePlayback::Impl {
     const auto end = *frame.mediaEndNs;
     if (const auto time = state_.requestedMediaNs; time && *time >= start && *time < end)
       return time;
-    const auto time = state_.requestedSessionNs;
-    if (!time || !frame.sessionNs || !frame.sessionEndNs || *time < *frame.sessionNs || *time >= *frame.sessionEndNs)
-      return start;
-    // Map the relative position within the frame's half-open session interval.
-    const auto sessionOffset = static_cast<uint64_t>(*time) - static_cast<uint64_t>(*frame.sessionNs);
-    const auto sessionDuration = static_cast<uint64_t>(*frame.sessionEndNs) - static_cast<uint64_t>(*frame.sessionNs);
-    const auto mediaDuration = end - start;
-    const auto offset = static_cast<long double>(sessionOffset) * mediaDuration / sessionDuration;
-    return offset >= static_cast<long double>(mediaDuration) ? end - 1 : start + static_cast<int64_t>(offset);
+    if (const auto time = state_.requestedSessionNs)
+      return frame.mediaTimeAtSession(*time).value_or(start);
+    return start;
   }
 
   void advanceRevision(bool interrupt) {

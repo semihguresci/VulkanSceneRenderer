@@ -1091,10 +1091,8 @@ struct RendererFrontend::LiveCamerasState {
       if (!tile->evidenceOnly && tile->archive && catalog->tracks()[tile->index].firstSessionNs) {
         tile->follow = request.enabled;
         tile->lastFollow.reset();
-        if (!tile->follow) {
-          const auto state = tile->archive->snapshot();
-          tile->archive->seekMedia(state.index && state.index->mediaNs ? *state.index->mediaNs : 0);
-        }
+        if (!tile->follow)
+          tile->archive->seekMedia(catalog->mediaTimeForSession(tile->index, group.cursor).value_or(0));
       }
       return;
     }
