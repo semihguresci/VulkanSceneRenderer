@@ -6,6 +6,7 @@
 #include "Container/renderer/deferred/DeferredRasterDebugOverlayRecorder.h"
 #include "Container/renderer/effects/ScreenReflectionPass.h"
 #include "Container/renderer/forward/ForwardRasterPipelineBridge.h"
+#include "Container/renderer/lighting/DdgiDeviceSupport.h"
 #include "Container/renderer/lighting/LightPushConstants.h"
 #include "Container/utility/FileLoader.h"
 #include "Container/utility/Logger.h"
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <format>
 #include <stdexcept>
 #include <vector>
 
@@ -1032,6 +1034,13 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
     if (deviceProperties.limits.maxColorAttachments < colorCount)
       throw std::runtime_error("device supports fewer than five color attachments");
 
+    const bool ddgi = descriptorLayouts.ddgiRead != VK_NULL_HANDLE;
+    const auto fragmentResources = rasterLightingResourceCounts(ddgi).fragmentResources(colorCount);
+    if (deviceProperties.limits.maxPerStageResources < fragmentResources)
+      throw std::runtime_error(std::format(
+          "Forward screen reflections require maxPerStageResources >= {} (device reports {})",
+          fragmentResources, deviceProperties.limits.maxPerStageResources));
+
     for (const VkFormat format : kForwardScreenReflectionInputFormats) {
       VkImageFormatProperties properties{};
       if (vkGetPhysicalDeviceImageFormatProperties(
@@ -1051,7 +1060,6 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
     reflectionBlend.attachmentCount = colorCount;
     reflectionBlend.pAttachments = reflectionColor.data();
 
-    const bool ddgi = descriptorLayouts.ddgiRead != VK_NULL_HANDLE;
     const auto registerReflectionVariants = [&](VkPipelineLayout layout, const char* fragment,
                                                 std::array<ForwardRasterPipelineId, 3> ids) {
       const std::array stages{makeStage(forwardOpaqueVert, VK_SHADER_STAGE_VERTEX_BIT),

@@ -18,6 +18,26 @@ struct DdgiDeviceSupport {
   std::string failure;
 };
 
+struct RasterLightingResourceCounts {
+  uint32_t sampledImages;
+  uint32_t uniformBuffers;
+  uint32_t storageResources;
+
+  [[nodiscard]] constexpr uint32_t fragmentResources(uint32_t colorAttachmentCount) const {
+    return sampledImages + uniformBuffers + storageResources + colorAttachmentCount;
+  }
+};
+
+[[nodiscard]] constexpr RasterLightingResourceCounts rasterLightingResourceCounts(bool ddgiRead) {
+  // The fragment layouts combine scene, light and frame lighting. Forward
+  // uses seven storage buffers and one OIT storage image. Tiled lighting uses
+  // eight storage buffers. Both reach the same total storage resource count.
+  constexpr RasterLightingResourceCounts base{gpu::kMaterialTextureDescriptorCapacity + 3 + 21, 9, 8};
+  if (ddgiRead)
+    return {base.sampledImages + 2, base.uniformBuffers + 1, base.storageResources + 2};
+  return base;
+}
+
 namespace ddgi_detail {
 
 struct DescriptorRequirement {
@@ -62,13 +82,11 @@ struct DescriptorRequirement {
     VkFormatFeatureFlags irradianceFeatures, VkFormatFeatureFlags visibilityFeatures) {
   using ddgi_detail::DescriptorRequirement;
 
-  // The fragment read layouts combine scene, light, frame-lighting and DDGI.
-  // Transparent rendering adds an OIT storage image. The tiled path has one
-  // additional storage buffer instead. Both include one color attachment.
-  constexpr uint32_t sampledImages = gpu::kMaterialTextureDescriptorCapacity + 3 + 21 + 2;
-  constexpr uint32_t uniformBuffers = 10;
-  constexpr uint32_t storageBuffers = 10;
-  constexpr uint32_t fragmentResources = sampledImages + uniformBuffers + storageBuffers + 1;
+  constexpr auto readResources = rasterLightingResourceCounts(true);
+  constexpr uint32_t sampledImages = readResources.sampledImages;
+  constexpr uint32_t uniformBuffers = readResources.uniformBuffers;
+  constexpr uint32_t storageBuffers = readResources.storageResources;
+  constexpr uint32_t fragmentResources = readResources.fragmentResources(1);
   constexpr uint32_t minimumSamplers = material::kReservedMaterialPipelineSamplers + 1;
   const std::array readLimits{
       DescriptorRequirement{"maxBoundDescriptorSets", limits.maxBoundDescriptorSets, 5},
