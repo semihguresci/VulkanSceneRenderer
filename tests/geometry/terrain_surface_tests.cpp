@@ -107,6 +107,24 @@ TEST(TerrainSurfaceTests, SamplesAnalyticRampAtLargeProjectedCoordinatesAndTileE
   EXPECT_FALSE(SampleTerrainElevation(ramp.view(), outside.x, outside.y));
 }
 
+TEST(TerrainSurfaceTests, DistinguishesMaskedRotatedCropEdgeFromOutsideCoverage) {
+  Ramp ramp;
+  ramp.affine = {64131.15, 0.5, 0.1, 63317.21, 0.2, -0.4};
+  ramp.mask[ramp.index(0, 1)] = 0;
+
+  const auto view = ramp.view();
+  const auto maskedEdge = QueryTerrainElevation(view, 64131.25, 63316.81);
+  EXPECT_EQ(maskedEdge.coverage, TerrainElevationCoverage::NoData);
+  EXPECT_FALSE(SampleTerrainElevation(view, 64131.25, 63316.81));
+
+  const auto outside = QueryTerrainElevation(view, 64131.20, 63316.79);
+  EXPECT_EQ(outside.coverage, TerrainElevationCoverage::Outside);
+
+  const auto interior = QueryTerrainElevation(view, 64132.45, 63316.41);
+  EXPECT_EQ(interior.coverage, TerrainElevationCoverage::Covered);
+  EXPECT_DOUBLE_EQ(interior.elevation, Ramp::expected(2, 3));
+}
+
 TEST(TerrainSurfaceTests, SamplingAndPickingNeverInterpolateAcrossNoData) {
   Ramp ramp;
   ramp.mask[ramp.index(7, 10)] = 0;

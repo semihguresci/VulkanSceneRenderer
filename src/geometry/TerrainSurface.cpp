@@ -539,18 +539,21 @@ TerrainSurface BuildTerrainSurface(const TerrainGridView& view,
   return std::move(mesh.surface);
 }
 
-std::optional<double> SampleTerrainElevation(const TerrainGridView& view, double easting, double northing) {
+TerrainElevationSample QueryTerrainElevation(const TerrainGridView& view, double easting, double northing) {
+  using Coverage = TerrainElevationCoverage;
   const Grid grid(view);
   const glm::dvec2 coordinate{easting, northing};
-  if (!finite(coordinate)) return std::nullopt;
+  if (!finite(coordinate)) return {};
   const auto position = grid.snap(grid.pixel(coordinate), coordinate);
   if (!finite(position) || position.x < 0.0 || position.y < 0.0 ||
       position.x > view.width - 1u || position.y > view.height - 1u)
-    return std::nullopt;
+    return {};
   const auto baseColumn = static_cast<uint32_t>(position.x);
   const auto baseRow = static_cast<uint32_t>(position.y);
   if (position.x == baseColumn && position.y == baseRow)
-    return grid.valid(baseColumn, baseRow) ? std::optional{grid.height(baseColumn, baseRow)} : std::nullopt;
+    return grid.valid(baseColumn, baseRow)
+        ? TerrainElevationSample{Coverage::Covered, grid.height(baseColumn, baseRow)}
+        : TerrainElevationSample{Coverage::NoData};
 
   for (const auto row : incidentCells(position.y, view.height)) {
     for (const auto column : incidentCells(position.x, view.width)) {
@@ -558,10 +561,15 @@ std::optional<double> SampleTerrainElevation(const TerrainGridView& view, double
       const auto face = planes(grid, column, row);
       const auto local = position - glm::dvec2(column, row);
       const auto height = evaluatePlane(face.a, local.y <= local.x ? face.firstSlope : face.secondSlope, local);
-      if (std::isfinite(height)) return height;
+      if (std::isfinite(height)) return {Coverage::Covered, height};
     }
   }
-  return std::nullopt;
+  return {Coverage::NoData};
+}
+
+std::optional<double> SampleTerrainElevation(const TerrainGridView& view, double easting, double northing) {
+  const auto sample = QueryTerrainElevation(view, easting, northing);
+  return sample.coverage == TerrainElevationCoverage::Covered ? std::optional{sample.elevation} : std::nullopt;
 }
 
 std::optional<TerrainSurfaceHit> PickTerrainSurface(const TerrainGridView& view,

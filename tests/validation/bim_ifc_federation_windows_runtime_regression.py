@@ -20,6 +20,7 @@ import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
 from shutil import copyfile
+from struct import pack
 from tempfile import mkdtemp
 
 from keyboard_review_windows_runtime_regression import compile_copy, replace_once
@@ -2468,6 +2469,56 @@ def check_map_location(pick, east_north, layer_key='', feature_key='', tolerance
                for actual, expected in zip(selected['eastNorthMetres'], east_north, strict=True)), pick
 
 
+def exercise_site_map_rotated_nodata(probe, work, expected_revision, validation_layer):
+    work.mkdir(parents=True)
+    terrain = work / 'rotated-nodata-edge.tif'
+    original = (TERRAIN_FIXTURES / 'point-rotated.tif').read_bytes()
+    # Keep the real tiled BigTIFF and its NoData sample at source column 16, row 7.
+    # Rotating and shearing the grid puts that sample exactly on the crop's first column.
+    old_transform = pack('>16d', 0, 2, 0, 450000, -2, 0, 0, 5410000, 0, 0, 0, 0, 0, 0, 0, 1)
+    new_transform = pack('>16d', .5, .1, 0, 64122.55, .2, -.4, 0, 63316.41, 0, 0, 0, 0, 0, 0, 0, 1)
+    assert original.count(old_transform) == 1, 'Expected exactly one ModelTransformation in the terrain fixture'
+    terrain.write_bytes(original.replace(old_transform, new_transform))
+
+    frame = {**SITE_FRAME, 'verticalReference': 'EPSG:5783', 'originMetres': [64131, 63317, 25]}
+    crop = {'role': 'ground', 'window': [16, 6, 8, 8]}
+    registration = {'horizontalReference': '', 'verticalReference': '', 'axisOrder': 'ENH', 'metresPerUnit': 1}
+    probes = {
+        'edgeNoData': (64131.25, 63316.81),       # Crop sample (0, 1), NoData.
+        'outside': (64131.20, 63316.79),          # Crop sample (-0.1, 1), beyond the first column.
+        'validInterior': (64132.45, 63316.41),    # Crop sample (2, 3), elevation 36.25 m.
+    }
+    env, flags = editor_settings(work)
+    if validation_layer:
+        env['VK_LAYER_PATH'] = str(validation_layer.resolve(strict=True))
+    with running_editor(probe, work / 'editor', (env, flags), expected_revision) as editor:
+        wait_operation(editor, 'set-site-frame', **frame)
+        registered = wait_operation(editor, 'add-site-layer', **registration, name='Rotated ground DTM',
+                                    path=str(terrain), terrain=crop)
+        layer, = registered['site']['layers']
+        row = terrain_row(registered, layer['key'])
+        assert row['status'] == 'Loaded' and (row['totalSamples'], row['validSamples']) == (64, 63), row
+        assert visible_terrain(registered) == {layer['key']}, registered['terrainObjects']
+        picks = {label: locate_site_map(editor, coords) for label, coords in probes.items()}
+
+    result = {'build': registered['build'], 'terrain': str(terrain), 'crop': crop, 'requested': probes,
+              'validationLog': str(editor.log), 'picks': picks}
+    report = work / 'results.json'
+    report.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+    for label, coords in probes.items():
+        check_map_location(picks[label], coords, tolerance=0)
+    for label in ('edgeNoData', 'outside'):
+        pick = picks[label]
+        assert pick['elevationMetres'] is None and not pick['elevationQualified'], pick
+    assert picks['outside']['terrainStatus'] == 'Outside terrain coverage', picks['outside']
+    valid = picks['validInterior']
+    assert valid['terrainStatus'] == 'Elevation available' and valid['elevationQualified'], valid
+    close_number(valid['elevationMetres'], 36.25)
+    assert picks['edgeNoData']['terrainStatus'] == 'Elevation NoData', (
+        f'The masked rotated raster edge was classified as {picks["edgeNoData"]["terrainStatus"]}. See {report}')
+    print(f'Verified rotated Site Map NoData edge, outside and valid interior controls. Evidence {report}', flush=True)
+
+
 def exercise_site_review(probe, work, expected_revision):
     bundle = work / 'original'
     bundle.mkdir(parents=True)
@@ -3904,7 +3955,7 @@ def main():
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--probe-exe', type=Path)
     parser.add_argument('--expected-revision')
-    parser.add_argument('--validation-layer-dir', type=Path, help='Pin validation layers for the terrain clip replay')
+    parser.add_argument('--validation-layer-dir', type=Path, help='Pin validation layers for the focused terrain replays')
     workflow = parser.add_mutually_exclusive_group()
     workflow.add_argument('--site-only', action='store_true', help='Run only the site reference frame replay')
     workflow.add_argument('--site-review-only', action='store_true', help='Run the combined offline site review and relocation')
@@ -3917,6 +3968,8 @@ def main():
     workflow.add_argument('--survey-section-only', action='store_true', help='Run only registered observations in site sections')
     workflow.add_argument('--geology-only', action='store_true', help='Run only geology evidence in site sections')
     workflow.add_argument('--site-map-only', action='store_true', help='Run only the linked offline site map replay')
+    workflow.add_argument('--site-map-rotated-nodata-only', action='store_true',
+                          help='Run only the rotated NoData edge and outside Site Map picks')
     workflow.add_argument('--site-map-terrain-provenance-only', action='store_true',
                           help='Run only the linked overlapping DTM and DSM Site Map replay')
     workflow.add_argument('--site-map-budget-only', action='store_true',
@@ -3935,6 +3988,10 @@ def main():
     executable = executable.resolve(strict=True)
     if args.terrain_clip_only:
         exercise_terrain_clip(executable, work / 'terrain-clip', args.expected_revision, args.validation_layer_dir)
+        return
+    if args.site_map_rotated_nodata_only:
+        exercise_site_map_rotated_nodata(executable, work / 'site-map-rotated-nodata', args.expected_revision,
+                                         args.validation_layer_dir)
         return
     if args.coordination_survey_only:
         exercise_coordination_review(executable, work / 'coordination', args.expected_revision)
