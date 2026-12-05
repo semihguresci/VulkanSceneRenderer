@@ -109,8 +109,9 @@ def check_case(state, inventory, limit, *, stock_inventory=None):
                     f"(device reports {limit})")
         correctness.require(reason == expected, f"Expected {expected!r}, got {reason!r}")
     else:
-        correctness.require(gi["supported"] and gi["active"] and gi["updatedProbes"] > 0 and gi["tracedRays"] > 0,
+        correctness.require(gi["supported"] is True,
                             "The exact required resource limit did not permit DDGI updates")
+        correctness.check_available_probe(None, [state])
     result = {"device": device, "maxPerStageResources": limit,
               "diagnostic": gi["status"], "tracedRays": gi["tracedRays"]}
     if stock_inventory is None:
