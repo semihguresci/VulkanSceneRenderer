@@ -1,6 +1,7 @@
 """Exercise Vulkan DLSS Super Resolution and its native fallback through the viewer."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import subprocess
 import numpy as np
 from PIL import Image
 
+from bim_floor_plan_runtime_regression import check_floor_plan_recording
 from fsr_upscaling_runtime_regression import sequence
 from gltf_extended_materials_runtime_regression import validation_log_error
 
@@ -18,6 +20,11 @@ ROOT = Path(__file__).resolve().parents[2]
 EXTENT = (640, 360)
 RESIZED = (720, 400)
 GLASS_EXTENT = (1280, 720)
+BIM_EXTENT = (640, 480)
+BIM_FLOOR_PLAN_STAGES = {1: False, 5: True, 41: False, 73: True, 105: False, 137: True}
+BIM_FLOOR_PLAN_SAMPLES = (4, 5, 8, 9, 12, 40, 41, 42, 72, 73, 74, 80, 104, 105, 106,
+                          136, 137, 138, 144, 168, 169, 176)
+DEFAULT_SCENE_ARGS = ("--environment-intensity", ".35", "--directional-intensity", "3", "--exposure", ".5")
 
 
 def check_mode(state, requested, effective, extent):
@@ -34,6 +41,84 @@ def check_mode(state, requested, effective, extent):
             assert dlss["status"], dlss
 
 
+def check_bim_floor_plan_history(capture, report):
+    model = ROOT / "tests/fixtures/bim/opaque-floor-plan-wall.ifc"
+    report["fixture"] = {"path": str(model), "sha256": hashlib.sha256(model.read_bytes()).hexdigest()}
+    style = {"elevation": "source-elevation", "depthTest": True, "color": [1., .015, .8],
+             "opacity": 1., "lineWidth": 3.}
+    scene_args = ("--camera-fov", "41", "--camera-position", "8", "9", "11",
+                  "--camera-target", "1", "1.7", "0", "--tone-map", "neutral",
+                  "--exposure", "1", "--directional-intensity", "3")
+    runs = {}
+    for label, toggle in (("plan", True), ("always-off", False)):
+        events = {frame: {"frame": frame, "bimFloorPlan": dict(style, enabled=toggle and enabled)}
+                  for frame, enabled in BIM_FLOOR_PLAN_STAGES.items()}
+        events[1]["bimAnnotations"] = {"issuePin": [-1.8, 2.45, -.25]}
+        events[9] = {"frame": 9, "technique": "forward-raster"}
+        events[169] = {"frame": 169, "technique": "deferred-raster"}
+        config = {"schemaVersion": 1, "frames": BIM_FLOOR_PLAN_SAMPLES[-1],
+                  "sampleFrames": BIM_FLOOR_PLAN_SAMPLES,
+                  "events": [events[frame] for frame in sorted(events)]}
+        runs[label] = capture(label, "quality", config, extent=BIM_EXTENT, model_path=model, scene_args=scene_args)
+
+    states, images = runs["plan"]
+    off_states, off_images = runs["always-off"]
+    report["revision"] = states[4]["build"]["revision"]
+    measurements = report["floorPlanInk"] = {}
+    matrix = states[4]["camera"]["unjitteredViewProjColumns"]
+
+    def line_signal(image):
+        # The fixed source-elevation strip occupies (422, 290)–(451, 302) at display resolution.
+        red, green, blue = np.moveaxis(image[283:309, 415:459].astype(np.int16), 2, 0)
+        return np.minimum(red, blue) - green
+
+    for frame in BIM_FLOOR_PLAN_SAMPLES:
+        technique = "forward-raster" if 9 <= frame < 169 else "deferred-raster"
+        stage = max(start for start in BIM_FLOOR_PLAN_STAGES if start <= frame)
+        enabled = BIM_FLOOR_PLAN_STAGES[stage]
+        for label, state, expected in (("plan", states[frame], enabled), ("always-off", off_states[frame], False)):
+            image = report["captures"][label]["frames"][frame]["image"]
+            metadata = json.loads(Path(f"{image}.capture.json").read_bytes())
+            check_mode(state, "quality", "quality", BIM_EXTENT)
+            assert state["technique"] == technique and metadata["displayMode"] == 0, (label, frame, metadata)
+            assert (metadata["source"], metadata["includesUi"]) == ("viewport", False), metadata
+            assert metadata["build"] == state["build"] and state["build"]["revision"] == report["revision"]
+            assert Path(state["scene"]["auxiliary"]).resolve() == model, state["scene"]
+            active = {item["name"] for item in state["passes"] if item["active"]}
+            assert state["msaaSamples"] == 1 and not state["taa"]["enabled"] and state["validationEnabled"], image
+            assert not ({"OitClear", "OitResolve"} & active), (image, active)
+            plan = state["bim"]["floorPlan"]
+            assert state["bim"]["modelFormat"] == "ifc" and plan["pipelineReady"], (image, plan)
+            assert plan["requested"] == plan["enabled"] == expected and plan["drawCount"] > 0, (image, plan)
+            assert plan["elevation"] == style["elevation"] and plan["depthTest"], (image, plan)
+            route = "scene-color" if expected else "none"
+            check_floor_plan_recording({"image": image, "metadata": metadata, "state": state}, route)
+            assert state["camera"]["unjitteredViewProjColumns"] == matrix, image
+        assert states[frame]["camera"]["jitterUv"] == off_states[frame]["camera"]["jitterUv"], frame
+
+        delta = line_signal(images[frame]) - line_signal(off_images[frame])
+        pin_counts = {}
+        for label, image in (("plan", images[frame]), ("always-off", off_images[frame])):
+            red, green, blue = np.moveaxis(image[168:193, 219:244].astype(np.int16), 2, 0)
+            pin_counts[label] = int(np.count_nonzero(blue - np.maximum(red, green) > 20))
+            assert pin_counts[label] >= 100, (label, frame, "Persistent issue pin missing")
+        measurements[frame] = {"technique": technique, "enabled": enabled, "pinPixels": pin_counts,
+                               "visiblePixels": int(np.count_nonzero(delta > 20)), "peak": int(delta.max()),
+                               "positiveSum": int(np.maximum(delta, 0).sum()), "epoch": states[frame]["taa"]["epoch"]}
+
+    for frame in (9, 12, 40, 80, 104, 144, 168, 169, 176):
+        assert measurements[frame]["visiblePixels"] > 35, (frame, "Expected visible plan", measurements[frame])
+    for frame, settled in ((9, 12), (169, 176)):
+        assert measurements[frame]["positiveSum"] >= .8 * measurements[settled]["positiveSum"], (
+            frame, "Engine switch lost first-frame plan contrast", measurements[frame], measurements[settled])
+    for frame in (41, 42, 105, 106):
+        assert measurements[frame]["visiblePixels"] <= 2, (frame, "Disabled plan left stale pixels", measurements[frame])
+    for frame, settled in ((73, 80), (137, 144)):
+        minimum = .8 * min(measurements[9]["positiveSum"], measurements[settled]["positiveSum"])
+        assert measurements[frame]["positiveSum"] >= minimum and measurements[frame]["visiblePixels"] > 35, (
+            frame, "Re-enabled plan lost first-frame contrast", measurements[frame], minimum)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path, required=True)
@@ -41,22 +126,29 @@ def main():
     parser.add_argument("--model", type=Path, default=ROOT / "models/validation/taa_scene.gltf")
     parser.add_argument("--expect-unavailable", action="store_true", help="Require bit-identical native fallback")
     parser.add_argument("--expect-fsr", action="store_true", help="Require active FSR during the backend switch")
+    parser.add_argument("--bim-floor-plan-history-only", action="store_true",
+                        help="Check first-frame floor-plan visibility and ghosting with active DLSS Quality")
     args = parser.parse_args()
+    if args.bim_floor_plan_history_only and args.expect_unavailable:
+        parser.error("--bim-floor-plan-history-only requires active DLSS")
     renderer, output, model = (path.resolve() for path in (args.renderer, args.output, args.model))
     output.mkdir(parents=True, exist_ok=False)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
     env = dict(os.environ, VK_LAYER_SETTINGS_PATH=str(output))
+    if args.bim_floor_plan_history_only:
+        env.update(VK_LOADER_DEBUG="layer", VK_LOADER_LAYERS_DISABLE="~implicit~")
     captures = {}
 
-    def capture(label, mode, config, *, technique="deferred-raster", extent=EXTENT):
+    def capture(label, mode, config, *, technique="deferred-raster", extent=EXTENT, model_path=model,
+                scene_args=DEFAULT_SCENE_ARGS):
         sequence_path = output / f"{label}.sequence.json"
         sequence_path.write_text(json.dumps(config), encoding="utf-8")
         image = output / f"{label}.png"
         command = [str(renderer), "--hidden", "--validation", "--no-ui", "--screenshot-viewport", "--no-taa",
-                   "--msaa", "1", "--width", str(extent[0]), "--height", str(extent[1]), "--model", str(model),
+                   "--msaa", "1", "--width", str(extent[0]), "--height", str(extent[1]), "--model", str(model_path),
                    "--import-scale", "1", "--display-mode", "lit", "--render-technique", technique,
                    "--no-bloom", "--no-ddgi", "--no-ray-query", "--ray-shadows", "raster", "--sky", "plain",
-                   "--environment-intensity", ".35", "--directional-intensity", "3", "--exposure", ".5",
+                   *scene_args,
                    "--fixed-dt", ".016666667", "--capture-sequence", str(sequence_path), "--screenshot", str(image)]
         if mode is not None:
             command.extend(("--dlss", mode))
@@ -66,6 +158,8 @@ def main():
         log_text = log.read_text(encoding="utf-8", errors="replace")
         assert run.returncode == 0 and not validation_log_error(log_text), log
         assert "Undefined-Value-StorageImage-FormatMismatch-ImageView" not in log_text, log
+        if args.bim_floor_plan_history_only:
+            assert 'Insert instance layer "VK_LAYER_KHRONOS_validation"' in log_text, log
 
         states, images, frames = {}, {}, {}
         for frame in config["sampleFrames"]:
@@ -88,6 +182,15 @@ def main():
                            "command": command, "log": str(log)}
         print(f"{label}: {len(frames)} Vulkan-validation-clean captures", flush=True)
         return states, images
+
+    if args.bim_floor_plan_history_only:
+        report = {"passed": False, "captures": captures}
+        try:
+            check_bim_floor_plan_history(capture, report)
+            report["passed"] = True
+        finally:
+            (output / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        return
 
     motion = sequence(24, [1, 8, 13, 16, 18, 24], [{"frame": 12, "exposure": .8}, {"frame": 15, "reset": True}])
     motion["camera"] = [motion["camera"][0],

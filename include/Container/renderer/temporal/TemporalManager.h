@@ -152,6 +152,8 @@ private:
   bool historySceneLinear_{false};
   bool recordedDisplayOverlays_{false};
   bool historyDisplayOverlays_{false};
+  bool recordedSceneColorFloorPlan_{false};
+  bool historySceneColorFloorPlan_{false};
 };
 
 void registerTemporalPasses(RenderGraphBuilder& graph, RenderPassId predecessor,
