@@ -630,6 +630,7 @@ bool RayShadowManager::exchangeGeneration(RayShadowManager& other) noexcept {
 
 void RayShadowManager::prepare(VkExtent2D extent, uint32_t imageCount) {
   auto &p = *impl_;
+  p.admissionRetry.reset();
   if (!extent.width || !extent.height || !imageCount)
     throw std::invalid_argument("invalid ray shadow extent");
   // Caller has retired all frames before replacing images/descriptor pools.

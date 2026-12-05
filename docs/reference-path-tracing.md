@@ -25,7 +25,8 @@ one eighth of the GPU's largest device-local heap, up to 2 GiB.
 
 On devices without live budgets, automatic mode uses the GPU-sized startup
 cap. To select a fixed cap, edit **Ray surface budget (MiB)** and press Enter,
-or launch with `--ddgi-surface-memory-mb`. Presets also load a fixed cap.
+or launch with `--ddgi-surface-memory-mb`. Presets retain the chosen mode.
+Presets saved before adaptive mode use their fixed cap.
 Both reference engines and DDGI share this setting. Each buffer still has to
 fit the device's storage-buffer limit. [Belval district example](belval-district-map.md)
 
