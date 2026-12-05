@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <system_error>
 
 namespace container::util {
 
@@ -8,14 +9,19 @@ namespace container::util {
 // user-facing paths can retain their normal spelling.
 [[nodiscard]] inline std::filesystem::path nativeFilePath(const std::filesystem::path& path) {
 #ifdef _WIN32
+  constexpr auto legacyPathLimit = 260;
   auto preferred = path;
   preferred.make_preferred();
-  if (preferred.native().starts_with(L"\\\\?\\") || preferred.native().starts_with(L"\\\\.\\"))
+  if (preferred.empty() || (preferred.is_absolute() && preferred.native().size() < legacyPathLimit) ||
+      preferred.native().starts_with(L"\\\\?\\") || preferred.native().starts_with(L"\\\\.\\"))
     return preferred;
-  auto absolute = std::filesystem::absolute(preferred).lexically_normal();
+  std::error_code error;
+  auto absolute = std::filesystem::absolute(preferred, error);
+  if (error)
+    return preferred;
+  absolute = absolute.lexically_normal();
   absolute.make_preferred();
   const auto& text = absolute.native();
-  constexpr auto legacyPathLimit = 260;
   if (text.size() < legacyPathLimit)
     return preferred;
   // The extended namespace requires absolute paths and backslashes.
