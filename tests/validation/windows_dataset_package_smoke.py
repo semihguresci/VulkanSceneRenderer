@@ -579,8 +579,22 @@ def system_vulkan_loader():
     directory = ctypes.create_unicode_buffer(32768)
     require(0 < get_system_directory(directory, len(directory)) < len(directory),
             "Could not identify the Windows system directory")
-    loader = Path(directory.value) / "vulkan-1.dll"
-    require(loader.is_file(), f"Missing system Vulkan loader: {loader}")
+    system_directory = Path(directory.value)
+    if ctypes.sizeof(ctypes.c_void_p) == 4:
+        # Sysnative bypasses WOW64 file redirection for the x64 application under test.
+        system_directory = system_directory.parent / "Sysnative"
+    loader = system_directory / "vulkan-1.dll"
+    require(loader.is_file(), f"Missing x64 system Vulkan loader: {loader}")
+
+    invalid = f"Expected an x64 PE system Vulkan loader: {loader}"
+    amd64_machine = 0x8664
+    with loader.open("rb") as stream:
+        dos_header = stream.read(64)
+        require(len(dos_header) == 64 and dos_header.startswith(b"MZ"), invalid)
+        pe_offset, = struct.unpack_from("<I", dos_header, 0x3c)
+        require(pe_offset >= len(dos_header), invalid)
+        stream.seek(pe_offset)
+        require(stream.read(6) == struct.pack("<4sH", b"PE\0\0", amd64_machine), invalid)
     return loader
 
 
@@ -603,7 +617,8 @@ def system_loader_layout_failure_check(run, runtime, recipe):
     shutil.copytree(runtime / "spv_shaders", detached / "spv_shaders")
     copied_loader = detached / loader_name
     shutil.copyfile(system_loader, copied_loader)
-    require(fingerprint(copied_loader) == loader_fingerprint, "The detached Vulkan loader copy differs from System32")
+    require(fingerprint(copied_loader) == loader_fingerprint,
+            "The detached Vulkan loader copy differs from the native system loader")
 
     report = run.directory / "unexpected-vulkan-loader-diagnostics.json"
     result = diagnose(run, detached / "ContainerCapture.exe", recipe, run.directory / "unexpected Vulkan loader batch",
@@ -1393,13 +1408,14 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
             system_loader = system_vulkan_loader()
             modified_loader = fingerprint(system_loader)
             require(modified_loader["sha256"] != installed_loader["sha256"],
-                    "The test needs a genuine System32 loader different from the first package's bundled loader")
+                    "The test needs a native system loader different from the first package's bundled loader")
             require(app_loader.resolve(strict=True) == app_loader, "Refusing to replace a linked application loader")
             packaged_loader = work / "previous packaged vulkan-1.dll"
             shutil.copyfile(app_loader, packaged_loader)
             require(fingerprint(packaged_loader) == installed_loader, "The loader backup differs from the verified package")
             shutil.copyfile(system_loader, app_loader)
-            require(fingerprint(app_loader) == modified_loader, "The modified application loader differs from System32")
+            require(fingerprint(app_loader) == modified_loader,
+                    "The modified application loader differs from the native system loader")
             installed_before = file_snapshot(install)
             shortcuts_before = [(os.path.lexists(group), file_snapshot(group)) for group in groups]
             rejection_log = work / "modified-vulkan-loader-collision.log"
@@ -1414,7 +1430,7 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
             require(registry_rows(app_id) == registrations and registry_rows(other_app_id) == other_before
                     and [(os.path.lexists(group), file_snapshot(group)) for group in groups] == shortcuts_before,
                     "Rejected setup changed installer registrations or shortcuts")
-            require(fingerprint(system_loader) == modified_loader, "The System32 loader changed during verification")
+            require(fingerprint(system_loader) == modified_loader, "The native system loader changed during verification")
             # Move the user-supplied DLL aside within the scratch directory and restore the old package's loader.
             preserved_loader = work / "preserved modified vulkan-1.dll"
             require(app_loader.resolve(strict=True) == app_loader and not os.path.lexists(preserved_loader),
