@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 from tempfile import mkdtemp
+import time
 
 from camera_projects_windows_runtime_regression import archive_inventory, independent_time
 from camera_session_runtime_regression import FRONT_ID, LATE_ID, graceful_recording, index_frames, index_tracks, make_fixtures as recording_fixtures
@@ -41,6 +42,41 @@ inline int frame{};
 inline std::uint32_t selectedMeasurement{};
 }
 """
+
+SUPERSESSION_GATE = r'''
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+namespace inspection_evidence_supersession_test {
+void holdFirstRestore() {
+  const auto* directory = std::getenv("CONTAINER_TEST_EVIDENCE_RESTORE_GATE_DIR");
+  if (!directory || !*directory) return;
+  static std::atomic_flag claimed = ATOMIC_FLAG_INIT;
+  if (claimed.test_and_set()) return;
+  const std::filesystem::path root(directory);
+  {
+    std::ofstream out(root / "entered.tmp", std::ios::binary);
+    out << "{\"phase\":\"playback-restore\",\"threadId\":\"" << std::this_thread::get_id() << "\"}\n";
+  }
+  std::filesystem::rename(root / "entered.tmp", root / "entered.json");
+  // Only the copied native TU holds this one Restore worker. The test always
+  // releases it, and the deadline also bounds an interrupted test process.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  bool released = false;
+  while (!(released = std::filesystem::is_regular_file(root / "release")) &&
+         std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  {
+    std::ofstream out(root / "exited.tmp", std::ios::binary);
+    out << "{\"released\":" << (released ? "true" : "false") << "}\n";
+  }
+  std::filesystem::rename(root / "exited.tmp", root / "exited.json");
+}
+}
+'''
 
 INSPECTION_LAYOUT = r"""
     } else if (action_ == "inspection-layout" && frame_ == 0) {
@@ -316,7 +352,7 @@ def make_fixture(args, work):
     return Fixture(project, archive, digests, document, inspection, evidence, front, survey, gap)
 
 
-def build_inspection_probe(build, work):
+def build_inspection_probe(build, work, *, supersession=False):
     observation = work / "inspection_evidence_observation.h"
     observation.write_text(OBSERVATION, encoding="utf-8")
     common = work / "camera_workspace_common_observation.h"
@@ -371,10 +407,21 @@ def build_inspection_probe(build, work):
     body = replace_once(body, anchor, anchor + "\n  inspection_evidence_test::details(characteristicId, detail);")
     panel_code = prefix + "void GuiManager::drawReviewInspectionEvidence() {" + body + "void GuiManager::openReviewInspectionFileDialog(" + rest
     unit_target = "src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/"
-    return camera_probe(build, work, keyboard_probe=keyboard, gui_probe=gui, extra_sources=[
+    sources = [
         (host, source, unit_target + host.name + ".obj"),
         (panel, panel_code, unit_target + panel.name + ".obj"),
-    ])
+    ]
+    if supersession:
+        frontend = REPO / "src/renderer/core/RendererFrontendLiveCameras.cpp"
+        code = SUPERSESSION_GATE + frontend.read_text(encoding="utf-8")
+        code = replace_once(code, "      if (intent == Mode::Restore) {",
+                            "      if (intent == Mode::Restore) {\n"
+                            "        inspection_evidence_supersession_test::holdFirstRestore();")
+        sources.append((frontend, code,
+                        "src/CMakeFiles/VulkanSceneRenderer_renderer.dir/renderer/core/RendererFrontendLiveCameras.cpp.obj"))
+    probe = camera_probe(build, work, keyboard_probe=keyboard, gui_probe=gui, extra_sources=sources)
+    print(f"PROBE_LINKED {probe}", flush=True)
+    return probe
 
 
 class Reviewer(Workspace):
@@ -683,6 +730,140 @@ def exercise(args, probe, work, fixture):
             editor.process.wait(30)
 
 
+def exercise_supersession(args, probe, work, fixture):
+    from camera_project_switch_responsiveness_windows_runtime_regression import (
+        await_value, issue_keyboard, read_complete, receipt, snapshot,
+    )
+    from review_project_windows_runtime_regression import verify_validation
+
+    gate = work / "restore-gate"
+    gate.mkdir()
+    (work / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="ascii")
+    env = {**os.environ, "CONTAINER_TEST_EVIDENCE_RESTORE_GATE_DIR": str(gate),
+           "VK_LAYER_SETTINGS_PATH": str(work), "VK_LOADER_DEBUG": "layer", "VK_LOADER_LAYERS_DISABLE": "~implicit~"}
+    flags = ["--hidden", "--validation", "--width", "1920", "--height", "1640", "--msaa", "1",
+             "--no-taa", "--no-bloom", "--no-ddgi", "--no-ray-query", "--no-native-ray-cache",
+             "--render-technique", "deferred-raster", "--sky", "plain", "--asset-cache-dir", str(work / "cache"),
+             "--camera-position", *map(str, CAMERA), "--camera-target", "4", "1", "-2",
+             "--review-project", str(fixture.project), "--review-recovery-dir", str(work / "review-recovery")]
+    editor = CaptureEditor(probe, work / "editor", env, flags)
+    print(f"Supersession native PID: {editor.process.pid}; log: {editor.log}", flush=True)
+    reviewer = Reviewer(editor)
+    report = {"passed": False, "probeExecutable": str(probe), "failure": None, "postRelease": []}
+    error, response = None, None
+
+    def held():
+        require((gate / "entered.json").is_file() and not (gate / "exited.json").exists()
+                and not (gate / "release").exists(), "Evidence A's Restore worker was not still held")
+
+    def only_b(document):
+        player = document.get("cameraPlayer", {})
+        tiles = player.get("tiles", [])
+        require(not any(tile.get("evidenceOnly") and (tile["robotId"], tile["cameraId"]) != fixture.survey.camera
+                        for tile in tiles), "Superseded evidence A published a stale tile")
+        if len(tiles) != 1:
+            return None
+        tile = tiles[0]
+        expected = fixture.survey
+        if (not tile.get("evidenceOnly") or tile["id"] != player.get("pinnedTile") or not tile["visible"]
+                or tile["presentedSerial"] == 0):
+            return None
+        wanted = (*expected.camera, expected.indexed_id, expected.output_pts, expected.time_base,
+                  expected.time_ns, False)
+        actual = (tile["robotId"], tile["cameraId"], tile["frameId"], tile.get("outputPts"),
+                  tile.get("outputTimeBase"), tile.get("evidenceTimeNs"), tile.get("evidenceSessionTime"))
+        if actual != wanted:
+            return None
+        require(not tile["playing"] and tile["status"] == "Unsynchronized"
+                and tile["frameTimeNs"] == expected.time_ns, "Evidence B lost its independent paused clock")
+        return tile
+
+    try:
+        first = reviewer.wait("saved inspection project", lambda doc:
+                              (doc.get("reviewProject") or {}).get("path") == str(fixture.project), timeout=35)
+        report["build"] = first["build"]
+        if args.expected_revision:
+            require(first["build"]["revision"].startswith(args.expected_revision), first["build"])
+        reviewer.start_inspection()
+        reviewer.results(fixture.inspection)
+        verify_detail(reviewer.result(fixture.inspection[OUT], "available"), fixture, OUT)
+        reviewer.click("Open recorded frame")
+        report["entered"] = await_value(editor, "evidence A Restore gate", lambda: read_complete(gate / "entered.json"),
+                                        time.monotonic() + 20)
+        require(report["entered"]["phase"] == "playback-restore", report["entered"])
+        held()
+        width, height = reviewer.ui()["nativeClientSize"]
+        editor.keyboard("camera-layout", position=[24, 40], size=[max(500, min(740, width - 1040)), height - 90])
+        reviewer.set_sources(False)
+        before = reviewer.observe()
+        require(not before["cameraPlayer"]["tiles"], "Held evidence A unexpectedly published a camera tile")
+        detail = verify_detail(reviewer.result(fixture.inspection[INDEPENDENT], "available"), fixture, INDEPENDENT)
+        camera_detail(detail, fixture, INDEPENDENT, "available")
+        position = editor.wait("evidence B Open recorded frame control", lambda:
+                               reviewer.ui().get("nativeWidgets", {}).get("Open recorded frame"), timeout=10)
+        held()
+        started = time.monotonic()
+        deadline = started + 8
+        response = issue_keyboard(editor, "click", position=[round(axis) for axis in position])
+        report["requestReceipt"] = str(response)
+        clicked = receipt(editor, response, deadline)
+
+        def b_published():
+            state = snapshot(editor, "evidence-b-held", deadline)
+            tile = only_b(state)
+            return (state, tile) if tile else None
+
+        state, tile = await_value(editor, "only evidence B presented while A is held", b_published, deadline)
+        advanced = receipt(editor, issue_keyboard(editor, "wait", frames=4), deadline)
+        require(advanced["frame"] > clicked["frame"], "The native frame loop did not advance after evidence B")
+        held()
+        report.update(elapsedSeconds=time.monotonic() - started, clickFrame=clicked["frame"],
+                      advancedFrame=advanced["frame"], publishedWhileAHeld=tile)
+        report["heldCapture"] = reviewer.capture("evidence-b-while-a-held",
+            {f"{fixture.survey.camera[0]} / {fixture.survey.camera[1]}": (tile, {fixture.survey.visible_id})})
+        held()
+    except BaseException as failure:
+        error = failure
+        report["failure"] = f"{type(failure).__name__}: {failure}"
+        report["gateHeldAtFailure"] = not (gate / "exited.json").exists()
+    finally:
+        (gate / "release").touch(exist_ok=True)
+        try:
+            if (gate / "entered.json").exists():
+                report["exited"] = await_value(editor, "safe evidence A release", lambda: read_complete(gate / "exited.json"),
+                                               time.monotonic() + 20)
+                require(report["exited"]["released"], report["exited"])
+            deadline = time.monotonic() + 30
+            if response:
+                receipt(editor, response, deadline)
+                for index in range(8):
+                    receipt(editor, issue_keyboard(editor, "wait", frames=4), deadline)
+                    state = snapshot(editor, f"evidence-b-after-release-{index}", deadline)
+                    tile = only_b(state)
+                    if tile:
+                        report["postRelease"].append(tile)
+                require(len(report["postRelease"]) == 8, "Evidence B disappeared or A published after release")
+                report["releasedBuild"] = state["build"]
+                report["releasedCapture"] = reviewer.capture("evidence-b-after-a-release",
+                    {f"{fixture.survey.camera[0]} / {fixture.survey.camera[1]}": (tile, {fixture.survey.visible_id})})
+            editor.close()
+            report["editorExitCode"] = editor.process.returncode
+            verify_validation(editor.log)
+        except BaseException as cleanup_failure:
+            report["cleanupFailure"] = f"{type(cleanup_failure).__name__}: {cleanup_failure}"
+            if error is None:
+                error = cleanup_failure
+        finally:
+            if editor.process.poll() is None:
+                editor.process.kill()
+                editor.process.wait(30)
+            report["passed"] = error is None
+            write_json(work / "supersession-results.json", report)
+    if error is not None:
+        raise error
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for label in ("build-dir", "output-dir", "ffmpeg", "ffprobe"):
@@ -693,8 +874,11 @@ def main():
     parser.add_argument("--expected-revision")
     parser.add_argument("--fixture-only", action="store_true", help="Prepare persisted measurements and check the recorded frame bytes")
     parser.add_argument("--link-smoke", action="store_true", help="Also link and unlink a manually paused archive tile through Inspection")
+    parser.add_argument("--supersession-only", action="store_true", help="Open B while A's private Restore verification remains held")
+    parser.add_argument("--build-only", action="store_true", help="Link the private native probe without preparing or running fixtures")
     args = parser.parse_args()
-    require(args.archive_witness or args.mediamtx, "Provide --archive-witness or a loopback --mediamtx executable")
+    require(args.build_only or args.archive_witness or args.mediamtx,
+            "Provide --archive-witness or a loopback --mediamtx executable")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     args.build_dir = args.build_dir.resolve(strict=True)
     args.renderer = (args.build_dir / "VulkanSceneRenderer.exe").resolve(strict=True)
@@ -704,13 +888,17 @@ def main():
             setattr(args, name, path.resolve(strict=True))
     work = Path(mkdtemp(prefix="inspection-evidence-", dir=args.output_dir.resolve()))
     print(f"Native inspection evidence {work}", flush=True)
+    if args.build_only:
+        probe = args.probe_exe or build_inspection_probe(args.build_dir, work, supersession=args.supersession_only)
+        write_json(work / "probe.json", {"executable": str(probe), "supersession": args.supersession_only})
+        return
     fixture = make_fixture(args, work)
     evidence = {"project": str(fixture.project), "projectFingerprint": fingerprint(fixture.project),
                 "recordingRevision": fixture.evidence[OUT]["revision"], "recordingGap": fixture.gap,
                 "frontFrame": vars(fixture.front), "surveyFrame": vars(fixture.survey)}
     if not args.fixture_only:
-        probe = args.probe_exe or build_inspection_probe(args.build_dir, work)
-        evidence.update(exercise(args, probe, work, fixture))
+        probe = args.probe_exe or build_inspection_probe(args.build_dir, work, supersession=args.supersession_only)
+        evidence.update((exercise_supersession if args.supersession_only else exercise)(args, probe, work, fixture))
     require(archive_inventory(fixture.project.parent) == fixture.digests,
             "Native inspection and evidence queries changed the saved project or its sources")
     write_json(work / "results.json", evidence)
