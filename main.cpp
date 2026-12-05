@@ -443,7 +443,7 @@ void printCommandLineHelp() {
   --ddgi-visibility-bias F       Distance-test bias [0,max-distance] (0.05)
   --ddgi-intensity F             Indirect light multiplier [0,10000] (1)
   --ddgi-memory-mb N             Positive probe payload cap in MiB (64)
-  --ddgi-surface-memory-mb N     Positive hit-surface payload cap in MiB (128)
+  --ddgi-surface-memory-mb N     Positive hit-surface payload cap in MiB (GPU-sized default)
                                 Fit origin/spacing/counts to each scene's bounds
   --camera-position X Y Z        Override world-space camera position
   --camera-target X Y Z          Override world-space camera target
@@ -1258,6 +1258,7 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       config.ddgiPresetPath = std::string(requireValue(argc, argv, i, arg));
       if (config.ddgiPresetPath.empty())
         throw std::invalid_argument("--ddgi-preset requires a file path");
+      config.automaticRaySurfaceBudget = false;
     } else if (arg == "--ddgi-save-preset") {
       config.ddgiSavePresetPath = std::string(requireValue(argc, argv, i, arg));
       if (config.ddgiSavePresetPath.empty())
@@ -1371,6 +1372,7 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     } else if (arg == "--ddgi-surface-memory-mb") {
       config.ddgi.surfaceBudgetBytes =
           uint64_t(parseUint(requireValue(argc, argv, i, arg), arg)) * 1024 * 1024;
+      config.automaticRaySurfaceBudget = false;
       rememberDdgi([](auto &s) -> auto & { return s.surfaceBudgetBytes; });
     } else if (arg == "--taa") {
       config.taa.enabled = true;

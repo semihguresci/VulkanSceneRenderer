@@ -137,6 +137,29 @@ void Application::initVulkan() {
       config_.enableValidationLayers);
 
   auto& ctx = vulkanContext_->result();
+  if (config_.automaticRaySurfaceBudget &&
+      config_.ddgi.surfaceBudgetBytes ==
+          container::renderer::kFallbackRaySurfaceBudgetBytes) {
+    const auto physicalDevice = ctx.deviceWrapper->physicalDevice();
+    VkPhysicalDeviceMemoryProperties memory{};
+    vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memory);
+    uint64_t localHeapBytes = 0;
+    for (uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
+      const auto &heap = memory.memoryHeaps[i];
+      if (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+        localHeapBytes = std::max(localHeapBytes, uint64_t(heap.size));
+    }
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(physicalDevice, &properties);
+    config_.ddgi.surfaceBudgetBytes =
+        container::renderer::defaultRaySurfaceBudgetBytes(
+            localHeapBytes, properties.limits.maxStorageBufferRange);
+    constexpr uint64_t bytesPerMiB = 1024 * 1024;
+    container::log::ContainerLogger::instance().renderer()->info(
+        "Automatic ray surface budget: {} MiB (largest device-local heap: {} MiB)",
+        config_.ddgi.surfaceBudgetBytes / bytesPerMiB,
+        localHeapBytes / bytesPerMiB);
+  }
 
   if (config_.resetNativeRayCache && !config_.nativeRayCacheDirectory.empty()) {
     VkPhysicalDeviceProperties properties{};

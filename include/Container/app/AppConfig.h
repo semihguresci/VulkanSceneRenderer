@@ -95,6 +95,7 @@ struct AppConfig {
   bool experimentalOpacityMicromaps{false};
   container::renderer::RayShadowSettings rayShadows{};
   container::renderer::DdgiSettings ddgi{};
+  bool automaticRaySurfaceBudget{true};
   // Explicit preset operations only; no implicit loading changes defaults.
   std::string ddgiPresetPath{};
   std::string ddgiSavePresetPath{};

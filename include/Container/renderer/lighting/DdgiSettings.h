@@ -11,6 +11,12 @@ inline constexpr uint32_t kMaxDdgiRaysPerProbe = 4096;
 inline constexpr float kMaxDdgiTraceDistance = 1000000.f;
 inline constexpr float kMaxDdgiIntensity = 10000.f;
 inline constexpr uint32_t kMaxDdgiVolumes = 4;
+inline constexpr uint64_t kFallbackRaySurfaceBudgetBytes = 128ull * 1024 * 1024;
+
+// Select a startup ceiling for hit-surface metadata from device-local memory.
+// A zero input means that the corresponding device property is unavailable.
+[[nodiscard]] uint64_t defaultRaySurfaceBudgetBytes(uint64_t deviceLocalHeapBytes,
+                                                    uint64_t maxStorageBufferRange);
 
 enum class DdgiDebugView : uint32_t {
   Off = 0,
@@ -59,7 +65,7 @@ struct DdgiSettings {
   // Payload-only ceilings, separate from device limits and actual Vulkan/VMA
   // allocations. The surface budget covers ray-query hit-surface geometry.
   uint64_t payloadBudgetBytes = 64ull * 1024 * 1024;
-  uint64_t surfaceBudgetBytes = 128ull * 1024 * 1024;
+  uint64_t surfaceBudgetBytes = kFallbackRaySurfaceBudgetBytes;
   bool operator==(const DdgiSettings &) const = default;
 };
 
