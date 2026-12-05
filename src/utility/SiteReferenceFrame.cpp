@@ -121,6 +121,13 @@ bool CompatibleSiteHeights(std::string_view first, std::string_view second) {
   return !normalized.empty() && normalized == NormalizeSiteReference(second);
 }
 
+bool CanDocumentSiteHeightConversion(const SiteFrame& frame, const SiteLayer& layer) {
+  const auto siteDatum = NormalizeSiteReference(frame.verticalReference);
+  const auto sourceDatum = NormalizeSiteReference(layer.verticalReference);
+  return !layer.map && layer.kind != SiteLayerKind::NeuralCapture &&
+      !siteDatum.empty() && !sourceDatum.empty() && siteDatum != sourceDatum;
+}
+
 bool IsRigidSiteTransform(const SiteMatrix& matrix) {
   if (!std::ranges::all_of(matrix, [](double value) { return std::isfinite(value); }) ||
       matrix[3] != 0.0 || matrix[7] != 0.0 || matrix[11] != 0.0 || matrix[15] != 1.0)
