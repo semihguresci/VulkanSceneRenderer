@@ -90,15 +90,16 @@ def report_progress(batch):
 def run_batch(recipe, renderer, output, create, validation, headless=False):
     manifest = batch_manifest(recipe, renderer, headless)
     with cancel_on_signal() as signalled, open_batch(output, manifest, create=create) as batch:
-        batch.reconcile(recipe)
-        if batch.progress["state"] == "complete":
-            report_progress(batch)
-            return 0
-        batch.start()
-        report_progress(batch)
         sample_id = None
         log = None
         try:
+            batch.reconcile(recipe)
+            if batch.progress["state"] == "complete":
+                report_progress(batch)
+                return 0
+            if batch.progress["state"] != "running":
+                batch.start()
+            report_progress(batch)
             for sample_id in islice(recipe.sample_ids(), batch.progress["completed"], None):
                 if signalled() or batch.cancel_requested():
                     batch.finish("cancelled")
@@ -124,6 +125,8 @@ def run_batch(recipe, renderer, output, create, validation, headless=False):
                 sample_id = None
             batch.finish("complete", signalled=signalled)
         except (OSError, ValueError) as error:
+            if batch.progress["state"] != "running":
+                raise
             diagnostic = {"sampleId": sample_id, "message": str(error)[:4096],
                           "log": log.relative_to(batch.root).as_posix() if log and log.is_file() else None}
             try:

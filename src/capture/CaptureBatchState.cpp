@@ -503,8 +503,15 @@ BatchState::BatchState(const fs::path& output, Json manifest, bool create)
     : root_(rootPath(output)), manifest_(std::move(manifest)), ranges_(sourceRanges(manifest_)) {
   if (create) (void) ensureDirectory(root_, true);
   else requirePlain(root_, fs::file_type::directory);
-  writer_ = std::make_unique<BatchLock>(root_, create ? BatchLock::Mode::CreateWriter : BatchLock::Mode::OpenWriter);
-  if (!writer_->acquired())
+  const auto checkpoint = root_ / "progress.json";
+  // A completed batch can still be verified without writing to its directory.
+  const bool complete = !create && entryType(checkpoint) == fs::file_type::regular &&
+      stringField(readJson(checkpoint), "state") == "complete";
+  std::optional<BatchLock> control;
+  if (!create && !complete) control.emplace(root_, BatchLock::Mode::Control);
+  // Initialization failures release the writer before releasing control.
+  auto writer = std::make_unique<BatchLock>(root_, create ? BatchLock::Mode::CreateWriter : BatchLock::Mode::OpenWriter);
+  if (!writer->acquired())
     throw CaptureError(ErrorCode::Conflict, "another process is writing this batch: " + util::pathToUtf8(root_));
   if (create) {
     progress_ = initialProgress();
@@ -519,7 +526,13 @@ BatchState::BatchState(const fs::path& output, Json manifest, bool create)
     if (recorded != manifest_)
       throw CaptureError(ErrorCode::Conflict, "batch recipe, input fingerprints, or renderer build differ from the recorded batch");
     progress_ = readProgress(root_, manifest_, ranges_);
+    if (complete && progress_.at("state") != "complete")
+      throw CaptureError(ErrorCode::Conflict, "completed batch checkpoint changed while opening it");
+    // Claim a fresh run identity before verifying an interrupted checkpoint.
+    // Keeping it through reconciliation makes cancellation target this writer.
+    if (progress_.at("state") == "running") startWithControlLock();
   }
+  writer_ = std::move(writer);
 }
 
 BatchState::~BatchState() = default;
@@ -535,6 +548,10 @@ void BatchState::advance(const Json& changes) {
 
 void BatchState::start() {
   const BatchLock control(root_, BatchLock::Mode::Control);
+  startWithControlLock();
+}
+
+void BatchState::startWithControlLock() {
   const std::string previous(stringField(progress_, "runToken"));
   advance({{"state", "running"}, {"current", nullptr}, {"diagnostic", nullptr}, {"runToken", newToken()}});
   removeCancellationMarker(root_, previous);

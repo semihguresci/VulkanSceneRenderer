@@ -587,15 +587,15 @@ int runBatch(const fs::path& recipePath, const fs::path& output, const Options& 
     const auto identity = manifest.at("renderer");
     const auto total = recipe.sampleCount();
     BatchState batch(output, std::move(manifest), mode == RunMode::New);
-    batch.reconcile(recipe);
-    if (batch.progress()["state"] == "complete") {
-      notify(batch, total, progress);
-      return 0;
-    }
     std::string id;
     fs::path log;
-    batch.start();
     try {
+      batch.reconcile(recipe);
+      if (batch.progress()["state"] == "complete") {
+        notify(batch, total, progress);
+        return 0;
+      }
+      if (batch.progress()["state"] != "running") batch.start();
       notify(batch, total, progress);
       for (auto index = batch.progress()["completed"].get<uint32_t>(); index < total; ++index) {
         if (stop.stop_requested() || batch.cancelRequested()) {
