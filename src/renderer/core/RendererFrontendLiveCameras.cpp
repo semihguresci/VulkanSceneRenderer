@@ -1255,7 +1255,8 @@ struct RendererFrontend::LiveCamerasState {
       view.detail = tile.mediaError.empty() ? sessionError : tile.mediaError;
     }
     if (tile.source != Source::Live) {
-      if (view.frameTimeNs) tile.positionNs = *view.frameTimeNs;
+      const auto requested = tile.follow || tile.evidenceOnly ? std::nullopt : view.requestedTimeNs;
+      if (const auto position = requested ? requested : view.frameTimeNs) tile.positionNs = *position;
       if (surface.serial) surface.serial += tile.serialBase;
       view.canPlace = !tile.evidenceOnly && tile.media.has_value() && bool(surface.recorded) && !tile.mediaJob;
       if (tile.mediaJob && view.detail.empty()) view.detail = "Verifying the recorded media.";

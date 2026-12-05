@@ -1,4 +1,4 @@
-"""Verify display aspect or exact nanosecond seeks in native local video previews."""
+"""Verify display aspect or exact seek and reopen in native local video previews."""
 
 import argparse
 from fractions import Fraction
@@ -10,9 +10,11 @@ from tempfile import mkdtemp
 
 from camera_projects_windows_runtime_regression import build_camera_project_probe, set_player_visible, show_player
 from dataset_capture_jobs_windows_runtime_regression import CaptureEditor
-from review_attachments_windows_runtime_regression import AttachmentAuthor, PANEL as AUTHORED_OBJECTS
+from review_attachments_windows_runtime_regression import (
+    AttachmentAuthor, PANEL as AUTHORED_OBJECTS, run_editor, save,
+)
 from review_project_windows_runtime_regression import REPO, verify_validation
-from review_scene_objects_windows_runtime_regression import nodes
+from review_scene_objects_windows_runtime_regression import nodes, verify_loaded
 from video_review_windows_runtime_regression import capture_chart, make_aspect_clips, measured_aspect
 
 
@@ -130,6 +132,61 @@ def exercise(editor, recording, manifest, clip, dar, backend, *, seek_cases=()):
     return {"cameraPlayer": observed_tile, "positionedVideo": observed_panel}
 
 
+def save_exact_positions(author, project, request):
+    save(author, project)
+    document = json.loads(project.read_bytes())
+    tile, = document["cameraLayout"]["tiles"]
+    panel, = document["sceneObjects"]["nodes"]
+    assert tile["source"] == "file" and panel["kind"] == "video" and tile["asset"] == panel["asset"]
+    saved = {"project": str(project), "requestedInputNs": request, "asset": tile["asset"],
+             "cameraPlayer": {"id": tile["id"], "positionNs": tile["positionNs"]},
+             "positionedVideo": {"id": panel["id"], "positionNs": panel["video"]["positionNs"]}}
+    assert (tile["positionNs"], panel["video"]["positionNs"]) == (request, request), saved
+    return saved
+
+
+def verify_reopened_positions(author, project, saved, manifest, clip, expected):
+    author.file_dialog("Open Project menu", project)
+    verify_loaded(author, project.name, require_objects=True)
+    request = saved["requestedInputNs"]
+    frame_ns = time_ns(expected["pts"], clip["timeBase"])
+    panel_id = saved["positionedVideo"]["id"]
+    tile_id = saved["cameraPlayer"]["id"]
+
+    def panel_ready(document):
+        node = nodes(document).get(panel_id)
+        if not node or not node["overlayDrawn"]:
+            return False
+        video = node["video"]
+        return (node["asset"] == saved["asset"] and video["status"] == "Paused"
+                and video["positionNs"] == request and video["presentedTimeNs"] == frame_ns)
+
+    panel_state = author.wait_scene("the reopened positioned video at its saved seek", panel_ready, timeout=30)
+    set_player_visible(author, False)
+
+    def visible_panel():
+        state = author.ui()
+        marker = state.get("authoredOverlay", {}).get("nodes", {}).get(str(panel_id))
+        return state if marker and "quad" in marker else None
+
+    state = author.editor.wait("the reopened positioned video image", visible_panel)
+    quad = state["authoredOverlay"]["nodes"][str(panel_id)]["quad"]
+    panel = capture_chart(author.editor, state, quad, manifest, expected, "reopened-positioned-video")
+    panel["telemetry"] = nodes(panel_state)[panel_id]["video"]
+
+    workspace = show_player(author)
+
+    def tile_ready(document):
+        return any(tile["id"] == tile_id and tile["source"] == "file" and tile["assetId"] == saved["asset"]
+                   and tile["status"] == "Paused" and tile["visible"] and tile["requestedTimeNs"] == request
+                   and tile["frameTimeNs"] == frame_ns for tile in document["cameraPlayer"]["tiles"])
+
+    tile_state = workspace.wait("the reopened Camera Player at its saved seek", tile_ready, timeout=30)
+    tile, = (row for row in tile_state["cameraPlayer"]["tiles"] if row["id"] == tile_id)
+    pixels = workspace.capture("reopened-camera-player", {"file": (tile, {expected["frameId"]})})
+    return {"cameraPlayer": {"telemetry": tile, **pixels}, "positionedVideo": panel}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for path in ("build-dir", "fixtures", "output-dir"):
@@ -140,7 +197,7 @@ def main():
     parser.add_argument("--probe-exe", type=Path)
     parser.add_argument("--expected-revision")
     parser.add_argument("--decoder", choices=("software", "vulkan"), default="software")
-    parser.add_argument("--exact-seek-only", action="store_true", help="Use the numbered fixture's original MP4 for both seek controls")
+    parser.add_argument("--exact-seek-only", action="store_true", help="Verify exact seeks and saved positions with the original MP4")
     args = parser.parse_args()
     if not args.exact_seek_only and not (args.ffmpeg and args.ffprobe):
         parser.error("aspect verification needs --ffmpeg and --ffprobe")
@@ -170,11 +227,16 @@ def main():
         env["PATH"] = str(args.ffmpeg_bin.resolve(strict=True)) + os.pathsep + env["PATH"]
     flags = ["--hidden", "--validation", "--width", "1720", "--height", "1080", "--msaa", "1",
              "--no-taa", "--no-bloom", "--no-ddgi", "--render-technique", "deferred-raster",
-             "--editor-layout", str(work / "editor-layout.ini"), "--review-recovery-dir", str(work / "recovery"),
              "--model", str(REPO / "models/validation/cornell_box_local_light.gltf")]
-    editor = CaptureEditor(probe, work / "editor", env, flags)
+    editor = CaptureEditor(probe, work / "editor", env, [
+        *flags, "--editor-layout", str(work / "editor-layout.ini"), "--review-recovery-dir", str(work / "recovery"),
+    ])
+    project = work / "exact-seek.vsrproject"
     try:
         result = exercise(editor, recording, manifest, clip, dar, args.decoder, seek_cases=seek_cases)
+        if seek_cases:
+            request, expected = seek_cases[-1]
+            result["saved"] = save_exact_positions(AttachmentAuthor(editor), project, request)
         telemetry = editor.work / "build.telemetry.json"
         editor.keyboard("telemetry", path=str(telemetry))
         result["build"] = json.loads(telemetry.read_bytes())["build"]
@@ -186,9 +248,14 @@ def main():
         if editor.process.poll() is None:
             editor.process.kill()
             editor.process.wait(30)
+    if seek_cases:
+        result["reopened"] = run_editor(probe, work, "reopened", env, [
+            *flags, "--editor-layout", str(work / "reopened-layout.ini"),
+            "--review-recovery-dir", str(work / "reopened-recovery"),
+        ], lambda author: verify_reopened_positions(author, project, result["saved"], manifest, clip, expected))
     result["input"] = independent
     (work / "results.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    message = "passed exact nanosecond seeks" if args.exact_seek_only else "preserved the actual display aspect"
+    message = "preserved exact seeks through project reopen" if args.exact_seek_only else "preserved the actual display aspect"
     print(f"Camera Player and positioned video {message}", flush=True)
 
 

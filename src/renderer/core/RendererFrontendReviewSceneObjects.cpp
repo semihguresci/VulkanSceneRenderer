@@ -496,7 +496,7 @@ struct ReviewVideoPanel {
   std::unique_ptr<video::VideoPlayback> file;
   std::unique_ptr<video::CameraArchivePlayback> archive;
   std::shared_ptr<const video::VideoFrame> frame;
-  std::optional<int64_t> issuedPosition, frameTime, sessionStart, sessionEnd, sessionRequested;
+  std::optional<int64_t> issuedPosition, seekPosition, frameTime, sessionStart, sessionEnd, sessionRequested;
   std::optional<SessionClock> sessionClock;
   std::optional<ReviewVideoFrame> pending, presented;
   uint64_t workerSerial{}, uploadSerial{};
@@ -504,6 +504,7 @@ struct ReviewVideoPanel {
   bool canPlay{}, canSeek{}, playing{};
 
   std::optional<int64_t> positionForSave() const {
+    if (seekPosition) return seekPosition;
     if (frame && frameTime) return frameTime;
     if (sessionRequested) return sessionRequested;
     return presented ? presented->timeNs : std::nullopt;
@@ -544,6 +545,7 @@ struct ReviewVideoPanel {
 
   void update(const util::ReviewSceneVideo& settings, uint64_t& serialSequence) {
     pending.reset();
+    seekPosition.reset();
     if (!failure.empty()) {
       status = "Playback error";
       detail = failure;
@@ -556,11 +558,13 @@ struct ReviewVideoPanel {
       if (seek && view.description) {
         const auto target = reviewCameraSeekAt(settings.positionNs, view.description->timeBase);
         if (!target) throw std::invalid_argument("The nanosecond position is outside this video's PTS range.");
-        file->seek(target->pts, target->nanosecondsAfterPts);
-        issuedPosition = settings.positionNs;
-        presented.reset();
-        view = file->snapshot();
+        if (file->seek(target->pts, target->nanosecondsAfterPts)) {
+          issuedPosition = settings.positionNs;
+          presented.reset();
+          view = file->snapshot();
+        }
       }
+      if (view.requestedPts) seekPosition = issuedPosition;
       canSeek = view.description.has_value() && view.status != PlaybackStatus::Failed && view.status != PlaybackStatus::Unavailable;
       canPlay = canSeek && view.frame && view.status != PlaybackStatus::Seeking;
       playing = view.status == PlaybackStatus::Playing;
@@ -598,6 +602,11 @@ struct ReviewVideoPanel {
         }
       }
       auto view = archive->snapshot();
+      if (settings.sessionTime) {
+        if (!sessionClock) seekPosition = sessionRequested;
+      } else {
+        seekPosition = view.requestedMediaNs;
+      }
       if (view.speed != settings.speed) archive->setSpeed(settings.speed);
       canSeek = view.status != PlaybackStatus::Failed && view.status != PlaybackStatus::Unavailable;
       canPlay = canSeek && (settings.sessionTime ? sessionStart && sessionEnd : view.canTogglePlayback);
