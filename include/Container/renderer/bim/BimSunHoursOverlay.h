@@ -28,6 +28,6 @@ struct BimSunHoursOverlayPushConstants {
 };
 
 struct FrameRecordParams;
-void recordBimSunHoursOverlay(VkCommandBuffer, const FrameRecordParams&);
+void recordBimSunHoursOverlay(VkCommandBuffer, const FrameRecordParams&, VkExtent2D);
 
 } // namespace container::renderer

@@ -992,7 +992,8 @@ world +Z and rotates toward +X for positive angles. Each cell accumulates the
 unblocked daylight intervals sampled at its center. Open geometry can cast a
 shadow. Use the heatmap legend and click a cell to read its hours, toggle the
 grid in the viewport, or export cell centers, hours, and study settings to CSV.
-Loading another model or changing its placement clears the current study.
+In Overview, the heatmap appears in the **Lit** tile. Loading another model
+or changing its placement clears the current study.
 
 In **Overview**, select BIM and mesh objects in the **Lit** tile. The
 other tiles show rendering diagnostics.
