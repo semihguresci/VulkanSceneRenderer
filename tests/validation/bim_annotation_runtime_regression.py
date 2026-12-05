@@ -274,13 +274,15 @@ def read_capture(path, technique, *, extent=(WIDTH, HEIGHT), mode=None):
 
 def record(renderer, output, model, bim, sequence, frames, technique, extension, report, generate_only, *,
            mode="lit", ordering=None, probes=None, samples=1, overlay_only_stages=None, reference_hover=False,
-           screen_reflections=None):
+           screen_reflections=None, editor_wireframe=False):
     reference = technique in REFERENCE_BACKENDS
     name = f"{ordering}-ordering-{mode}-{extension}" if ordering else f"{technique}-{extension}"
     if overlay_only_stages is not None:
         name += "-opaque-only"
     if screen_reflections is not None:
         name += f"-ssr-{screen_reflections}"
+    if editor_wireframe:
+        name += f"-editor-wireframe-{samples}x"
     screenshot = output / f"{name}.{extension}"
     log = output / f"{name}.log"
     extent = OVERVIEW_EXTENT if (ordering or reference) and model is None else (WIDTH, HEIGHT)
@@ -304,11 +306,13 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
     if reference:
         command += ["--no-ddgi", "--tone-map", "neutral", "--path-spp", "4", "--path-samples", str(REFERENCE_SAMPLES),
                     "--path-bounces", "2", "--path-seed", "23"]
-    if reference_hover:
+    if reference_hover or editor_wireframe:
         command.remove("--no-ui")
         command += ["--editor-layout", str(output / f"{name}.ini"),
                     "--review-recovery-dir", str(output / f"{name}-recovery")]
     row = dict(technique=technique, mode=mode, format=extension, command=command, log=str(log), captures=[])
+    if editor_wireframe:
+        row["msaaSamples"] = samples
     report["runs"].append(row)
     if generate_only:
         return {}
@@ -361,6 +365,13 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
                                         and not reflection["historyAvailable"])),
                     f"Unexpected {screen_reflections} SSR route in {image}: {reflection}")
             sample["screenReflections"] = reflection
+            if editor_wireframe:
+                oit_passes = {"OitClear", "OitResolve"}
+                expected_oit = oit_passes if samples == 4 else set()
+                require(oit_passes & active_passes == expected_oit and not state["oit"]["overflowed"] and
+                        (not confidence or reflection["recordedSamples"] == samples),
+                        f"Unexpected {samples}x wireframe composition in {image}: {sorted(active_passes)}")
+                sample["oitActive"] = bool(expected_oit)
         if reference:
             current = state["camera"]["unjitteredViewProjColumns"]
             path = state["referencePath"]
@@ -424,6 +435,48 @@ def inspect_ssr_technical(images, report, technique, reflections):
             f"{label}: disabling depth testing did not reveal the occluded wireframe: {changed}")
     require(changed["hidden-lines"] >= 12, f"{label}: no visible Hidden line contours: {changed}")
     print(label, changed, flush=True)
+
+
+def run_ssr_wireframe(renderer, output, report, generate_only):
+    _, bim = fixtures(output)
+    frames = {"off": 4, "depth": 8, "no-depth": 12, "off-again": 16}
+    style = dict(mode="overlay", color=[0, 1, 1], intensity=1, lineWidth=1)
+    stages = ((False, True), (True, True), (True, False), (False, True))
+    for samples, reflection_modes in ((1, ("off", "confidence")), (4, ("confidence",))):
+        events = [dict(frame=frame - 3, wireframe=dict(style, enabled=enabled, depthTest=depth))
+                  for frame, (enabled, depth) in zip(frames.values(), stages)]
+        # Capture events keep BIM Technical styling disabled and hold the
+        # positioned issue pin fixed throughout the 4x OIT control.
+        events[0]["bimAnnotations"] = {"issuePin": [-1.8, 2.45, -.25]} if samples == 4 else {}
+        sequence = output / f"ssr-editor-wireframe-{samples}x.sequence.json"
+        sequence.write_text(json.dumps(dict(schemaVersion=1, frames=max(frames.values()),
+                                            sampleFrames=list(frames.values()), events=events), indent=2) + "\n",
+                            encoding="utf-8")
+        for technique in TECHNIQUES:
+            for reflections in reflection_modes:
+                images = record(renderer, output, None, bim, sequence, frames, technique, "png", report, generate_only,
+                                samples=samples, screen_reflections=reflections, editor_wireframe=True)
+                if not generate_only:
+                    inspect_ssr_wireframe(images, report, technique, reflections, samples)
+
+
+def inspect_ssr_wireframe(images, report, technique, reflections, samples):
+    import numpy as np
+
+    label = f"{technique}-{samples}x-{reflections}"
+    background = images["off"].astype(np.int16)
+    contour_pixels = {}
+    for name in ("depth", "no-depth"):
+        rgb = images[name].astype(np.int16)
+        changed = np.any(np.abs(rgb - background) > 2, axis=-1)
+        cyan = ((rgb[:, :, 1] - rgb[:, :, 0]) > 50) & ((rgb[:, :, 2] - rgb[:, :, 0]) > 50)
+        contour_pixels[name] = int(np.count_nonzero(changed & cyan))
+    report["checks"][label] = {"editorWireframePixels": contour_pixels}
+    np.testing.assert_array_equal(images["off-again"], images["off"], err_msg=f"{label}: wireframe left stale pixels")
+    require(contour_pixels["depth"] >= 100, f"{label}: no depth-tested editor wireframe: {contour_pixels}")
+    require(contour_pixels["no-depth"] >= contour_pixels["depth"] + 100,
+            f"{label}: disabling wireframe depth testing did not reveal the occluded box: {contour_pixels}")
+    print(label, contour_pixels, flush=True)
 
 
 def inspect(png, exr, missing_previews):
@@ -1140,6 +1193,8 @@ def main():
                          help="run only the depth-tested cut-plane grid sequence, optionally Lit only")
     focused.add_argument("--ssr-technical-only", action="store_true",
                          help="check Technical and Hidden line contours with SSR Off and Confidence in both raster engines")
+    focused.add_argument("--ssr-wireframe-only", action="store_true",
+                         help="check the editor Wireframe Overlay in both raster engines with SSR Confidence")
     focused.add_argument("--reference-sections-only", action="store_true",
                          help="check section graphics in both reference backends and raw exports")
     focused.add_argument("--reference-markers-only", action="store_true",
@@ -1166,11 +1221,15 @@ def main():
         (run_reference_markers, args.reference_markers_only),
         (run_reference_hover, args.reference_hover_only),
     ) if selected), None)
+    ssr_check = next((runner for runner, selected in (
+        (run_ssr_technical, args.ssr_technical_only),
+        (run_ssr_wireframe, args.ssr_wireframe_only),
+    ) if selected), None)
     if focused_check and expect_missing:
         parser.error("The depth-ordering checks require working raster annotation pipelines")
     if reference_check and expect_missing:
         parser.error("Reference annotation checks require current capture diagnostics")
-    if args.ssr_technical_only and expect_missing:
+    if ssr_check and expect_missing:
         parser.error("SSR contour checks require working raster annotation pipelines")
     if args.msaa != 1 and not focused_check:
         parser.error("Multisample testing requires a focused depth-ordering check")
@@ -1191,9 +1250,9 @@ def main():
     if not args.generate_only:
         report["rendererSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
     try:
-        if args.ssr_technical_only or reference_check or focused_check:
-            if args.ssr_technical_only:
-                run_ssr_technical(renderer, output, report, args.generate_only)
+        if ssr_check or reference_check or focused_check:
+            if ssr_check:
+                ssr_check(renderer, output, report, args.generate_only)
             elif reference_check:
                 reference_check(renderer, output, report, args.generate_only)
             else:

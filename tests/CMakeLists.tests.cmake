@@ -1509,6 +1509,14 @@ set_tests_properties(bim_annotation_ssr_technical_gpu_regression PROPERTIES
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 660
     LABELS "bim;requires-vulkan;requires-display;visual-regression")
 
+add_test(NAME editor_wireframe_ssr_gpu_regression
+    COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/bim_annotation_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+            --output "${TEST_RESULTS_DIR}/editor-wireframe-ssr" --managed-output --ssr-wireframe-only)
+set_tests_properties(editor_wireframe_ssr_gpu_regression PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 960
+    LABELS "requires-vulkan;requires-display;visual-regression")
+
 add_test(NAME bim_section_cap_visibility_gpu_regression
     COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/bim_section_cap_visibility_runtime_regression.py"
             --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
