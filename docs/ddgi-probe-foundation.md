@@ -418,7 +418,8 @@ and `queueRoute` report the actual mode. Telemetry separates
 families, and reports `asyncGpuMs` for the most recently completed writer when
 the queue supports timestamps. That timing covers the writer command buffer.
 Set `CONTAINER_DDGI_ASYNC_QUEUE=same-family` or `serialized` to compare runtime
-routes. The default is `auto`.
+routes. The default is `auto`. When a request runs serially, the DDGI status
+identifies an explicit serialized preference or the unavailable queue or feature.
 
 With separate families, the renderer uses concurrent sharing for both atlas and
 probe-state copies, probe-position snapshots, ray acceleration structure storage

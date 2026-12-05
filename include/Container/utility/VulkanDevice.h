@@ -57,6 +57,7 @@ class VulkanDevice {
   [[nodiscard]] std::optional<AsyncComputeQueueSelection> asyncComputeQueueSelection() const noexcept {
     return asyncComputeQueueSelection_;
   }
+  [[nodiscard]] std::string_view asyncComputeQueueUnavailableReason() const noexcept;
   [[nodiscard]] std::span<const uint32_t> asyncComputeSharingFamilies() const noexcept {
     return asyncComputeSharingFamilies_[0] != asyncComputeSharingFamilies_[1]
         ? std::span<const uint32_t>(asyncComputeSharingFamilies_)

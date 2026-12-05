@@ -20,6 +20,11 @@ from ray_footprint_normal_alpha_runtime_regression import freeze, sha
 
 TECHNIQUES = ("deferred-raster", "forward-raster")
 ROUTES = {"dedicated": "auto", "same-family": "same-family", "serialized": "serialized"}
+SERIALIZED_REASONS = {
+    "serialized": "The serialized queue preference disables asynchronous compute.",
+    "same-family": "The graphics queue family has no second compute-capable queue.",
+    "auto": "The device has no compatible independent compute queue.",
+}
 START = (256, 192)
 RESIZED = (304, 208)
 PROBES = 5 * 5 * 8
@@ -116,7 +121,7 @@ def read_sample(image, expected_size, technique, revision, source="raster-scene-
         path.name: sha(path) for path in (image, telemetry_path, metadata_path)}
 
 
-def verify_sample(name, state, color, route, model):
+def verify_sample(name, state, color, route, model, *, preference):
     gi = state["ddgi"]
     graphics = gi["graphicsQueueFamily"]
     compute = gi.get("asyncQueueFamily")
@@ -127,6 +132,12 @@ def verify_sample(name, state, color, route, model):
     if route == "serialized":
         require(compute is None and submitted == published == 0 and "asyncGpuMs" not in gi,
                 f"{name}: serialized fallback submitted asynchronous work")
+        if name.startswith("steady-"):
+            reason = SERIALIZED_REASONS[preference]
+            require(gi["status"].endswith(reason),
+                    f"{name}: expected serialized diagnostic {reason!r}, got {gi['status']!r}")
+            require(gi["updatedProbes"] > 0 and gi["tracedRays"] > 0,
+                    f"{name}: serialized DDGI did not update probes")
     else:
         require(compute is not None and (graphics == compute) == (route == "same-family") and
                 0 < published <= submitted <= published + 1, f"{name}: invalid queue or publication state")
@@ -142,6 +153,7 @@ def verify_sample(name, state, color, route, model):
     if name in ("paused", "disabled"):
         require(gi["updatedProbes"] == gi["tracedRays"] == 0, f"{name}: probe work did not pause")
     if name == "disabled":
+        require(gi["status"] == "DDGI disabled", f"{name}: wrong status: {gi['status']!r}")
         # The legacy raster ambient floor is neutral and differs by technique.
         require(max(color) < .08 and max(color) - min(color) < .001,
                 f"{name}: no-GI control contains excess or colored light: {color}")
@@ -209,6 +221,7 @@ def capture_command(renderer, technique, model, sequence, image):
 def run_case(args, output, route, technique, models, sequence, layer_library, *,
              environment=None, preference=None, name=None, require_serialized_timestamps=True,
              check_layers=verify_layers):
+    preference = preference or ROUTES[route]
     case = output / (name or f"{route}-{technique}")
     case.mkdir()
     image = case / "capture.exr"
@@ -219,13 +232,14 @@ def run_case(args, output, route, technique, models, sequence, layer_library, *,
     for name, frame in SAMPLES.items():
         capture = image if frame == max(SAMPLES.values()) else case / f"capture.frame-{frame:04d}.exr"
         state, color, artifacts = read_sample(capture, RESIZED if name == "resized" else START, technique, args.revision)
-        verify_sample(name, state, color, route, models[int(name in ("replacement", "scrolled"))])
+        verify_sample(name, state, color, route, models[int(name in ("replacement", "scrolled"))],
+                      preference=preference)
         states[name] = state
         gi = state["ddgi"]
         samples[name] = dict(frame=frame, receiverMeanRgb=color, artifactSha256=artifacts,
             swapchainRecreates=state["swapchainRecreates"], deviceIdleWaits=state["deviceIdleWaits"],
             frameWaitCpuMs=state["cpuPhasesMs"]["Frame wait"], raySceneBytes=state["rayShadows"]["totalAllocatedBytes"],
-            ddgi={key: gi[key] for key in ("queueRoute", "graphicsQueueFamily", "asyncQueueFamily", "asyncGpuMs",
+            ddgi={key: gi[key] for key in ("status", "queueRoute", "graphicsQueueFamily", "asyncQueueFamily", "asyncGpuMs",
                 "asyncSubmittedUpdates", "asyncPublishedUpdates", "updateFrame", "updatedProbes", "tracedRays", "scroll",
                 "totalAllocatedBytes") if key in gi})
         if name.startswith("steady-"):
