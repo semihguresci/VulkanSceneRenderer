@@ -187,17 +187,10 @@ Json fixtureManifest(const std::filesystem::path& directory) {
   return Json::parse(input);
 }
 
-void checkFrame(const video::VideoFrame& frame, const Json& expected, const Json& manifest) {
+void checkFramePixels(const video::VideoFrame& frame, const Json& expected, const Json& manifest) {
   ASSERT_EQ(frame.width, manifest.at("width").get<uint32_t>());
   ASSERT_EQ(frame.height, manifest.at("height").get<uint32_t>());
   ASSERT_EQ(frame.rgba.size(), static_cast<size_t>(frame.width) * frame.height * 4);
-  EXPECT_EQ(frame.pts, expected.at("pts").get<int64_t>());
-  const auto& duration = expected.at("duration");
-  EXPECT_EQ(frame.durationPts, duration.is_null() ? std::optional<int64_t>{}
-                                                 : std::optional{duration.get<int64_t>()});
-  EXPECT_EQ(frame.pixelFormat, "yuv420p");
-  EXPECT_EQ(frame.colorMatrix, "bt709");
-  EXPECT_EQ(frame.colorRange, "tv");
 
   const auto instrumentPixel = [&](const Json& position) {
     const auto x = position.at("x").get<uint32_t>();
@@ -221,6 +214,17 @@ void checkFrame(const video::VideoFrame& frame, const Json& expected, const Json
     }
     EXPECT_EQ(pixel[3], 255u);
   }
+}
+
+void checkFrame(const video::VideoFrame& frame, const Json& expected, const Json& manifest) {
+  EXPECT_EQ(frame.pts, expected.at("pts").get<int64_t>());
+  const auto& duration = expected.at("duration");
+  EXPECT_EQ(frame.durationPts, duration.is_null() ? std::optional<int64_t>{}
+                                                 : std::optional{duration.get<int64_t>()});
+  EXPECT_EQ(frame.pixelFormat, "yuv420p");
+  EXPECT_EQ(frame.colorMatrix, "bt709");
+  EXPECT_EQ(frame.colorRange, "tv");
+  checkFramePixels(frame, expected, manifest);
 }
 
 template <typename Player, typename Predicate>
@@ -752,6 +756,59 @@ TEST(VideoPlayback, PlayStartsAtTheRequestedTimeWithinAFrame) {
   verify(pts(5), 5, 6);
   verify(pts(6) - 40, 5, 6);
   verify(pts(lastIndex) + 80, lastIndex, std::nullopt);
+}
+
+TEST(VideoPlayback, BackwardStepAfterBeforeStartSeekKeepsTheFirstOccurrence) {
+  if (!video::VideoDecoder::backendAvailable()) GTEST_SKIP() << "The FFmpeg backend is disabled.";
+  const auto directory = fixtureRoot();
+  if (directory.empty()) GTEST_SKIP() << "Set CONTAINER_VIDEO_TEST_FIXTURES to the generated fixture directory.";
+  const auto manifest = fixtureManifest(directory);
+  const auto& clips = manifest.at("clips");
+  if (!clips.contains("firstDuplicate")) GTEST_SKIP() << "Regenerate fixtures to include the duplicate-start clip.";
+  const auto& clip = clips.at("firstDuplicate");
+  const auto& frames = clip.at("frames");
+  const auto sharedPts = clip.at("startPts").get<int64_t>();
+  const auto paused = [](const auto& state) { return state.status == video::PlaybackStatus::Paused && state.frame; };
+  const auto checkOccurrence = [&](const video::PlaybackSnapshot& state, size_t index) {
+    ASSERT_TRUE(paused(state)) << state.message;
+    EXPECT_EQ(state.frame->pts, frames.at(index).at("pts").get<int64_t>());
+    checkFramePixels(*state.frame, frames.at(index), manifest);
+  };
+  for (const bool beforeStart : {true, false}) {
+    SCOPED_TRACE(beforeStart ? "seek before the first timestamp" : "seek to the exact shared timestamp");
+    video::VideoPlayback player;
+    player.open(directory / clip.at("file").get<std::string>());
+    const auto opened = waitForPlayback(player, paused);
+    ASSERT_TRUE(paused(opened)) << opened.message;
+    checkOccurrence(opened, 0);
+
+    const auto requested = beforeStart ? sharedPts - 40 : sharedPts;
+    ASSERT_TRUE(player.seek(requested));
+    const auto sought = waitForPlayback(player, [&](const auto& state) {
+      return paused(state) && state.frameSerial > opened.frameSerial;
+    });
+    ASSERT_EQ(sought.requestedPts, requested);
+    ASSERT_GT(sought.frameSerial, opened.frameSerial);
+    checkOccurrence(sought, beforeStart ? 0 : 2);
+
+    player.stepBackward();
+    const auto previous = waitForPlayback(player, [&](const auto& state) {
+      return paused(state) && !state.requestedPts;
+    });
+    if (beforeStart) {
+      EXPECT_EQ(previous.frameSerial, sought.frameSerial);
+    } else {
+      EXPECT_GT(previous.frameSerial, sought.frameSerial);
+    }
+    checkOccurrence(previous, beforeStart ? 0 : 1);
+
+    player.stepForward();
+    const auto next = waitForPlayback(player, [&](const auto& state) {
+      return paused(state) && state.frameSerial > previous.frameSerial;
+    });
+    ASSERT_GT(next.frameSerial, previous.frameSerial);
+    checkOccurrence(next, beforeStart ? 1 : 2);
+  }
 }
 
 } // namespace

@@ -265,10 +265,11 @@ cmake --build out/build/windows-release --target VulkanSceneRenderer video_decod
 | --- | --- | --- |
 | MP4 | H.264, 8-bit YUV 4:2:0 | Variable PTS, reordered frames, BT.709 limited range, 90° display rotation |
 | Matroska | H.264, 8-bit YUV 4:2:0 | Variable PTS, reordered frames, BT.709 limited range |
+| Matroska | FFV1, lossless RGB | Repeated opening timestamps, seeks and frame stepping |
 
-Use the [fixture generator](../tests/validation/video_pts_fixtures.py) with a
-libx264-enabled FFmpeg executable and ffprobe. It generates numbered recordings
-with known color patches and an independent decode oracle. Set
+Use the [fixture generator](../tests/validation/video_pts_fixtures.py) with
+ffprobe and an FFmpeg build that includes libx264 and FFV1. It generates
+numbered recordings with known color patches and an independent decode oracle. Set
 `CONTAINER_VIDEO_TEST_FIXTURES` to the generated directory to run the enabled
 decoder tests. The native Windows replay drives the actual controls and checks
 the presented frame counter and colors in viewport captures.
