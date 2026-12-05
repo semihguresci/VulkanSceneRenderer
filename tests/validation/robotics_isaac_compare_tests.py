@@ -322,7 +322,7 @@ class NativeFixtureTests(unittest.TestCase):
             self.assertEqual(bundle["stage"], (moved / "replay.usda").resolve(strict=True))
             self.assertEqual(manifest["provenance"]["rendererImportScale"], 2.5)
             if importlib.util.find_spec("pxr") is not None:
-                from pxr import Usd, UsdGeom
+                from pxr import Usd, UsdGeom, Vt
                 from robotics_isaac_usd_rays import verify_collider_rays
 
                 verify_dependencies(bundle)
@@ -331,6 +331,18 @@ class NativeFixtureTests(unittest.TestCase):
                 witnesses = verified["usdRayWitnesses"]
                 self.assertEqual([row["name"] for row in witnesses],
                                  ["wall-x", "wall-y", "floor", "clear", "wall-x-oblique"])
+                # Consistent but wrong semantic fields must fail even when
+                # the source identity, transforms and collision geometry match.
+                slab = stage.GetPrimAtPath(verified["products"][17]["path"])
+                with Usd.EditContext(stage, stage.GetSessionLayer()):
+                    kind = slab.GetAttribute("robotics:kind")
+                    labels = slab.GetAttribute("semantics:labels:class")
+                    kind.Set("wall")
+                    labels.Set(Vt.TokenArray(["wall"]))
+                    with self.assertRaisesRegex(RuntimeError, r"#17 IFCSLAB.*expected slab"):
+                        verify_stage(stage, bundle)
+                    kind.Clear()
+                    labels.Clear()
                 # Puncture the actual exported collider only in the anonymous
                 # session layer. Its bounds and the four original rays survive.
                 preserved = {path: path.read_bytes() for path in (bundle["scene"], bundle["stage"])}
@@ -886,6 +898,18 @@ class CopiedSdkEvidenceTests(BundleWorkspace):
         report = self.write_synthetic_evidence()
         write_json(self.worker_path, {**report, "stage": "/different sdk run/bundle/replay.usda"})
         self.assertEqual(self.verify_copy()[0], 1)
+
+    def test_rejects_wrong_non_camera_product_class_label(self):
+        for backend in ("isaac-sim", "isaac-lab"):
+            with self.subTest(backend=backend):
+                report = self.write_synthetic_evidence(backend)
+                report["stageVerification"]["products"]["17"]["labels"] = ["wall"]
+                write_json(self.worker_path, report)
+                parent = json.loads(self.parent_path.read_bytes())
+                write_json(self.parent_path, {**parent, "comparison": report})
+                status, stderr = self.verify_copy(backend)
+                self.assertEqual(status, 1, stderr)
+                self.assertIn("#17 IFCSLAB", stderr)
 
     def test_rejects_changed_camera_artifact(self):
         self.write_synthetic_evidence()

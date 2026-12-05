@@ -35,8 +35,10 @@ exercises native preparation and relocation as part of the CPU validation suite.
 
 Use a Python environment containing `usd-core`. This checks scale, the
 composed stage, material bindings and semantic labels, and compares all USD
-replay samples with the native trajectory. It casts the bundle's rays against
-the actual USD collider triangles and compares the nearest front-facing hit,
+replay samples with the native trajectory. It checks each authored semantic
+kind and class label against the expected classification of its IFC product.
+It casts the bundle's rays against the actual USD collider triangles and
+compares the nearest front-facing hit,
 distance, and signed normal with the native result. The angled ray hits a
 different X-wall triangle from the perpendicular ray. Archived payload
 fingerprints are checked against the manifest. [OpenUSD triangle intersection](https://openusd.org/dev/api/class_gf_ray.html)
@@ -119,6 +121,7 @@ python -B tests/validation/robotics_isaac_smoke.py verify-sdk-evidence `
 
 Use `--backend isaac-lab` for its corresponding output directory. The
 verifier checks that the parent result and SDK receipt agree, verifies the
-manifest and local input bytes, and rechecks the pose, collision, and camera
-evidence. The receipt retains the original stage path from the SDK host.
+manifest and local input bytes, and rechecks product labels, poses, collision,
+and camera evidence. The receipt retains the original stage path from the SDK
+host.
 The verification uses the transferred bundle and writes no output files.
