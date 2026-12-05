@@ -11,6 +11,7 @@ struct CameraArchivePlaybackSnapshot {
   std::shared_ptr<const VideoFrame> frame;
   std::optional<CameraSessionFrameRef> index;
   std::optional<int64_t> requestedSessionNs, requestedMediaNs;
+  std::optional<int64_t> pausedMediaNs;
   uint64_t frameSerial{};
   double speed{1.0};
   std::string message;

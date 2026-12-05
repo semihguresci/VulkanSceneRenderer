@@ -221,6 +221,21 @@ struct Tile {
   bool drawn{};
   std::size_t retainedBytes{};
   std::optional<double> lateMs;
+
+  std::optional<Tick> playbackPosition(const video::PlaybackSnapshot& snapshot) const {
+    if (snapshot.requestedPts && fileSeekNs) return fileSeekNs;
+    return reviewCameraPausedTimeNs(snapshot);
+  }
+
+  Tick positionForSave() const {
+    if (file) return playbackPosition(file->snapshot()).value_or(positionNs);
+    if (archive && !follow && !evidenceOnly) {
+      const auto snapshot = archive->snapshot();
+      if (snapshot.requestedMediaNs) return *snapshot.requestedMediaNs;
+      if (snapshot.pausedMediaNs) return *snapshot.pausedMediaNs;
+    }
+    return positionNs;
+  }
 };
 
 struct EvidenceFileStamp {
@@ -703,6 +718,7 @@ struct RendererFrontend::LiveCamerasState {
 
   void retirePlayback(Tile& tile) {
     if (!tile.file && !tile.archive) return;
+    tile.positionNs = tile.positionForSave();
     auto scratch = std::make_unique<Tile>();
     scratch->file = std::move(tile.file);
     scratch->archive = std::move(tile.archive);
@@ -1046,7 +1062,7 @@ struct RendererFrontend::LiveCamerasState {
       if (tile->evidenceOnly || !tile->media || (tile->source != Source::Archive && tile->source != Source::File)) return;
       if (tile->mediaJob || (tile->source == Source::Archive && !catalog) ||
           (tile->source == Source::File && !tile->file)) return;
-      util::ReviewSceneVideo settings{.positionNs = tile->positionNs, .speed = tile->savedSpeed};
+      util::ReviewSceneVideo settings{.positionNs = tile->positionForSave(), .speed = tile->savedSpeed};
       if (tile->source == Source::Archive) {
         settings.robotId = tile->robot;
         settings.cameraId = tile->camera;
@@ -1132,6 +1148,7 @@ struct RendererFrontend::LiveCamerasState {
 
   Surface refresh(Tile& tile, const std::vector<video::CameraFeedSnapshot>& live, Clock::time_point now) {
     Surface surface;
+    std::optional<Tick> playbackPosition;
     tile.view = {};
     auto& view = tile.view;
     view.id = tile.id;
@@ -1182,6 +1199,7 @@ struct RendererFrontend::LiveCamerasState {
       }
     } else if (tile.file) {
       const auto snapshot = tile.file->snapshot();
+      playbackPosition = tile.playbackPosition(snapshot);
       view.status = statusName(snapshot.status);
       view.detail = snapshot.message;
       view.playing = snapshot.status == PlaybackStatus::Playing;
@@ -1228,6 +1246,8 @@ struct RendererFrontend::LiveCamerasState {
         view.status = availabilityName(snapshot.availability);
       if (!track.firstSessionNs && snapshot.frame) view.status = "Unsynchronized";
       view.requestedTimeNs = tile.follow ? std::optional{group.cursor} : snapshot.requestedMediaNs;
+      if (!tile.follow && !tile.evidenceOnly)
+        playbackPosition = snapshot.requestedMediaNs ? snapshot.requestedMediaNs : snapshot.pausedMediaNs;
       // When crossing a declared gap, never keep drawing the old segment
       // while waiting for the tile's worker to observe the new request.
       const auto target = tile.follow ? reader->at(tile.index, group.cursor) : video::CameraSessionTimelineSample{};
@@ -1259,8 +1279,7 @@ struct RendererFrontend::LiveCamerasState {
       view.detail = tile.mediaError.empty() ? sessionError : tile.mediaError;
     }
     if (tile.source != Source::Live) {
-      const auto requested = tile.follow || tile.evidenceOnly ? std::nullopt : view.requestedTimeNs;
-      if (const auto position = requested ? requested : view.frameTimeNs) tile.positionNs = *position;
+      if (const auto position = playbackPosition ? playbackPosition : view.frameTimeNs) tile.positionNs = *position;
       if (surface.serial) surface.serial += tile.serialBase;
       view.canPlace = !tile.evidenceOnly && tile.media.has_value() && bool(surface.recorded) && !tile.mediaJob;
       if (tile.mediaJob && view.detail.empty()) view.detail = "Verifying the recorded media.";
@@ -1487,7 +1506,7 @@ void RendererFrontend::captureReviewCameraLayout(util::ReviewProject& project, b
       } else {
         saved.source = tile->source == Source::File ? SavedSource::File : SavedSource::Archive;
         saved.asset = tile->media->id;
-        saved.positionNs = tile->positionNs;
+        saved.positionNs = tile->positionForSave();
         saved.speed = tile->savedSpeed;
         if (tile->source == Source::Archive) {
           saved.robotId = tile->robot;

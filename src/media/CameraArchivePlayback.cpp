@@ -186,6 +186,7 @@ class CameraArchivePlayback::Impl {
   CameraArchivePlaybackSnapshot snapshot() const {
     const std::lock_guard lock(mutex_);
     auto snapshot = state_;
+    snapshot.pausedMediaNs = pausedMediaNs_;
     snapshot.canTogglePlayback = available() && (clock_.has_value() || playbackStart().has_value());
     return snapshot;
   }
