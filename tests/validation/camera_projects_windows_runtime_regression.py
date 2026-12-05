@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 from tempfile import mkdtemp
+import xml.etree.ElementTree as ET
 
 from camera_session_runtime_regression import (
     FRONT_ID, LATE_ID, LATE_OPTICAL_FRAME, NANOSECONDS, REAR_ID, fraction, graceful_recording, index_frames,
@@ -76,6 +77,17 @@ def independent_time(segment, frame):
 
 def make_fixture(args, work):
     paths, fingerprints, seed = fixtures(work)
+    if args.orthographic_viewport:
+        project = json.loads(seed.read_bytes())
+        viewpoint = ET.fromstring(project["viewpointStateXml"])
+        camera = viewpoint.find("PerspectiveCamera")
+        camera.tag = "OrthogonalCamera"
+        lens = camera.find("FieldOfView")
+        lens.tag = "ViewToWorldScale"
+        lens.text = "3.0"
+        xml = ET.tostring(viewpoint, encoding="unicode")
+        project.update(viewpointXml=xml, viewpointStateXml=xml)
+        write_json(seed, project)
     witness = args.archive_witness
     if witness is None:
         recorder = argparse.Namespace(**vars(args))
@@ -125,7 +137,7 @@ def make_fixture(args, work):
 
     session_time = front_entry[1]["sessionNs"]
     requested_session_time = session_time
-    if args.session_placement_only:
+    if args.session_placement_only or args.viewport_placement_only:
         session_end = front_entry[1]["sessionEndNs"]
         requested_session_time = session_time + (session_end - session_time) // 2
         require(session_time < requested_session_time < session_end,
@@ -233,7 +245,7 @@ def both_tracks_active(document, fixture):
             and independent_active(rear, fixture.independent))
 
 
-def editor_video_pixels(witness, panel_id, expected):
+def editor_video_pixels(witness, panel_id, expected, *, center_error=None):
     quad = witness.overlay[str(panel_id)]["quad"]
     x_span, y_span = math.dist(quad[0], quad[1]), math.dist(quad[0], quad[3])
     require(y_span >= 40 and math.isclose(x_span / y_span, WIDTH / HEIGHT, rel_tol=0.025),
@@ -242,6 +254,8 @@ def editor_video_pixels(witness, panel_id, expected):
         x, y = point
         top, bottom = witness.viewport
         require(top[0] <= x < bottom[0] and top[1] <= y < bottom[1], "The scene video quad was clipped")
+    if center_error is not None:
+        require(center_error <= 2.0, f"The placed video center is {center_error:.2f} px from the viewport center")
 
     def sample(x, y):
         return witness.sample(quad_position(quad, (x + .5) / WIDTH, (y + .5) / HEIGHT))
@@ -485,7 +499,7 @@ def exercise_session_placement(args, work, fixture, open_editor):
             require(state["build"]["revision"] == args.expected_revision, f"Unexpected build {state['build']}")
         return named_tile(state, FRONT_ID, "archive")
 
-    def observe_panel(author, panel_id, label):
+    def observe_panel(author, panel_id, label, *, initial=False):
         def ready(document):
             panel = nodes(document).get(panel_id)
             return (panel and panel["overlayDrawn"] and panel["video"]["sessionTime"]
@@ -496,9 +510,32 @@ def exercise_session_placement(args, work, fixture, open_editor):
         require((panel["video"]["robotId"], panel["video"]["cameraId"]) == FRONT_ID,
                 "The positioned panel selected a different camera track")
         capture = author.capture(label, visible=[panel_id])
-        editor_video_pixels(capture, panel_id, expected)
-        return {"positionNs": panel["video"]["positionNs"], "presentedTimeNs": panel["video"]["presentedTimeNs"],
-                "asset": panel["asset"], "image": str(capture.path)}
+        result = {"positionNs": panel["video"]["positionNs"], "presentedTimeNs": panel["video"]["presentedTimeNs"],
+                  "asset": panel["asset"], "image": str(capture.path)}
+        if args.viewport_placement_only:
+            client_width = capture.pixels.width / capture.scale_x
+            quad = capture.overlay[str(panel_id)]["quad"]
+            quad_center = quad_position(quad, .5, .5)
+            viewport_center = [sum(axis) * .5 for axis in zip(*capture.viewport, strict=True)]
+            result.update(quad=quad, viewport=capture.viewport, quadCenter=quad_center, viewportCenter=viewport_center,
+                          centerErrorPx=math.dist(quad_center, viewport_center), clientWidth=client_width,
+                          localTransform=panel["localTransform"], worldTransform=panel["worldTransform"],
+                          dimensions=panel["dimensions"])
+            if args.orthographic_viewport:
+                result["clipWRow"] = [column[3] for column in state["camera"]["unjitteredViewProjColumns"]]
+            write_json(work / f"{label}-geometry.json", result)
+            if args.orthographic_viewport:
+                require(result["clipWRow"] == [0.0, 0.0, 0.0, 1.0],
+                        f"The placed panel was not rendered with the orthographic camera: {result['clipWRow']}")
+            require(capture.viewport[1][0] < client_width,
+                    "The right dock did not reserve space in the scene viewport")
+        editor_video_pixels(capture, panel_id, expected, center_error=result.get("centerErrorPx") if initial else None)
+        if args.narrow_viewport:
+            require(max(panel["dimensions"]) < 1.59, "The narrow viewport did not scale down the default 1.6 m panel")
+        elif args.viewport_placement_only:
+            require(math.isclose(max(panel["dimensions"]), 1.6, abs_tol=1e-6),
+                    "Centering the panel changed the default size even though the full image fits")
+        return result
 
     def place(author):
         verify_loaded(author, fixture.seed.name, require_objects=False)
@@ -521,11 +558,12 @@ def exercise_session_placement(args, work, fixture, open_editor):
         placed = row(state, panel_id)
         placed_position = placed["video"]["positionNs"]
         set_player_visible(author, False)
-        author.reveal_panel()
-        author.select(placed["name"], "video")
-        author.edit(panel_id, name=VIDEO_NAME, position=VIDEO_ORIGIN, dimensions=VIDEO_DIMENSIONS)
-        panel = observe_panel(author, panel_id, "placed-session-frame")
-        require(panel["positionNs"] == placed_position, "Editing the panel pose changed its original playback cursor")
+        if not args.viewport_placement_only:
+            author.reveal_panel()
+            author.select(placed["name"], "video")
+            author.edit(panel_id, name=VIDEO_NAME, position=VIDEO_ORIGIN, dimensions=VIDEO_DIMENSIONS)
+        panel = observe_panel(author, panel_id, "placed-session-frame", initial=True)
+        require(panel["positionNs"] == placed_position, "The panel position changed after initial placement")
         save(author, destination)
         return panel_id, tile, source, panel
 
@@ -538,6 +576,8 @@ def exercise_session_placement(args, work, fixture, open_editor):
 
     def reopen(author):
         verify_loaded(author, destination.name, require_objects=True)
+        if args.viewport_placement_only:
+            author.reveal_panel()
         panel = observe_panel(author, panel_id, "reopened-session-frame")
         tile = wait_following_frame(show_player(author))
         require(tile["id"] == original_tile["id"] and panel["asset"] == authored["asset"],
@@ -545,6 +585,11 @@ def exercise_session_placement(args, work, fixture, open_editor):
         return panel
 
     reopened = open_editor("session-placement-reopened", destination, reopen)
+    if args.viewport_placement_only:
+        for panel in (persisted_panel, reopened):
+            check_transform(panel["localTransform"], authored["localTransform"], "Saved camera panel transform")
+            require(panel["dimensions"] == authored["dimensions"], "Saving and reopening changed the camera panel dimensions")
+        check_transform(reopened["worldTransform"], authored["worldTransform"], "Reopened camera panel world transform")
     positions = {"authored": authored["positionNs"], "saved": persisted_panel["video"]["positionNs"],
                  "reopened": reopened["positionNs"]}
     report = {"project": str(destination), "source": source, "authored": authored, "reopened": reopened,
@@ -559,8 +604,9 @@ def exercise(args, probe, work, fixture, profile):
     (work / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="ascii")
     env = {**os.environ, "VK_LAYER_SETTINGS_PATH": str(work), "VK_LOADER_DEBUG": "layer",
            "VK_LOADER_LAYERS_DISABLE": "~implicit~"}
+    width = "1280" if args.narrow_viewport else "1720"
     common = [
-        "--hidden", "--validation", "--width", "1720", "--height", "1640", "--msaa", "1",
+        "--hidden", "--validation", "--width", width, "--height", "1640", "--msaa", "1",
         "--no-taa", "--no-bloom", "--no-ddgi", "--no-ray-query", "--no-native-ray-cache",
         "--render-technique", "deferred-raster", "--sky", "plain", "--asset-cache-dir", str(work / "cache"),
         "--camera-position", *map(str, CAMERA), "--camera-target", "0", "0", "0", "--camera-fov", "43",
@@ -574,7 +620,7 @@ def exercise(args, probe, work, fixture, profile):
             options.extend(["--live-cameras", str(profile)])
         return run_editor(probe, work, label, env, options, operation)
 
-    if args.session_placement_only:
+    if args.session_placement_only or args.viewport_placement_only:
         return exercise_session_placement(args, work, fixture, open_editor)
 
     def author_project(author):
@@ -677,7 +723,16 @@ def main():
     focused.add_argument("--fixture-only", action="store_true", help="Verify archive bytes and independent frame IDs without Vulkan")
     focused.add_argument("--session-placement-only", action="store_true",
                          help="Check the exact shared session cursor when placing and reopening video")
+    focused.add_argument("--viewport-placement-only", action="store_true",
+                         help="Check that a newly placed video panel fits within the docked scene viewport")
+    placement = parser.add_mutually_exclusive_group()
+    placement.add_argument("--narrow-viewport", action="store_true",
+                           help="Force the panel to scale down in the viewport placement check")
+    placement.add_argument("--orthographic-viewport", action="store_true",
+                           help="Run the viewport placement check with a restored orthographic camera")
     args = parser.parse_args()
+    if (args.narrow_viewport or args.orthographic_viewport) and not args.viewport_placement_only:
+        parser.error("--narrow-viewport and --orthographic-viewport require --viewport-placement-only")
     require(args.archive_witness or args.mediamtx, "Provide --archive-witness or a loopback --mediamtx executable")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     args.build_dir = args.build_dir.resolve(strict=True)
@@ -693,9 +748,10 @@ def main():
                             "committedDependencyCount": len(fixture.committed_dependencies),
                             "following": vars(fixture.following), "independent": vars(fixture.independent),
                             "panel": vars(fixture.panel)}}
-    if args.session_placement_only:
+    if args.session_placement_only or args.viewport_placement_only:
         probe = args.probe_exe or build_camera_project_probe(args.build_dir, work)
-        evidence["sessionPlacement"] = exercise(args, probe, work, fixture, None)
+        lane = "viewportPlacement" if args.viewport_placement_only else "sessionPlacement"
+        evidence[lane] = exercise(args, probe, work, fixture, None)
         evidence["probeExecutable"] = str(probe)
     elif not args.fixture_only:
         probe = args.probe_exe or build_camera_project_probe(args.build_dir, work)

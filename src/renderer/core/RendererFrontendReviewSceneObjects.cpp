@@ -391,6 +391,47 @@ public:
     return quad;
   }
 
+  glm::dmat4 fitPanel(const ui::GuiPanelBounds& bounds, glm::dvec3 preferredOrigin,
+                     std::array<double, 2>& dimensions) const {
+    const glm::dvec2 offset = glm::dvec2(bounds.position) - glm::dvec2(viewport_->Pos.x, viewport_->Pos.y);
+    const auto minimum = glm::max(offset, glm::dvec2(0.0));
+    const auto maximum = glm::min(offset + glm::dvec2(bounds.size), viewportPixels_);
+    if (!glm::all(glm::greaterThan(maximum, minimum)))
+      throw std::runtime_error("The viewport has no room to place the video panel.");
+
+    const auto preferredClip = projection_ * glm::dvec4(preferredOrigin, 1.0);
+    const auto preferredDepth = preferredClip.z / preferredClip.w;
+    if (!(preferredClip.w > 0.0 && std::isfinite(preferredDepth)))
+      throw std::runtime_error("The active camera could not place the video panel.");
+    // Keep the preferred depth inside the camera's near and far planes.
+    const auto depth = std::clamp(preferredDepth, 1e-5, 1.0 - 1e-5);
+    const auto inverse = glm::inverse(projection_);
+    const auto worldAt = [&](glm::dvec2 pixel) {
+      const auto uv = pixel / viewportPixels_;
+      const auto point = inverse * glm::dvec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+      return glm::dvec3(point) / point.w;
+    };
+
+    const auto center = (minimum + maximum) * 0.5;
+    const auto origin = worldAt(center);
+    const auto right = worldAt({maximum.x, center.y}) - origin;
+    const auto up = worldAt({center.x, minimum.y}) - origin;
+    const auto halfWidth = glm::length(right);
+    const auto halfHeight = glm::length(up);
+    if (!(std::isfinite(halfWidth) && halfWidth > 0.0 && std::isfinite(halfHeight) && halfHeight > 0.0))
+      throw std::runtime_error("The active camera could not place the video panel.");
+
+    // Use up to 90% of the visible width or height while preserving the aspect ratio.
+    const auto scale = std::min({1.0, 1.8 * halfWidth / dimensions[0], 1.8 * halfHeight / dimensions[1]});
+    dimensions[0] *= scale;
+    dimensions[1] *= scale;
+    const auto horizontal = right / halfWidth;
+    const auto vertical = up / halfHeight;
+    const auto normal = glm::normalize(glm::cross(horizontal, vertical));
+    return {glm::dvec4(horizontal, 0), glm::dvec4(vertical, 0),
+            glm::dvec4(normal, 0), glm::dvec4(origin, 1)};
+  }
+
 private:
   ImVec2 pixel(const MeasurementProjectedPoint& point) const {
     return {viewport_->Pos.x + static_cast<float>(point.screenPixels.x),
@@ -1106,17 +1147,17 @@ void RendererFrontend::placeReviewCameraPanel(std::string_view assetId, const ut
   if (!asset || !subs_.guiManager) throw std::invalid_argument("Open a recorded source before placing its video.");
   auto& state = *authoredScene_;
   auto& controls = subs_.guiManager->reviewSceneObjectControls();
+  const auto& camera = buffers_.cameraData;
+  const auto distance = std::max(2.5, 1.7 * std::max(dimensions[0], dimensions[1]));
+  const auto forward = glm::normalize(glm::dvec3(camera.cameraForward));
+  const auto preferredOrigin = glm::dvec3(camera.cameraWorldPosition) + distance * forward;
+  const auto viewport = subs_.guiManager->workspaceLayout(
+      !svc_.config.liveRobotSensorPath.empty(), bimTwin_.has_value()).center;
+  const glm::dmat4 projection(camera.unjitteredViewProj);
+  const auto pose = Projector(projection).fitPanel(viewport, preferredOrigin, dimensions);
   Node panel{.id = state.nextId(), .kind = Kind::Video, .asset = asset->id, .dimensions = dimensions, .video = settings};
   panel.name = settings.cameraId.empty() ? "Video panel" : settings.robotId + " / " + settings.cameraId;
-  const auto& camera = buffers_.cameraData;
-  const auto forward = glm::normalize(glm::dvec3(camera.cameraForward));
-  const auto up = std::abs(forward.y) < .99 ? glm::dvec3(0, 1, 0) : glm::dvec3(0, 0, 1);
-  const auto right = glm::normalize(glm::cross(forward, up));
-  const auto vertical = glm::cross(right, forward);
-  const auto distance = std::max(2.5, 1.7 * std::max(dimensions[0], dimensions[1]));
-  const auto origin = glm::dvec3(camera.cameraWorldPosition) + distance * forward;
-  panel.localTransform = elements(glm::dmat4(glm::dvec4(right, 0), glm::dvec4(vertical, 0),
-      glm::dvec4(-forward, 0), glm::dvec4(origin, 1)));
+  panel.localTransform = elements(pose);
   auto next = state.document;
   next.nodes.push_back(panel);
   util::ValidateReviewSceneObjects(next);
