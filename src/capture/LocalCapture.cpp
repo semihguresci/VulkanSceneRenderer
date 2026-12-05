@@ -521,8 +521,11 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
     checkRenderer();
   } catch (const RendererStartupError& error) {
     renderer["status"] = "startup-failed";
+    const auto* action = error.exitStatus == detail::windowsPathTooLongExitStatus
+        ? "Move the runtime to a shorter Windows path."
+        : "Restore the complete matching Windows x64 package. Check the Microsoft Visual C++ x64 Redistributable and the Vulkan 1.4 loader prerequisites.";
     renderer["error"] = {{"stage", "renderer-startup"}, {"message", error.what()}, {"exitStatus", error.exitStatus},
-        {"action", "Restore the complete matching Windows x64 package. Check the Microsoft Visual C++ x64 Redistributable and the Vulkan 1.4 loader prerequisites."}};
+        {"action", action}};
   } catch (const std::exception& error) {
     renderer["error"] = {{"message", safeDiagnostic(error.what())},
                          {"action", "Use the matching VulkanSceneRenderer from the complete dataset capture package."}};

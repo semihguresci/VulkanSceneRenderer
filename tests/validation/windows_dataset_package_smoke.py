@@ -67,6 +67,7 @@ HELP_INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
 SMOKE_APP_ID = "VulkanSceneRenderer.Windows.x64.Smoke"
 RELEASE_APP_ID = "VulkanSceneRenderer.Windows.x64"
 WINDOWS_MAX_PATH = 260
+DEEP_RUNTIME_DIRECTORY_UNITS = 224
 SAMPLE = "assembly:0"
 SIZE = (128, 96)
 FRAME = "frame-00000000"
@@ -203,6 +204,13 @@ def windows_path_units(path):
 
 
 def extract_archive(archive, work, *, require_preview_local_links=True, deep_runtime_path=False):
+    runtime = work / "relocated ZIP runtime"
+    if deep_runtime_path:
+        require(work.is_absolute() and not str(work).startswith(("\\\\?\\", "\\\\.\\")),
+                f"Expected an ordinary absolute Windows output path: {work}")
+        name_units = DEEP_RUNTIME_DIRECTORY_UNITS - windows_path_units(work) - 1
+        require(name_units > 0, "Use a shorter --output to leave room for the deep runtime directory")
+        runtime = work / runtime.name[:name_units].rstrip().ljust(name_units, "-")
     digest = verify_archive_checksum(archive)
     extracted = work / "zip extraction"
     extracted.mkdir()
@@ -216,15 +224,6 @@ def extract_archive(archive, work, *, require_preview_local_links=True, deep_run
             names.add(name)
         require(bool(names), f"Empty ZIP package: {archive}")
         package.extractall(extracted)
-    runtime = work / "relocated ZIP runtime"
-    if deep_runtime_path:
-        nested = work
-        while windows_path_units(runtime) < WINDOWS_MAX_PATH + 20:
-            nested /= "nested Windows runtime destination"
-            runtime = nested / runtime.name
-        require(runtime.is_absolute() and not str(runtime).startswith(("\\\\?\\", "\\\\.\\")),
-                f"Expected an ordinary absolute Windows runtime path: {runtime}")
-        runtime.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + 5
     while True:
         try:
@@ -240,11 +239,17 @@ def extract_archive(archive, work, *, require_preview_local_links=True, deep_run
                "version": info["version"], "sourceCommit": info["source_commit"],
                "verifiedPayloadFiles": len(info["runtime_sha256"])}
     if deep_runtime_path:
-        receipt["windowsPathUtf16Units"] = {
+        shader = max((runtime / "spv_shaders").glob("*.spv"), key=lambda path: (windows_path_units(path), path.name))
+        lengths = {
             "runtimeDirectory": windows_path_units(runtime),
             "captureExecutable": windows_path_units(runtime / "ContainerCapture.exe"),
             "rendererExecutable": windows_path_units(runtime / "VulkanSceneRenderer.exe"),
+            "longestShader": windows_path_units(shader),
         }
+        require(max(lengths["captureExecutable"], lengths["rendererExecutable"]) < WINDOWS_MAX_PATH < lengths["longestShader"],
+                f"Expected both executables below MAX_PATH and an archived shader above it: {lengths}")
+        receipt["windowsPathUtf16Units"] = lengths
+        receipt["longestShaderPath"] = str(shader)
     if "offline_help" in info:
         receipt["verifiedOfflineHelpPages"] = len(info["offline_help"])
     return runtime, receipt
@@ -259,10 +264,7 @@ class Runner:
 
     def run(self, name, *command, expected=0):
         args = [str(arg) for arg in command]
-        # On Windows, CreateProcessW limits the module token to MAX_PATH when lpApplicationName is null.
-        executable = args[0] if os.name == "nt" and windows_path_units(args[0]) >= WINDOWS_MAX_PATH else None
-        result = subprocess.run(args, executable=executable, cwd=self.cwd, env=self.env,
-                                stdin=subprocess.DEVNULL, capture_output=True,
+        result = subprocess.run(args, cwd=self.cwd, env=self.env, stdin=subprocess.DEVNULL, capture_output=True,
                                 timeout=self.timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         (self.directory / f"{name}.stdout").write_bytes(result.stdout)
         (self.directory / f"{name}.stderr").write_bytes(result.stderr)
@@ -1603,7 +1605,7 @@ def main(argv=None):
     parser.add_argument("--release-installers", action="store_true",
                         help="Exercise the ordinary installer identity on a clean host instead of the smoke identity")
     parser.add_argument("--deep-runtime-path", action="store_true",
-                        help="Relocate the ZIP runtime beyond MAX_PATH and run the dataset and editor smoke")
+                        help="Run the ZIP dataset and editor smoke with packaged shader paths beyond MAX_PATH")
     parser.add_argument("--expect-vulkan-loader-retirement", action="store_true",
                         help="Verify an installer upgrade from a bundled Vulkan loader to the installed system loader")
     parser.add_argument("--expect-modified-vulkan-loader-collision", action="store_true",

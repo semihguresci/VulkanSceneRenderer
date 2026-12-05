@@ -347,9 +347,10 @@ Windows x64 Vulkan 1.3 loader with `--old-vulkan-loader PATH`. The harness
 uses the supplied DLL only in a scratch copy of the renderer.
 
 On Windows with Win32 long paths enabled, add `--deep-runtime-path` to the ZIP
-check to run the packaged CLI and editor from a relocated runtime whose
-executable paths exceed 260 UTF-16 code units. The test starts them from a
-separate working directory and exercises capture and dataset review.
+check to run the packaged CLI and editor with shader file paths longer than
+260 UTF-16 code units. The test starts both programs from a separate working
+directory and exercises capture and dataset review. Keep the executable paths
+within the Windows loader's launch limit.
 
 ```powershell
 python -B tests/validation/windows_dataset_package_smoke.py `

@@ -165,6 +165,8 @@ std::wstring quoteArgument(const std::wstring& argument) {
 const char* rendererStartupMessage(uint32_t status) noexcept {
   // CreateProcess can succeed before Windows resolves the renderer's DLL imports.
   switch (status) {
+    case windowsPathTooLongExitStatus:
+      return "Windows could not start the renderer because a startup path was too long.";
     case 0xC0000135u: // STATUS_DLL_NOT_FOUND
       return "Windows could not start the renderer because a required DLL was missing.";
     case 0xC0000138u: // STATUS_ORDINAL_NOT_FOUND
@@ -181,7 +183,6 @@ const char* rendererStartupMessage(uint32_t status) noexcept {
 uint32_t runProcess(const std::vector<fs::path>& arguments, const fs::path& log,
                     std::optional<std::chrono::milliseconds> timeout = {}) {
   const auto& executable = arguments.front();
-  const auto nativeExecutable = util::nativeFilePath(executable);
   std::wstring command;
   for (const auto& arg : arguments) {
     if (!command.empty()) command.push_back(L' ');
@@ -220,7 +221,7 @@ uint32_t runProcess(const std::vector<fs::path>& arguments, const fs::path& log,
   // are discovered beside the executable and the capture arguments are absolute.
   while (workingDirectory.native().size() >= MAX_PATH - 1 && workingDirectory.has_relative_path())
     workingDirectory = workingDirectory.parent_path();
-  if (!CreateProcessW(nativeExecutable.c_str(), command.data(), nullptr, nullptr, TRUE,
+  if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
                       CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
                       workingDirectory.c_str(), &startup.StartupInfo, &process))
     winProcessError("start VulkanSceneRenderer");
@@ -342,6 +343,11 @@ void capture(const std::vector<fs::path>& args, const fs::path& log, bool valida
     }
     return;
   }
+#ifdef _WIN32
+  if (exitStatus == windowsPathTooLongExitStatus)
+    throw CaptureError(ErrorCode::UnavailableRuntime, std::string(rendererStartupMessage(exitStatus)) +
+                       " Move the runtime to a shorter Windows path.");
+#endif
   const auto tail = logTail(log, 4096);
   const auto lower = lowercase(tail);
   const auto code = lower.contains("no vulkan device") || lower.contains("no compatible vulkan device") ||
