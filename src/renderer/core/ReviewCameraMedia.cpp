@@ -25,7 +25,7 @@ uint64_t magnitude(int64_t value) {
 }
 
 uint64_t roundedNanosecondMagnitude(int64_t pts, video::TimeBase clock) {
-  constexpr auto overflow = minTimeMagnitude + 1;
+  constexpr auto overflow = (std::numeric_limits<uint64_t>::max)();
   const auto numerator = uint64_t(clock.numerator) * 1'000'000'000;
   const auto denominator = uint64_t(clock.denominator);
   const auto ticks = magnitude(pts);
@@ -128,7 +128,7 @@ std::optional<int64_t> reviewCameraTimeNs(std::optional<int64_t> pts, video::Tim
   return *pts < 0 ? -int64_t(ns) : int64_t(ns);
 }
 
-std::optional<int64_t> reviewCameraPtsAt(int64_t ns, video::TimeBase clock) {
+std::optional<ReviewCameraSeekTarget> reviewCameraSeekAt(int64_t ns, video::TimeBase clock) {
   if (clock.numerator <= 0 || clock.denominator <= 0) return {};
   const auto requested = magnitude(ns);
   const auto atOrBefore = [&](int64_t pts) {
@@ -146,7 +146,10 @@ std::optional<int64_t> reviewCameraPtsAt(int64_t ns, video::TimeBase clock) {
     if (atOrBefore(middle)) lower = middle;
     else upper = middle - 1;
   }
-  return lower;
+  const auto rounded = roundedNanosecondMagnitude(lower, clock);
+  // The preceding tick can lie just below the signed nanosecond range.
+  const auto tickNs = lower < 0 ? uint64_t{0} - rounded : rounded;
+  return ReviewCameraSeekTarget{lower, static_cast<uint64_t>(ns) - tickNs};
 }
 
 } // namespace container::renderer

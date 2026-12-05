@@ -206,7 +206,23 @@ class CameraArchivePlayback::Impl {
     // A seek to the end clears the preview, but Play still restarts the track.
     if (state_.status == Status::Ended) return 0;
     if (pausedMediaNs_) return pausedMediaNs_;
-    return state_.frame && state_.index ? state_.index->mediaNs : std::nullopt;
+    if (!state_.frame || !state_.index || !state_.index->mediaNs) return std::nullopt;
+    const auto &frame = *state_.index;
+    const auto start = *frame.mediaNs;
+    if (state_.status != Status::Paused || following_ || !frame.mediaEndNs || *frame.mediaEndNs <= start)
+      return start;
+    const auto end = *frame.mediaEndNs;
+    if (const auto time = state_.requestedMediaNs; time && *time >= start && *time < end)
+      return time;
+    const auto time = state_.requestedSessionNs;
+    if (!time || !frame.sessionNs || !frame.sessionEndNs || *time < *frame.sessionNs || *time >= *frame.sessionEndNs)
+      return start;
+    // Map the relative position within the frame's half-open session interval.
+    const auto sessionOffset = static_cast<uint64_t>(*time) - static_cast<uint64_t>(*frame.sessionNs);
+    const auto sessionDuration = static_cast<uint64_t>(*frame.sessionEndNs) - static_cast<uint64_t>(*frame.sessionNs);
+    const auto mediaDuration = end - start;
+    const auto offset = static_cast<long double>(sessionOffset) * mediaDuration / sessionDuration;
+    return offset >= static_cast<long double>(mediaDuration) ? end - 1 : start + static_cast<int64_t>(offset);
   }
 
   void advanceRevision(bool interrupt) {

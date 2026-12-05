@@ -28,6 +28,12 @@ struct ReviewCameraAssetUnavailable : std::runtime_error {
     const util::ReviewSceneAsset&, std::stop_token = {});
 
 [[nodiscard]] std::optional<int64_t> reviewCameraTimeNs(std::optional<int64_t> pts, video::TimeBase clock);
-[[nodiscard]] std::optional<int64_t> reviewCameraPtsAt(int64_t ns, video::TimeBase clock);
+
+struct ReviewCameraSeekTarget {
+  int64_t pts{};
+  uint64_t nanosecondsAfterPts{};
+};
+
+[[nodiscard]] std::optional<ReviewCameraSeekTarget> reviewCameraSeekAt(int64_t ns, video::TimeBase clock);
 
 } // namespace container::renderer

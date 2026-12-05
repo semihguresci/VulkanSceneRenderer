@@ -18,6 +18,10 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using Status = PlaybackStatus;
 
+long double secondsFromTicks(long double ticks, TimeBase base) {
+  return ticks * base.numerator / base.denominator;
+}
+
 struct PlaybackClock {
   Clock::time_point anchor;
   int64_t originPts{};
@@ -40,7 +44,7 @@ struct PlaybackClock {
     const uint64_t offset = nextPts >= originPts
         ? static_cast<uint64_t>(nextPts) - static_cast<uint64_t>(originPts) : 0;
     const long double ticks = static_cast<long double>(offset) + std::max<int64_t>(0, duration);
-    const long double target = ticks * base.numerator / base.denominator;
+    const long double target = secondsFromTicks(ticks, base);
     const long double delay = (target - positionAt(now)) / speed;
     // Break unusually long timestamp gaps into bounded, interruptible waits.
     const auto wait = std::chrono::duration<long double>(std::clamp(delay, 0.0L, 3600.0L));
@@ -66,7 +70,8 @@ public:
     changed_.notify_all();
   }
 
-  bool request(Action action, std::filesystem::path path = {}, int64_t pts = 0) {
+  bool request(Action action, std::filesystem::path path = {}, int64_t pts = 0,
+               uint64_t nanosecondsAfterPts = 0) {
     std::scoped_lock lock(mutex_);
     if (!backend_) return false;
     if (action == Action::Open) {
@@ -91,7 +96,7 @@ public:
     }
     if (action == Action::Open || action == Action::Close || action == Action::Seek)
       interrupt_.request_stop();
-    pending_ = Command{action, std::move(path), pts};
+    pending_ = Command{action, std::move(path), pts, nanosecondsAfterPts};
     if (action == Action::Toggle && state_.status == Status::Playing)
       pending_->pausePosition = clock_->positionAt(Clock::now());
     ++ticket_;
@@ -120,6 +125,7 @@ private:
     Action action;
     std::filesystem::path path;
     int64_t pts;
+    uint64_t nanosecondsAfterPts;
     std::optional<long double> pausePosition{};
   };
 
@@ -249,8 +255,17 @@ private:
       preparePreview(frame);
       std::scoped_lock lock(mutex_);
       if (ticket != ticket_) return;
-      if (frame) present(std::move(*frame), Status::Paused);
-      else state_.status = input.action == Action::Previous ? Status::Paused : Status::Ended;
+      if (frame) {
+        if (input.action == Action::Seek && input.pts >= frame->pts) {
+          const auto ticks = static_cast<uint64_t>(input.pts) - static_cast<uint64_t>(frame->pts);
+          const auto elapsed = secondsFromTicks(static_cast<long double>(ticks), source.decoder->description().timeBase) +
+                               static_cast<long double>(input.nanosecondsAfterPts) / 1'000'000'000;
+          clock_ = PlaybackClock{Clock::now(), frame->pts, state_.speed, elapsed};
+        }
+        present(std::move(*frame), Status::Paused);
+      } else {
+        state_.status = input.action == Action::Previous ? Status::Paused : Status::Ended;
+      }
       return;
     }
 
@@ -377,7 +392,9 @@ void VideoPlayback::togglePlayback() { impl_->request(Impl::Action::Toggle); }
 void VideoPlayback::stepBackward() { impl_->request(Impl::Action::Previous); }
 void VideoPlayback::stepForward() { impl_->request(Impl::Action::Step); }
 void VideoPlayback::setSpeed(double speed) { impl_->setSpeed(speed); }
-bool VideoPlayback::seek(int64_t pts) { return impl_->request(Impl::Action::Seek, {}, pts); }
+bool VideoPlayback::seek(int64_t pts, uint64_t nanosecondsAfterPts) {
+  return impl_->request(Impl::Action::Seek, {}, pts, nanosecondsAfterPts);
+}
 void VideoPlayback::close() { impl_->request(Impl::Action::Close); }
 PlaybackSnapshot VideoPlayback::snapshot() const { return impl_->snapshot(); }
 

@@ -33,8 +33,9 @@ public:
   void stepBackward();
   void stepForward();
   void setSpeed(double speed);
-  // Returns whether the worker accepted the request for decoding.
-  bool seek(int64_t pts);
+  // Decode the covering frame at pts. Play also honors an optional sub-tick
+  // offset from a finer-grained timeline. Returns whether the seek was queued.
+  bool seek(int64_t pts, uint64_t nanosecondsAfterPts = 0);
   void close();
   [[nodiscard]] PlaybackSnapshot snapshot() const;
 

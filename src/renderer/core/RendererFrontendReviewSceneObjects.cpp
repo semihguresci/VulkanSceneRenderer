@@ -554,9 +554,9 @@ struct ReviewVideoPanel {
       auto view = file->snapshot();
       if (view.speed != settings.speed) file->setSpeed(settings.speed);
       if (seek && view.description) {
-        const auto pts = reviewCameraPtsAt(settings.positionNs, view.description->timeBase);
-        if (!pts) throw std::invalid_argument("The nanosecond position is outside this video's PTS range.");
-        file->seek(*pts);
+        const auto target = reviewCameraSeekAt(settings.positionNs, view.description->timeBase);
+        if (!target) throw std::invalid_argument("The nanosecond position is outside this video's PTS range.");
+        file->seek(target->pts, target->nanosecondsAfterPts);
         issuedPosition = settings.positionNs;
         presented.reset();
         view = file->snapshot();
