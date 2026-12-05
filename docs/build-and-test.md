@@ -361,6 +361,23 @@ For builds that use `SHA256SUMS.txt`, keep each release in a separate directory
 with its matching checksum file. Pass the newer installer's ZIP to `--archive`.
 Both builds need the shipping Dataset Review commands described above.
 
+For a transfer to another machine, prepare one qualification ZIP from the two
+ordinary releases. The preparer verifies each Setup descriptor, archived
+payload, and checksum, then includes the Python standard-library verifier
+and a README with the command for those exact versions. On the offline
+machine, extract the handoff and run the README command from its root.
+
+```powershell
+$older = 'out/packages/0.1.0-preview.1/VulkanSceneRenderer-0.1.0-preview.1-windows-x64'
+$newer = 'out/packages/0.1.1-preview.1/VulkanSceneRenderer-0.1.1-preview.1-windows-x64'
+python -B tests/validation/prepare_windows_dataset_qualification.py `
+  --installer-v1 "$older-setup.exe" --installer-v2 "$newer-setup.exe" `
+  --output out/dataset-offline-qualification.zip
+```
+
+In an existing checkout, run the same lifecycle directly against the release
+artifacts.
+
 ```powershell
 $older = 'out/packages/0.1.0-preview.1/VulkanSceneRenderer-0.1.0-preview.1-windows-x64'
 $newer = 'out/packages/0.1.1-preview.1/VulkanSceneRenderer-0.1.1-preview.1-windows-x64'
