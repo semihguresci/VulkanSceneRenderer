@@ -46,7 +46,8 @@ struct CameraWorkspaceTileView {
   std::optional<std::int64_t> frameTimeNs, requestedTimeNs, sessionTimeNs;
   std::optional<double> ageMs, skewMs;
   double speed{1.0};
-  bool playing{}, liveHeld{}, canSeek{}, followsSession{}, sessionEligible{}, sessionUnavailable{};
+  bool playing{}, canTogglePlayback{}, canSeek{}, followsSession{}, sessionEligible{}, sessionUnavailable{};
+  bool liveHeld{};
   bool canPlace{}, canRelink{}, hasLiveProfile{true};
   double displayAspectRatio{};
 };

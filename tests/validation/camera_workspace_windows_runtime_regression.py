@@ -51,6 +51,8 @@ namespace camera_workspace_test {
 inline std::uint64_t currentTile{};
 inline int imageFrame{};
 inline nlohmann::json images = nlohmann::json::object();
+inline int widgetFrame{};
+inline nlohmann::json widgets = nlohmann::json::object();
 struct TileScope {
   explicit TileScope(std::uint64_t id) { currentTile = id; }
   ~TileScope() { currentTile = 0; }
@@ -60,6 +62,15 @@ inline bool observe(std::string_view label, bool result) {
   if (!label.starts_with("##")) label = label.substr(0, label.find("##"));
   auto key = std::string(label);
   if (currentTile) key += ":" + std::to_string(currentTile);
+  if (widgetFrame != ImGui::GetFrameCount()) {
+    widgetFrame = ImGui::GetFrameCount();
+    widgets = nlohmann::json::object();
+  }
+  const auto origin = ImGui::GetMainViewport()->Pos;
+  const auto lower = ImGui::GetItemRectMin(), upper = ImGui::GetItemRectMax();
+  widgets[key] = {{"visible", ImGui::IsItemVisible()},
+      {"disabled", bool(GImGui->LastItemData.ItemFlags & ImGuiItemFlags_Disabled)},
+      {"center", {(lower.x + upper.x) / 2 - origin.x, (lower.y + upper.y) / 2 - origin.y}}};
   return keyboard_review_test::ObserveNativeWidget(key, result);
 }
 
@@ -105,6 +116,8 @@ PANEL_OBSERVATION = r"""
       }
       if (camera_workspace_test::imageFrame == context->FrameCount)
         result["cameraImages"] = camera_workspace_test::images;
+      if (camera_workspace_test::widgetFrame == context->FrameCount)
+        result["cameraWidgetStates"] = camera_workspace_test::widgets;
 """
 
 FRAME_OBSERVATION = r"""
@@ -642,6 +655,63 @@ def verify_archive_exact_eof(workspace, track):
     workspace.click(f"##Playback speed:{tile_id}")
     workspace.click(f"0.25×:{tile_id}")
     workspace.wait("slower independent archive playback", lambda doc: tile(doc)["speed"] == .25)
+
+    def control_state(label):
+        key = f"{label}:{tile_id}"
+        state = workspace.ui().get("cameraWidgetStates", {}).get(key)
+        require(state and state["visible"], f"The actual native camera control {key} was not visible: {state}")
+        return state
+
+    def capture_controls(name):
+        screenshot = workspace.editor.capture(name + ".png")
+        receipt = screenshot.with_suffix(".png.capture.json")
+        workspace.editor.wait("camera control screenshot receipt", receipt.is_file, timeout=12)
+        require(json.loads(receipt.read_bytes())["includesUi"], f"Camera control screenshot omitted UI: {receipt}")
+        return str(screenshot)
+
+    ready_widgets = workspace.ui().get("nativeWidgets", {})
+    require(f"Play:{tile_id}" in ready_widgets, "Play must remain available on a decoded independent archive frame")
+    workspace.enter(f"##CameraTileTimeNs:{tile_id}", -1)
+    before_start = workspace.wait("a before-start archive seek to clear the preview", lambda doc:
+                                  tile(doc)["requestedTimeNs"] == -1 and tile(doc)["frameId"] is None
+                                  and not tile(doc)["visible"] and not tile(doc)["playing"])
+    before_start_widgets = workspace.ui().get("nativeWidgets", {})
+    before_start_image = capture_controls("archive-before-start-play")
+    write_json(workspace.editor.work / "archive-before-start-play.json",
+               {"tile": tile(before_start), "enabledWidgets": before_start_widgets, "screenshot": before_start_image})
+    # Existing probes omit disabled items from nativeWidgets. Check this first
+    # so the unmodified pre-fix probe remains a direct native red baseline.
+    require(f"Play:{tile_id}" not in before_start_widgets,
+            "Play must be disabled at a blank before-start archive position; the native widget is still enabled")
+    for label in ("Seek tile", "Previous frame"):
+        require(f"{label}:{tile_id}" in before_start_widgets,
+                f"{label} must remain available to recover from a blank archive position")
+    before_start_controls = {label: control_state(label) for label in ("Play", "Seek tile", "Previous frame")}
+    require(before_start_controls["Play"]["disabled"],
+            f"Play must be disabled at a blank before-start archive position: {before_start_controls}")
+    for label in ("Seek tile", "Previous frame"):
+        require(not before_start_controls[label]["disabled"],
+                f"{label} must remain available to recover from a blank archive position")
+    workspace.editor.keyboard("click", position=[round(axis) for axis in before_start_controls["Play"]["center"]])
+    disabled_play = workspace.observe()
+    require(tile(disabled_play)["requestedTimeNs"] == -1 and tile(disabled_play)["frameId"] is None
+            and not tile(disabled_play)["visible"] and not tile(disabled_play)["playing"],
+            "Clicking the disabled native Play button changed the blank archive state")
+    workspace.click(f"Previous frame:{tile_id}")
+    recovered_previous = workspace.wait("Previous to recover the first indexed frame from before-start", first_visible)
+    ready_play = control_state("Play")
+    require(not ready_play["disabled"], "Recovering an archive frame must enable Play")
+
+    workspace.enter(f"##CameraTileTimeNs:{tile_id}", -1)
+    workspace.wait("a second before-start archive seek to clear the preview", lambda doc:
+                   tile(doc)["requestedTimeNs"] == -1 and tile(doc)["frameId"] is None and not tile(doc)["visible"])
+    workspace.click(f"##CameraTileTimeNs:{tile_id}")
+    workspace.editor.keys("Ctrl", "A")
+    workspace.editor.keyboard("text", text="0")
+    workspace.click(f"Seek tile:{tile_id}")
+    recovered_seek = workspace.wait("Seek tile to recover the first indexed frame from before-start", first_visible)
+    require(not control_state("Play")["disabled"], "Seeking to an archive frame must enable Play")
+
     workspace.enter(f"##CameraTileTimeNs:{tile_id}", media_end)
     ended = workspace.wait("the exact archive EOF seek to clear the preview", lambda doc:
                             tile(doc)["requestedTimeNs"] == media_end and tile(doc)["status"] == "Ended"
@@ -666,14 +736,22 @@ def verify_archive_exact_eof(workspace, track):
                                   tile(doc)["requestedTimeNs"] == media_end and tile(doc)["status"] == "Ended"
                                   and tile(doc)["frameId"] is None and not tile(doc)["visible"] and not tile(doc)["playing"])
 
+    eof_play = control_state("Play")
+    require(not eof_play["disabled"], "Play must remain available to restart an archive at exact EOF")
+    eof_image = capture_controls("archive-eof-play")
     workspace.click(f"Play:{tile_id}")
     restarted = workspace.wait("Play after exact EOF to present the first archived frame", lambda doc:
                                first_visible(doc) and tile(doc)["playing"]
                                and tile(doc)["presentedSerial"] > tile(ended_again)["presentedSerial"])
     require(tile(restarted)["centerRgb"] == initial["centerRgb"], "Restarted first-frame RGB differs from the original preview")
+    playing_pause = control_state("Pause")
+    require(not playing_pause["disabled"], "Pause must remain available during independent archive playback")
     workspace.click(f"Pause:{tile_id}")
     paused = workspace.wait("independent archive paused after restarting", lambda doc: not tile(doc)["playing"])
-    for state in (ended, last, prior, ended_again, restarted, paused):
+    paused_play = control_state("Play")
+    require(not paused_play["disabled"], "Play must remain available after pausing an archive")
+    for state in (before_start, disabled_play, recovered_previous, recovered_seek,
+                  ended, last, prior, ended_again, restarted, paused):
         session = state["cameraPlayer"]["session"]
         require(session["cursorNs"] == group["cursorNs"] and not session["playing"],
                 "Independent archive playback moved the paused group timeline")
@@ -682,6 +760,11 @@ def verify_archive_exact_eof(workspace, track):
     return {"build": start["build"], "mediaEndNs": media_end, "initial": initial,
             "ended": tile(ended), "previousLast": tile(last), "previousPrior": tile(prior),
             "endedAgain": tile(ended_again), "restarted": tile(restarted), "paused": tile(paused),
+            "beforeStart": tile(before_start), "disabledPlayClick": tile(disabled_play),
+            "recoveredPrevious": tile(recovered_previous), "recoveredSeek": tile(recovered_seek),
+            "playControls": {"ready": ready_play, "beforeStart": before_start_controls,
+                             "eof": eof_play, "playingPause": playing_pause, "paused": paused_play},
+            "controlScreenshots": {"beforeStart": before_start_image, "eof": eof_image},
             "groupCursorNs": group["cursorNs"]}
 
 

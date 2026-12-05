@@ -311,8 +311,10 @@ void CameraWorkspaceControls::drawTile(const CameraWorkspaceTileView& tile) {
     ImGui::EndDisabled();
   } else {
     ImGui::BeginDisabled(!tile.canSeek || tile.followsSession);
+    ImGui::BeginDisabled(!tile.canTogglePlayback);
     if (ImGui::Button(tile.playing ? "Pause###CameraTilePlay" : "Play###CameraTilePlay"))
       requests_.push_back({.action = Action::TogglePlay, .tile = tile.id});
+    ImGui::EndDisabled();
     sameLineIfFits("Previous frame");
     if (ImGui::Button("Previous frame")) requests_.push_back({.action = Action::Previous, .tile = tile.id});
     sameLineIfFits("Next frame");
