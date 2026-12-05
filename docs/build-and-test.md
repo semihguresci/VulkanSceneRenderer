@@ -412,6 +412,13 @@ To qualify an upgrade that removes an optional backend, enable the backend in
 the older package and omit it from the newer package. The harness compares the
 upgraded DLL and compiled shader inventories with the newer ZIP.
 
+For a robotics-preview-to-ordinary smoke upgrade, add
+`--expect-modified-preview-preservation`. The harness edits installed preview
+files, checks that unchanged omissions retire, and verifies that the edited
+files survive the ordinary uninstall at their original paths. Add
+`--expect-locked-preview-preservation` to verify that uninstall stops and
+restores any staged files when a retained file is locked.
+
 To test switching from the bundled Vulkan loader to the system loader,
 build the older package with `CONTAINER_VULKAN_LOADER_ROOT` set and the
 newer package with that setting empty. Add
