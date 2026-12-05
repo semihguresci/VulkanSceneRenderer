@@ -1658,6 +1658,58 @@ TEST(IfcFaceBasedSurface, NonplanarFaceReportsItsSourceWithoutEmittingGeometry) 
   EXPECT_NE(diagnostic.reason.find("Face " + face), std::string::npos);
 }
 
+TEST(IfcFaceBasedSurface, NonplanarFaceRetainsValidFacesInBothSets) {
+  StepBuilder step;
+  const auto planar =
+      surfaceFace(step, {{0, 0, 0}, {3, 0, 0}, {3, 2, 0}, {0, 2, 0}});
+  // The malformed face shares the bottom face's first edge, but its last
+  // vertex is off the other three vertices' plane.
+  const auto nonplanar =
+      surfaceFace(step, {{3, 0, 0}, {0, 0, 0}, {0, 0, 1}, {3, 1, 1}});
+  const auto sibling = surfaceFace(step, {{5, 0, 3}, {9, 0, 3}, {5, 2, 3}});
+  const auto first = step.add("IFCCONNECTEDFACESET((" + planar + "," +
+                              nonplanar + ",$))");
+  const auto second = step.add("IFCCONNECTEDFACESET((" + sibling + "))");
+  const auto surface = step.add("IFCFACEBASEDSURFACEMODEL((" + first + "," +
+                                second + "))");
+
+  const auto model =
+      LoadFromStep(fixture(step.definitions, surface, "'Body','SurfaceModel'"));
+  EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Partial);
+  EXPECT_EQ(model.importReport.importedProductCount, 1u);
+  EXPECT_EQ(model.importReport.partialProductCount, 1u);
+  ASSERT_EQ(model.importReport.diagnostics.size(), 1u);
+  const auto &diagnostic = model.importReport.diagnostics.front();
+  EXPECT_EQ(diagnostic.entityId, std::stoul(surface.substr(1)));
+  EXPECT_EQ(diagnostic.productId, 900003u);
+  EXPECT_EQ(diagnostic.productGuid, "brep-profile");
+  EXPECT_EQ(diagnostic.representationType, "IFCFACEBASEDSURFACEMODEL");
+  EXPECT_NE(diagnostic.reason.find("Skipped 2"), std::string::npos);
+  EXPECT_NE(diagnostic.reason.find("Face " + nonplanar), std::string::npos);
+
+  ASSERT_FALSE(model.elements.empty());
+  ASSERT_EQ(model.indices.size(), 9u);
+  double lowerArea = 0., upperArea = 0.;
+  for (size_t i = 0; i < model.indices.size(); i += 3) {
+    const glm::dvec3 a = model.vertices.at(model.indices.at(i)).position;
+    const glm::dvec3 b = model.vertices.at(model.indices.at(i + 1)).position;
+    const glm::dvec3 c = model.vertices.at(model.indices.at(i + 2)).position;
+    const double area = glm::length(glm::cross(b - a, c - a)) / 2.;
+    if (a.z == 0.) {
+      EXPECT_EQ(b.z, 0.);
+      EXPECT_EQ(c.z, 0.);
+      lowerArea += area;
+    } else {
+      EXPECT_EQ(a.z, 3.);
+      EXPECT_EQ(b.z, 3.);
+      EXPECT_EQ(c.z, 3.);
+      upperArea += area;
+    }
+  }
+  EXPECT_NEAR(lowerArea, 6., 1e-5);
+  EXPECT_NEAR(upperArea, 4., 1e-5);
+}
+
 TEST(IfcFaceBasedSurface, DrawableSurfacesStaySeparateFromOpeningSolids) {
   enum class Cutter { Solid, SolidWithSurface, ClosedSurface };
   for (const auto cutter : {Cutter::Solid, Cutter::SolidWithSurface,

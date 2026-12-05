@@ -4035,12 +4035,13 @@ private:
         groups = appendFaceSetGeometry(*faceSet);
       } else if (faceSet->type == "IFCPOLYGONALFACESET") {
         groups = appendPolygonalFaceSetGeometry(*faceSet);
+      } else if (faceSet->type == "IFCFACEBASEDSURFACEMODEL") {
+        groups = appendFaceBasedSurfaceGeometry(*faceSet);
       } else if (faceSet->type == "IFCFACETEDBREP" ||
                  faceSet->type == "IFCFACETEDBREPWITHVOIDS" ||
                  faceSet->type == "IFCADVANCEDBREP" ||
-                 faceSet->type == "IFCADVANCEDBREPWITHVOIDS" ||
-                 faceSet->type == "IFCFACEBASEDSURFACEMODEL") {
-        groups = appendBoundedFaceGeometry(*faceSet);
+                 faceSet->type == "IFCADVANCEDBREPWITHVOIDS") {
+        groups = appendBrepGeometry(*faceSet);
       } else {
         continue;
       }
@@ -4324,6 +4325,182 @@ private:
     if (coordinates.size() != 3 || asList(argAt(*point, 0)).size() != 3)
       return std::nullopt;
     return glm::dvec3(coordinates[0], coordinates[1], coordinates[2]);
+  }
+
+  static void putLargestPlanarLoopFirst(std::vector<std::vector<glm::vec3>> &loops) {
+    // IfcFace.Bounds is an unordered set. Without an explicit outer bound,
+    // use the largest loop and validate containment during triangulation.
+    const auto areaSquared = [](const std::vector<glm::vec3> &loop) {
+      glm::dvec3 area(0);
+      if (loop.empty())
+        return 0.;
+      const glm::dvec3 origin(loop.front());
+      for (size_t i = 0; i < loop.size(); ++i)
+        area += glm::cross(glm::dvec3(loop[i]) - origin,
+                          glm::dvec3(loop[(i + 1) % loop.size()]) - origin);
+      return glm::dot(area, area);
+    };
+    std::iter_swap(loops.begin(), std::ranges::max_element(loops, {}, areaSquared));
+  }
+
+  std::optional<std::vector<TriangleVertices>>
+  readPlanarSurfaceFace(uint32_t faceRef, std::string &reason) const {
+    const auto fail = [&](std::string message) -> std::optional<std::vector<TriangleVertices>> {
+      reason = "Face #" + std::to_string(faceRef) + ": " + std::move(message);
+      return std::nullopt;
+    };
+    const auto *face = entity(faceRef);
+    if (!face || face->type != "IFCFACE")
+      return fail("Expected a planar IFCFACE");
+    const auto bounds = refList(argAt(*face, 0));
+    if (bounds.empty() || bounds.size() > 4096 ||
+        bounds.size() != asList(argAt(*face, 0)).size())
+      return fail("Invalid face bounds");
+
+    std::vector<std::vector<glm::vec3>> loops;
+    bool hasOuter = false;
+    size_t faceVertices = 0;
+    for (const uint32_t boundRef : bounds) {
+      const auto *bound = entity(boundRef);
+      if (!bound || (bound->type != "IFCFACEOUTERBOUND" && bound->type != "IFCFACEBOUND"))
+        return fail("Invalid boundary #" + std::to_string(boundRef));
+      const bool outer = bound->type == "IFCFACEOUTERBOUND";
+      if (outer && hasOuter)
+        return fail("Multiple outer bounds");
+      const auto orientation = enumValue(argAt(*bound, 1)).value_or("");
+      if (orientation != "T" && orientation != "F")
+        return fail("Invalid boundary orientation");
+      const auto loopRef = firstRef(*bound, 0);
+      const auto *poly = loopRef ? entity(*loopRef) : nullptr;
+      if (!poly || poly->type != "IFCPOLYLOOP")
+        return fail("Expected a polygon loop in boundary #" + std::to_string(boundRef));
+      const auto points = refList(argAt(*poly, 0));
+      if (points.size() < 3 || points.size() > 8192 - faceVertices ||
+          points.size() != asList(argAt(*poly, 0)).size())
+        return fail("Invalid or excessive loop entries");
+      faceVertices += points.size();
+      std::vector<glm::vec3> loop;
+      loop.reserve(points.size());
+      for (const uint32_t pointRef : points) {
+        const auto point = readBrepPoint(pointRef);
+        if (!point)
+          return fail("Invalid Cartesian point #" + std::to_string(pointRef));
+        loop.emplace_back(*point);
+      }
+      if (orientation == "F")
+        std::ranges::reverse(loop);
+      if (outer) {
+        loops.insert(loops.begin(), std::move(loop));
+        hasOuter = true;
+      } else {
+        loops.push_back(std::move(loop));
+      }
+    }
+    if (!hasOuter && loops.size() > 1)
+      putLargestPlanarLoopFirst(loops);
+    auto triangles = triangulatePlanarLoops(std::move(loops));
+    if (!triangles || !std::ranges::all_of(*triangles, validMeshTriangle))
+      return fail("Invalid planar face loops or triangulation");
+    return triangles;
+  }
+
+  struct StyledFaceGroup {
+    glm::vec4 color;
+    std::vector<TriangleVertices> triangles;
+  };
+
+  std::vector<MeshGroup> appendStyledFaceGroups(
+      const std::map<uint32_t, StyledFaceGroup> &groups, bool surfaceOnly) {
+    std::vector<MeshGroup> result;
+    std::unordered_map<uint32_t, uint32_t> sourceVertexMap;
+    for (const auto &[_, group] : groups) {
+      if (auto mesh = appendTriangleMesh(group.triangles, group.color, std::nullopt,
+                                         &sourceVertexMap)) {
+        mesh->surfaceOnly = surfaceOnly;
+        result.push_back(*mesh);
+      }
+    }
+    return result;
+  }
+
+  std::vector<MeshGroup> appendFaceBasedSurfaceGeometry(const Entity &item) {
+    const auto fail = [&](std::string reason) -> std::vector<MeshGroup> {
+      conversionErrors_[item.id] = std::move(reason);
+      return {};
+    };
+    constexpr size_t faceBudget = 65536;
+    const auto sets = asList(argAt(item, 0));
+    if (sets.empty() || sets.size() > faceBudget)
+      return fail("Invalid or excessive connected face sets");
+
+    const auto baseColor = styleColorByItem_.contains(item.id)
+                               ? styleColorByItem_.at(item.id) : defaultColor();
+    std::map<uint32_t, StyledFaceGroup> groups;
+    std::unordered_set<uint32_t> seenSets;
+    uint32_t nextVertexId = 1;
+    size_t faceCount = 0, triangleCount = 0, rejected = 0;
+    std::string firstFailure;
+    const auto reject = [&](std::string reason) {
+      if (rejected++ == 0)
+        firstFailure = std::move(reason);
+    };
+    for (const auto &setValue : sets) {
+      checkCancellation();
+      const auto setRef = refValue(&setValue);
+      if (!setRef) {
+        reject("Expected a connected face set reference");
+        continue;
+      }
+      const auto *set = entity(*setRef);
+      if (!set || (set->type != "IFCCONNECTEDFACESET" && set->type != "IFCOPENSHELL" &&
+                   set->type != "IFCCLOSEDSHELL") || !seenSets.insert(*setRef).second) {
+        reject("Invalid or repeated connected face set #" + std::to_string(*setRef));
+        continue;
+      }
+      const auto faces = asList(argAt(*set, 0));
+      if (faces.size() > faceBudget - faceCount)
+        return fail("Surface model exceeds its face budget");
+      faceCount += faces.size();
+      if (faces.empty()) {
+        reject("Missing faces in set #" + std::to_string(*setRef));
+        continue;
+      }
+      const auto setColor = styleColorByItem_.contains(*setRef)
+                                ? styleColorByItem_.at(*setRef) : baseColor;
+      std::map<std::array<float, 3>, uint32_t> vertexIds;
+      std::unordered_set<uint32_t> seenFaces;
+      for (const auto &faceValue : faces) {
+        checkCancellation();
+        const auto faceRef = refValue(&faceValue);
+        if (!faceRef) {
+          reject("Expected a face reference in set #" + std::to_string(*setRef));
+          continue;
+        }
+        if (!seenFaces.insert(*faceRef).second) {
+          reject("Repeated face #" + std::to_string(*faceRef));
+          continue;
+        }
+        std::string reason;
+        auto triangles = readPlanarSurfaceFace(*faceRef, reason);
+        if (!triangles) {
+          reject(std::move(reason));
+          continue;
+        }
+        triangleCount += triangles->size();
+        if (triangleCount > 1000000)
+          return fail("Surface model exceeds its triangulation budget");
+        assignSurfaceVertexIds(*triangles, vertexIds, nextVertexId);
+        const auto color = styleColorByItem_.contains(*faceRef)
+                               ? styleColorByItem_.at(*faceRef) : setColor;
+        auto &group = groups[packColor(color)];
+        group.color = color;
+        group.triangles.insert(group.triangles.end(), triangles->begin(), triangles->end());
+      }
+    }
+    if (rejected)
+      conversionErrors_[item.id] = "Skipped " + std::to_string(rejected) +
+          " invalid faces or face sets. " + firstFailure;
+    return appendStyledFaceGroups(groups, true);
   }
 
   struct BrepEdge {
@@ -5346,29 +5523,19 @@ private:
     return true;
   }
 
-  std::vector<MeshGroup> appendBoundedFaceGeometry(const Entity &item) {
+  std::vector<MeshGroup> appendBrepGeometry(const Entity &item) {
     const auto fail = [&](std::string reason) -> std::vector<MeshGroup> {
       conversionErrors_[item.id] = std::move(reason);
       return {};
     };
-    const bool faceBased = item.type == "IFCFACEBASEDSURFACEMODEL";
     const bool advanced = item.type == "IFCADVANCEDBREP" ||
                           item.type == "IFCADVANCEDBREPWITHVOIDS";
     const bool hasVoids = item.type == "IFCFACETEDBREPWITHVOIDS" ||
                           item.type == "IFCADVANCEDBREPWITHVOIDS";
-    constexpr size_t faceBudget = 65536;
-    std::vector<uint32_t> shells;
-    if (faceBased) {
-      shells = refList(argAt(item, 0));
-      if (shells.empty() || shells.size() > faceBudget ||
-          shells.size() != asList(argAt(item, 0)).size())
-        return fail("Invalid or excessive connected face sets");
-    } else {
-      const auto outer = firstRef(item, 0);
-      if (!outer)
-        return fail("Missing B-rep outer shell");
-      shells.push_back(*outer);
-    }
+    const auto outer = firstRef(item, 0);
+    if (!outer)
+      return fail("Missing B-rep outer shell");
+    std::vector<uint32_t> shells{*outer};
     if (hasVoids) {
       const auto voids = refList(argAt(item, 1));
       if (voids.empty() || voids.size() > 128 ||
@@ -5379,46 +5546,26 @@ private:
     const auto baseColor = styleColorByItem_.contains(item.id)
                                ? styleColorByItem_.at(item.id)
                                : defaultColor();
-    struct FaceGroup {
-      glm::vec4 color;
-      std::vector<TriangleVertices> triangles;
-    };
-    std::map<uint32_t, FaceGroup> groups;
+    std::map<uint32_t, StyledFaceGroup> groups;
     BrepSurfaceCharts surfaceCharts;
     std::unordered_set<uint32_t> shellIds, faceIds;
     std::vector<manifold::Manifold> solids;
     const auto angle = advanced ? projectPlaneAngleScale() : std::nullopt;
-    size_t triangleCount = 0, edgeSampleCount = 0, connectedFaceCount = 0;
+    size_t triangleCount = 0, edgeSampleCount = 0;
     uint32_t nextShellVertexId = 1;
     for (size_t shellIndex = 0; shellIndex < shells.size(); ++shellIndex) {
       checkCancellation();
       const uint32_t shellRef = shells[shellIndex];
       const auto *shell = entity(shellRef);
-      const bool validShell =
-          shell && (shell->type == "IFCCLOSEDSHELL" ||
-                    (faceBased && (shell->type == "IFCCONNECTEDFACESET" ||
-                                   shell->type == "IFCOPENSHELL")));
-      if (!validShell || !shellIds.insert(shellRef).second)
-        return fail(std::string(faceBased ? "Invalid or repeated connected face set #"
-                                         : "Invalid or repeated closed shell #") +
+      if (!shell || shell->type != "IFCCLOSEDSHELL" ||
+          !shellIds.insert(shellRef).second)
+        return fail("Invalid or repeated closed shell #" +
                     std::to_string(shellRef));
       const auto faces = refList(argAt(*shell, 0));
-      if (faces.empty() || faces.size() > faceBudget ||
+      if (faces.empty() || faces.size() > 65536 ||
           faces.size() != asList(argAt(*shell, 0)).size())
-        return fail(std::string(faceBased ? "Invalid or excessive faces in set #"
-                                         : "Invalid or excessive faces in shell #") +
+        return fail("Invalid or excessive faces in shell #" +
                     std::to_string(shellRef));
-      if (faceBased) {
-        connectedFaceCount += faces.size();
-        if (connectedFaceCount > faceBudget)
-          return fail("Surface model exceeds its face budget");
-        // A face can belong to distinct connected sets, but cannot repeat
-        // within one set.
-        faceIds.clear();
-      }
-      const auto shellColor = faceBased && styleColorByItem_.contains(shellRef)
-                                  ? styleColorByItem_.at(shellRef)
-                                  : baseColor;
       std::map<std::array<float, 3>, uint32_t> shellVertexIds;
       BrepEdgeFeatureMap edgeFeatures;
       if (advanced) {
@@ -5581,25 +5728,8 @@ private:
               chartBounds.push_back(std::move(chartBound));
           }
         }
-        if (!hasOuterBound && !advanced && loops.size() > 1) {
-          // IfcFace.Bounds is an unordered set. Without an explicit outer
-          // bound, identify the enclosing loop geometrically, then validate
-          // all holes in triangulatePlanarLoops.
-          const auto areaSquared = [](const std::vector<glm::vec3> &loop) {
-            glm::dvec3 area(0);
-            if (loop.empty())
-              return 0.;
-            const glm::dvec3 origin(loop.front());
-            for (size_t i = 0; i < loop.size(); ++i)
-              area +=
-                  glm::cross(glm::dvec3(loop[i]) - origin,
-                             glm::dvec3(loop[(i + 1) % loop.size()]) - origin);
-            return glm::dot(area, area);
-          };
-          const auto enclosing =
-              std::ranges::max_element(loops, {}, areaSquared);
-          std::iter_swap(loops.begin(), enclosing);
-        }
+        if (!hasOuterBound && !advanced && loops.size() > 1)
+          putLargestPlanarLoopFirst(loops);
         std::optional<std::vector<TriangleVertices>> triangles;
         if (advanced) {
           const auto surfaceRef = firstRef(*face, 1);
@@ -5763,23 +5893,17 @@ private:
           triangles = triangulatePlanarLoops(std::move(loops));
         if (!triangles || (triangleCount += triangles->size()) > 1000000)
           return faceFail("Invalid face loops or excessive triangulation");
-        if (faceBased && !std::ranges::all_of(*triangles, validMeshTriangle))
-          return faceFail("Collapsed or non-finite face triangle");
         assignSurfaceVertexIds(*triangles, shellVertexIds, nextShellVertexId);
-        if (!faceBased) {
-          shellTriangles.insert(shellTriangles.end(), triangles->begin(),
-                                triangles->end());
-        }
+        shellTriangles.insert(shellTriangles.end(), triangles->begin(),
+                              triangles->end());
         const auto color = styleColorByItem_.contains(faceRef)
                                ? styleColorByItem_.at(faceRef)
-                               : shellColor;
+                               : baseColor;
         auto &group = groups[packColor(color)];
         group.color = color;
         group.triangles.insert(group.triangles.end(), triangles->begin(),
                                triangles->end());
       }
-      if (faceBased)
-        continue;
       for (const auto &[edge, use] : edgeUses)
         if (use.first != 2 || use.second != 0)
           return fail("Shell edge #" + std::to_string(edge) +
@@ -5848,16 +5972,7 @@ private:
                 "Void shells must be disjoint and cannot contain one another");
       }
     }
-    std::vector<MeshGroup> result;
-    std::unordered_map<uint32_t, uint32_t> sourceVertexMap;
-    for (const auto &[_, group] : groups) {
-      if (auto mesh = appendTriangleMesh(group.triangles, group.color, std::nullopt,
-                                         &sourceVertexMap)) {
-        mesh->surfaceOnly = faceBased;
-        result.push_back(*mesh);
-      }
-    }
-    return result;
+    return appendStyledFaceGroups(groups, false);
   }
 
   static bool validMeshTriangle(const TriangleVertices &triangle) {
@@ -8015,9 +8130,11 @@ private:
         source->type == "IFCEXTRUDEDAREASOLID" ||
         source->type == "IFCSWEPTDISKSOLID" ||
         source->type == "IFCSWEPTDISKSOLIDPOLYGONAL") {
-      if (groupsByItem_.contains(ref))
+      if (groupsByItem_.contains(ref)) {
         instances.push_back({ref, transform, curveColor});
-      else {
+        if (source->type == "IFCFACEBASEDSURFACEMODEL" && conversionErrors_.contains(ref))
+          reportGeometryIssue(ref, product, conversionErrors_.at(ref));
+      } else {
         std::string reason = conversionErrors_.contains(ref)
                                  ? conversionErrors_.at(ref)
                                  : "Invalid or unsupported shape data";
