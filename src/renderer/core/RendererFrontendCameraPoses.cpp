@@ -359,7 +359,8 @@ bool RendererFrontend::publishCameraViewPose(CameraViewPosePublication& publicat
     ray=subs_.rayShadowManager->createDetachedGeneration();
     const bool gi=subs_.ddgiManager && subs_.ddgiManager->wantsScene() && pushConstants_.bindless.semanticColorMode==0 &&
         (!graph.renderableNodes().empty() || (subs_.bimManager && subs_.bimManager->hasScene()));
-    ray->requestSurfaceScene(gi,subs_.ddgiManager?subs_.ddgiManager->settings().surfaceBudgetBytes:svc_.config.ddgi.surfaceBudgetBytes);
+    const auto &rayBudget = subs_.ddgiManager ? subs_.ddgiManager->settings() : svc_.config.ddgi;
+    ray->requestSurfaceScene(gi, rayBudget.surfaceBudgetBytes, rayBudget.adaptiveSurfaceBudget);
     std::vector<DrawCommand> meshDraws(nextController.opaqueDrawCommands().begin(),nextController.opaqueDrawCommands().end());
     if(gi) meshDraws.insert(meshDraws.end(),nextController.transparentDrawCommands().begin(),nextController.transparentDrawCommands().end());
     std::vector<RaySceneProviderSource> sources;const bool wanted=ray->supported() && (gi || ray->settings().mode!=RayShadowMode::Raster);

@@ -101,7 +101,7 @@ Json settingsJson(const DdgiSettings &settings) {
   Json volumes = Json::array();
   for (const auto &volume : settings.additionalVolumes)
     volumes.push_back(volumeJson(volume));
-  return {
+  Json result{
       {"enabled", settings.enabled},
       {"paused", settings.paused},
       {"volume", volumeJson(settings.volume)},
@@ -130,16 +130,24 @@ Json settingsJson(const DdgiSettings &settings) {
       {"debugProbeRadius", settings.debugProbeRadius},
       {"payloadBudgetBytes", settings.payloadBudgetBytes},
       {"surfaceBudgetBytes", settings.surfaceBudgetBytes}};
+  if (settings.adaptiveSurfaceBudget)
+    result["adaptiveSurfaceBudget"] = true;
+  return result;
 }
 
 DdgiSettings readSettings(const Json &value, uint32_t version) {
   // Version 1 remains readable with its opt-in extensions disabled. Validate
   // the legacy shape separately so migration cannot silently ignore fields.
   Json legacy = value;
+  DdgiSettings result;
   if (version == 2) {
     for (const auto field : {"dielectricTransmission", "cameraFollow", "asyncCompute"}) {
       if (!legacy.contains(field)) invalid("missing field " + std::string(field));
       legacy.erase(field);
+    }
+    if (const auto adaptive = value.find("adaptiveSurfaceBudget"); adaptive != value.end()) {
+      result.adaptiveSurfaceBudget = boolean(*adaptive, "adaptiveSurfaceBudget");
+      legacy.erase("adaptiveSurfaceBudget");
     }
   }
   objectFields(legacy,
@@ -148,7 +156,6 @@ DdgiSettings readSettings(const Json &value, uint32_t version) {
                 "maxDistance", "hysteresis", "normalBias", "viewBias",
                 "visibilityBias", "intensity", "debugView", "debugProbeRadius",
                 "payloadBudgetBytes", "surfaceBudgetBytes"});
-  DdgiSettings result;
   result.enabled = boolean(value.at("enabled"), "enabled");
   result.paused = boolean(value.at("paused"), "paused");
   result.volume = readVolume(value.at("volume"));

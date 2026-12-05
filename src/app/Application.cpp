@@ -154,6 +154,7 @@ void Application::initVulkan() {
     config_.ddgi.surfaceBudgetBytes =
         container::renderer::defaultRaySurfaceBudgetBytes(
             localHeapBytes, properties.limits.maxStorageBufferRange);
+    config_.ddgi.adaptiveSurfaceBudget = true;
     constexpr uint64_t bytesPerMiB = 1024 * 1024;
     container::log::ContainerLogger::instance().renderer()->info(
         "Automatic ray surface budget: {} MiB (largest device-local heap: {} MiB)",

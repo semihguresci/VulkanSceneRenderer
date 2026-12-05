@@ -90,6 +90,7 @@ class VulkanDevice {
   [[nodiscard]] const VkPhysicalDeviceRayTracingPipelinePropertiesKHR&
   rayTracingPipelineProperties() const noexcept { return rayTracingPipelineProperties_; }
   [[nodiscard]] bool opacityMicromapsEnabled() const noexcept { return opacityMicromapsEnabled_; }
+  [[nodiscard]] bool memoryBudgetEnabled() const noexcept { return memoryBudgetEnabled_; }
   [[nodiscard]] bool referenceOidnEnabled() const noexcept { return referenceOidnEnabled_; }
   [[nodiscard]] bool referenceOidnCooperativeMatrix() const noexcept { return referenceOidnCooperativeMatrix_; }
   [[nodiscard]] bool fsrUpscalingEnabled() const noexcept { return fsrUpscalingEnabled_; }
@@ -133,6 +134,7 @@ class VulkanDevice {
   bool accelerationStructureEnabled_{false};
   bool rayTracingPipelineEnabled_{false};
   bool opacityMicromapsEnabled_{false};
+  bool memoryBudgetEnabled_{false};
   bool referenceOidnEnabled_{false};
   bool referenceOidnCooperativeMatrix_{false};
   bool fsrUpscalingEnabled_{false};

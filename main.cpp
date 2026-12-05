@@ -1373,7 +1373,9 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       config.ddgi.surfaceBudgetBytes =
           uint64_t(parseUint(requireValue(argc, argv, i, arg), arg)) * 1024 * 1024;
       config.automaticRaySurfaceBudget = false;
+      config.ddgi.adaptiveSurfaceBudget = false;
       rememberDdgi([](auto &s) -> auto & { return s.surfaceBudgetBytes; });
+      rememberDdgi([](auto &s) -> auto & { return s.adaptiveSurfaceBudget; });
     } else if (arg == "--taa") {
       config.taa.enabled = true;
     } else if (arg == "--no-taa") {

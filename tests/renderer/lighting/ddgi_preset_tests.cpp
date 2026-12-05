@@ -165,6 +165,18 @@ TEST(DdgiPresetTests, PreservesExactUnsigned64BitBudgets) {
   EXPECT_EQ(decodeDdgiPreset(encodeDdgiPreset(preset)), preset);
 }
 
+TEST(DdgiPresetTests, RetainsAdaptiveSurfaceModeAndDefaultsOlderPresetsToFixed) {
+  auto preset = variedPreset();
+  preset.settings.adaptiveSurfaceBudget = true;
+  auto document = Json::parse(encodeDdgiPreset(preset));
+  EXPECT_EQ(decodeDdgiPreset(document.dump()), preset);
+  document["settings"]["adaptiveSurfaceBudget"] = 1;
+  EXPECT_THROW((void)decodeDdgiPreset(document.dump()), std::invalid_argument);
+  document["settings"].erase("adaptiveSurfaceBudget");
+  preset.settings.adaptiveSurfaceBudget = false;
+  EXPECT_EQ(decodeDdgiPreset(document.dump()), preset);
+}
+
 TEST(DdgiPresetTests, RejectsUnsupportedAndNonintegerVersions) {
   auto document = Json::parse(encodeDdgiPreset({"scene"}));
   for (const Json version : {Json(0), Json(3), Json(-1), Json(1.0), Json("1"),

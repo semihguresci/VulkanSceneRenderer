@@ -4,12 +4,14 @@
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/core/RenderGraph.h"
 #include "Container/renderer/core/RendererMsaa.h"
+#include "Container/renderer/lighting/DdgiSettings.h"
 #include "Container/renderer/raytracing/RaySceneAcceleration.h"
 #include "Container/renderer/raytracing/RayInstanceTransformPass.h"
 #include "Container/utility/FileLoader.h"
 #include "Container/utility/Logger.h"
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <optional>
 #include <limits>
@@ -19,6 +21,9 @@
 namespace container::renderer {
 namespace {
 constexpr uint32_t layers = 9;
+constexpr VmaAllocationCreateFlags uploadAllocationFlags =
+    VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+    VMA_ALLOCATION_CREATE_MAPPED_BIT;
 struct ReadData {
   glm::uvec4 limits{0};
   glm::uvec4 options{0};
@@ -45,8 +50,7 @@ struct Buffer {
         value(memory.createBuffer(
             std::max<VkDeviceSize>(size, 16), usage,
             upload ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-            upload ? VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
-                VMA_ALLOCATION_CREATE_MAPPED_BIT : 0,
+            upload ? uploadAllocationFlags : 0,
             queueFamilies.empty() ? VK_SHARING_MODE_EXCLUSIVE : VK_SHARING_MODE_CONCURRENT,
             queueFamilies)),
         size(std::max<VkDeviceSize>(size, 16)) {}
@@ -196,9 +200,11 @@ struct RayShadowManager::Impl {
   VkDeviceSize maxStorageBufferRange{0};
   uint32_t subPixelPrecisionBits{0};
   uint64_t surfaceBudgetBytes{128ull * 1024 * 1024};
+  VkDeviceSize largestDeviceHeapBytes{};
+  bool adaptiveBudget{};
   // A target scene can gain/lose all geometry. Validate its source request
   // against the captured live controls, independently of the staged target.
-  bool detachedRequestProof{false}, sourceSurfaceRequested{false};
+  bool detachedRequestProof{false}, sourceSurfaceRequested{false}, sourceAdaptiveBudget{false};
   uint64_t sourceSurfaceBudgetBytes{};
   std::string surfaceUnsupported;
   std::optional<uint64_t> rejectedSurfaceScene;
@@ -208,6 +214,12 @@ struct RayShadowManager::Impl {
     std::string_view reason;
   };
   std::optional<BuildRejection> rejectedBuild;
+  struct AdmissionRetry {
+    uint64_t sceneHash;
+    std::chrono::steady_clock::time_point after;
+    std::string reason;
+  };
+  std::optional<AdmissionRetry> admissionRetry;
   bool validHistory{false}, recorded{false}, enabled{false},
       surfaceRequested{false}, surfaceEnabled{false}, sceneEnabled{false},
       hasRayGeometry{false};
@@ -224,6 +236,11 @@ struct RayShadowManager::Impl {
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(this->device->physicalDevice(), &properties);
     maxStorageBufferRange = properties.limits.maxStorageBufferRange;
+    VkPhysicalDeviceMemoryProperties heaps{};
+    vkGetPhysicalDeviceMemoryProperties(this->device->physicalDevice(), &heaps);
+    for (uint32_t i = 0; i < heaps.memoryHeapCount; ++i)
+      if (heaps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+        largestDeviceHeapBytes = std::max(largestDeviceHeapBytes, heaps.memoryHeaps[i].size);
     // Vulkan specifies raster vertex XY precision in framebuffer subpixels.
     // Depth-reconstructed compute receivers need the same quantization bound
     // when offsetting shadow rays away from the rasterized surface.
@@ -236,8 +253,14 @@ struct RayShadowManager::Impl {
           "ray scene metadata exceeds storage buffer range");
     return VkDeviceSize(count) * stride;
   }
+  bool adaptiveAdmissionEnabled() const {
+    return adaptiveBudget && largestDeviceHeapBytes && device->memoryBudgetEnabled();
+  }
   std::string
   surfaceBudgetFailure(std::span<const RaySceneProviderSource> sources) const {
+    const bool adaptive = adaptiveAdmissionEnabled();
+    const auto budget = adaptive ? adaptiveRaySurfaceCeilingBytes(largestDeviceHeapBytes)
+                                 : surfaceBudgetBytes;
     uint64_t triangles = 0, instances = 0;
     for (const auto &source : sources) {
       std::unordered_set<uint64_t> ranges;
@@ -260,12 +283,64 @@ struct RayShadowManager::Impl {
         const auto bytes =
             std::max<uint64_t>(triangles * sizeof(RaySurfaceTriangleData), 16) +
             std::max<uint64_t>(instances * sizeof(RaySurfaceInstanceData), 16);
-        if (bytes > surfaceBudgetBytes)
-          return "DDGI surface metadata exceeds configured surface budget";
+        if (bytes > budget)
+          return adaptive ? "Ray surface metadata exceeds the adaptive device ceiling"
+                          : "DDGI surface metadata exceeds configured surface budget";
       }
     }
-    if (surfaceBudgetBytes < 32)
+    if (budget < 32)
       return "DDGI surface metadata exceeds configured surface budget";
+    return {};
+  }
+  std::string surfaceUploadFailure(const RaySceneExtractionCache::Snapshot &candidate) const {
+    const auto &geometry = *candidate.geometry;
+    const bool reuseGeometry = current && current->geometry.lock() == candidate.geometry;
+    const bool reuseSurface = reuseGeometry && current->hasSurfaceData;
+    struct NewBuffer {
+      VkDeviceSize bytes;
+      bool hostUpload;
+    };
+    const std::array<NewBuffer, 4> newBuffers{{
+        {reuseGeometry ? 0 : geometry.triangles.size() * sizeof(RayTriangleData), true},
+        {candidate.instances.instanceData.size() * sizeof(RayInstanceData), true},
+        {reuseSurface ? 0 : geometry.surfaceTriangles.size() * sizeof(RaySurfaceTriangleData), true},
+        {candidate.instances.surfaceInstanceData.size() * sizeof(RaySurfaceInstanceData),
+         !gpuTransforms.producer},
+    }};
+    const auto sharing = device->asyncComputeSharingFamilies();
+    VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    buffer.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    buffer.sharingMode = sharing.empty() ? VK_SHARING_MODE_EXCLUSIVE : VK_SHARING_MODE_CONCURRENT;
+    buffer.queueFamilyIndexCount = static_cast<uint32_t>(sharing.size());
+    buffer.pQueueFamilyIndices = sharing.data();
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budgets{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 memoryProperties{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budgets};
+    vkGetPhysicalDeviceMemoryProperties2(device->physicalDevice(), &memoryProperties);
+    const auto &heaps = memoryProperties.memoryProperties;
+    std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> required{};
+    for (const auto [bytes, hostUpload] : newBuffers) {
+      if (!bytes)
+        continue;
+      buffer.size = std::max<VkDeviceSize>(bytes, 16);
+      VmaAllocationCreateInfo allocation{};
+      allocation.flags = hostUpload ? uploadAllocationFlags : 0;
+      allocation.usage = hostUpload ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
+                                   : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+      uint32_t type{};
+      if (vmaFindMemoryTypeIndexForBufferInfo(memory.allocator(), &buffer, &allocation, &type) != VK_SUCCESS ||
+          type >= heaps.memoryTypeCount)
+        return "Ray surface upload memory type could not be determined";
+      VkDeviceBufferMemoryRequirements query{VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS, nullptr, &buffer};
+      VkMemoryRequirements2 requirements{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+      vkGetDeviceBufferMemoryRequirements(device->device(), &query, &requirements);
+      required[heaps.memoryTypes[type].heapIndex] += requirements.memoryRequirements.size;
+    }
+    for (uint32_t i = 0; i < heaps.memoryHeapCount; ++i) {
+      if (required[i] > raySurfaceUploadHeadroomBytes(budgets.heapBudget[i], budgets.heapUsage[i]))
+        return "Ray surface buffers exceed current memory heap headroom";
+    }
     return {};
   }
   void rejectSurface(std::string reason) {
@@ -360,9 +435,14 @@ bool RayShadowManager::inlineQueriesSupported() const {
 }
 bool RayShadowManager::active() const { return impl_->enabled; }
 void RayShadowManager::requestSurfaceScene(bool requested,
-                                           uint64_t budgetBytes) {
+                                           uint64_t budgetBytes,
+                                           bool adaptiveBudget) {
+  if (impl_->adaptiveBudget != adaptiveBudget || impl_->surfaceBudgetBytes != budgetBytes ||
+      impl_->surfaceRequested != requested)
+    impl_->admissionRetry.reset();
   impl_->surfaceRequested = requested;
   impl_->surfaceBudgetBytes = budgetBytes;
+  impl_->adaptiveBudget = adaptiveBudget;
 }
 VkBuffer RayShadowManager::readSettings(uint32_t image) const {
   return impl_->slots.at(image).read->value.buffer;
@@ -503,9 +583,11 @@ std::unique_ptr<RayShadowManager> RayShadowManager::createDetachedGeneration() c
   next.settings = p.settings;
   next.surfaceRequested = p.surfaceRequested;
   next.surfaceBudgetBytes = p.surfaceBudgetBytes;
+  next.adaptiveBudget = p.adaptiveBudget;
   next.detachedRequestProof = true;
   next.sourceSurfaceRequested = p.surfaceRequested;
   next.sourceSurfaceBudgetBytes = p.surfaceBudgetBytes;
+  next.sourceAdaptiveBudget = p.adaptiveBudget;
   next.current = p.current;
   next.extractionCache = p.extractionCache;
   next.generationId = p.generationId;
@@ -525,6 +607,7 @@ bool RayShadowManager::canExchangeGeneration(const RayShadowManager& other) cons
          p.settings.denoise == q.settings.denoise && p.settings.debugLayer == q.settings.debugLayer &&
          p.surfaceRequested == (q.detachedRequestProof ? q.sourceSurfaceRequested : q.surfaceRequested) &&
          p.surfaceBudgetBytes == (q.detachedRequestProof ? q.sourceSurfaceBudgetBytes : q.surfaceBudgetBytes) &&
+         p.adaptiveBudget == (q.detachedRequestProof ? q.sourceAdaptiveBudget : q.adaptiveBudget) &&
          q.fallback && q.fallback->initialized && !q.pending &&
          (!q.sceneEnabled || (q.current && std::all_of(q.slots.begin(), q.slots.end(),
              [&](const auto& slot) { return slot.generation == q.current; }))) &&
@@ -547,6 +630,7 @@ bool RayShadowManager::exchangeGeneration(RayShadowManager& other) noexcept {
 
 void RayShadowManager::prepare(VkExtent2D extent, uint32_t imageCount) {
   auto &p = *impl_;
+  p.admissionRetry.reset();
   if (!extent.width || !extent.height || !imageCount)
     throw std::invalid_argument("invalid ray shadow extent");
   // Caller has retired all frames before replacing images/descriptor pools.
@@ -649,6 +733,7 @@ void RayShadowManager::update(
     p.rejectedSurfaceScene.reset();
     p.rejectedSurfaceReason.clear();
     p.rejectedBuild.reset();
+    p.admissionRetry.reset();
     p.surfaceUnsupported.clear();
   } else if (p.surfaceRequested) {
     if (!supported())
@@ -657,7 +742,7 @@ void RayShadowManager::update(
       p.rejectSurface("DDGI ray scene is incompatible with active geometry");
     else if (auto reason = p.surfaceBudgetFailure(sources); !reason.empty())
       p.rejectSurface(std::move(reason));
-    else if (!p.rejectedSurfaceScene)
+    else if (!p.rejectedSurfaceScene && !p.admissionRetry)
       p.surfaceUnsupported.clear();
   } else {
     p.surfaceUnsupported.clear();
@@ -782,6 +867,19 @@ void RayShadowManager::update(
     return;
   }
   p.rejectedBuild.reset();
+  if (p.surfaceEnabled && p.admissionRetry) {
+    const auto &retry = *p.admissionRetry;
+    if (retry.sceneHash == sceneHash && std::chrono::steady_clock::now() < retry.after) {
+      p.rejectSurface(retry.reason);
+      p.sceneEnabled = p.enabled;
+      if (!p.sceneEnabled) {
+        retireDisabledScene();
+        return;
+      }
+    } else {
+      p.admissionRetry.reset();
+    }
+  }
   if (p.surfaceEnabled) {
     if (p.rejectedSurfaceScene == sceneHash) {
       // Repeating a failed optional extraction every frame would rebuild the
@@ -837,6 +935,19 @@ void RayShadowManager::update(
         return;
       }
       p.pending = std::move(compact);
+    }
+    if (p.surfaceEnabled && p.adaptiveAdmissionEnabled()) {
+      if (auto reason = p.surfaceUploadFailure(*p.pending); !reason.empty()) {
+        p.admissionRetry = Impl::AdmissionRetry{
+            sceneHash, std::chrono::steady_clock::now() + std::chrono::seconds(1), reason};
+        p.rejectSurface(std::move(reason));
+        p.sceneEnabled = p.enabled;
+        if (!p.sceneEnabled) {
+          retireDisabledScene();
+          return;
+        }
+        p.pending = p.extractionCache.update(sources);
+      }
     }
     const auto views = p.pending->geometry->geometryViews();
     const RaySceneInput input{views, p.pending->instances.instances};
