@@ -1,4 +1,4 @@
-"""Verify native paused-video persistence and independent archive gap stepping."""
+"""Verify native paused/playing-video persistence and independent archive gap stepping."""
 
 import argparse
 from fractions import Fraction
@@ -295,7 +295,10 @@ def archive_gap_witness(args, archive):
     gap_end = media_ns(after["outputPts"])
     gap = (gap_start + gap_end) // 2 + 123456
     assert gap_start < gap < gap_end, "The fixture needs a genuine interior media gap after indexed frame 2"
-    return {"archive": str(archive), "mediaSha256": hashlib.sha256(media.read_bytes()).hexdigest(),
+    return {"archive": str(archive), "media": str(media),
+            "fileStartNs": int(rows[0]["outputPts"] * base * NANOSECONDS),
+            "firstSampleDurationNs": media_ns(rows[0]["outputPts"] + rows[0]["outputDurationPts"]),
+            "mediaSha256": hashlib.sha256(media.read_bytes()).hexdigest(),
             "decodedRgbSha256": hashlib.sha256(raw).hexdigest(), "gapStartNs": gap_start,
             "gapEndNs": gap_end, "requestNs": gap, "allVisibleIds": ids,
             "previous": {"frameId": 2, "mediaNs": media_ns(before["outputPts"]), "visibleId": 1},
@@ -374,6 +377,203 @@ def verify_archive_gap_steps(author, archive, witness, report):
     return report
 
 
+def compact_player(author):
+    workspace = show_player(author)
+    width, height = author.ui()["nativeClientSize"]
+    author.editor.keyboard("camera-layout", position=[width - 760, 40], size=[740, height - 90])
+    return workspace
+
+
+def start_active_playback(click, wait, current, label, anchor_ns):
+    before = time.monotonic_ns()
+    click(label)
+    playing = wait("native playback is active", lambda document: current(document)["playing"])
+    after = time.monotonic_ns()
+    assert current(playing)["speed"] == 1, current(playing)
+    return {"anchorNs": anchor_ns, "beforePlayNs": before, "afterPlayNs": after,
+            "started": current(playing)}
+
+
+def author_active_project(author, source, recording, manifest, witness, project, report):
+    workspace = compact_player(author)
+    workspace.set_sources(True)
+    workspace.enter("##CameraRecordingPath" if source == "file" else "##CameraSessionPath", recording)
+    frame_start = witness["fileStartNs"] if source == "file" else 0
+
+    def tile(document):
+        return next((row for row in document["cameraPlayer"]["tiles"] if row["source"] == source), None)
+
+    initial = workspace.wait("the initial independent sample before active saving", lambda document:
+                             tile(document) and tile(document)["visible"] and not tile(document)["playing"]
+                             and not tile(document)["followsSession"] and tile(document)["frameTimeNs"] == frame_start,
+                             timeout=30)
+    report["build"] = initial["build"]
+    if report.get("expectedRevision"):
+        assert report["build"]["revision"] == report["expectedRevision"], report["build"]
+    first = tile(initial)
+    assert first["decodeHardware"]["backend"] == report["decoder"], first
+    workspace.set_sources(False)
+    workspace.click(f"Pin:{first['id']}")
+    workspace.wait("the active-save tile is pinned", lambda document:
+                   document["cameraPlayer"]["pinnedTile"] == first["id"])
+    workspace.click(f"Place in scene:{first['id']}")
+    placed = author.wait_scene("a positioned panel before starting either clock", lambda document:
+                               any(node["kind"] == "video" for node in nodes(document).values()))
+    panel, = (node for node in nodes(placed).values() if node["kind"] == "video")
+    report.update(tileId=first["id"], panelId=panel["id"], asset=first["assetId"], frameStartNs=frame_start,
+                  witness=witness)
+    assert panel["asset"] == first["assetId"] and not panel["video"]["sessionTime"]
+    set_player_visible(author, False)
+    author.reveal_panel()
+    author.select(panel["name"], "video")
+    author.reveal_widget("Play video")
+
+    def video(document):
+        return nodes(document)[panel["id"]]["video"]
+
+    author.wait_scene("the panel's first sample before active playback", lambda document:
+                      video(document)["status"] == "Paused" and video(document)["presentedTimeNs"] == frame_start)
+    def panel_clock(document):
+        state = video(document)
+        return {**state, "playing": state["status"] == "Playing"}
+    report["positionedVideo"] = start_active_playback(
+        author.click, author.wait_scene, panel_clock, "Play video", frame_start)
+    author.click("View menu")
+    author.click(PANEL)
+    report["positionedVideo"]["pixels"] = capture_panel(author, manifest, "playing-panel-before-save", panel["id"])
+
+    workspace = compact_player(author)
+    workspace.set_sources(False)
+    anchor = frame_start
+    if source == "archive":
+        anchor = witness["gapStartNs"] - 100_000_000
+        workspace.enter(f"##CameraTileTimeNs:{first['id']}", anchor)
+        workspace.wait("the sample immediately preceding the real archive gap", lambda document:
+                       tile(document)["visible"] and tile(document)["frameId"] == witness["previous"]["frameId"]
+                       and tile(document)["requestedTimeNs"] == anchor and not tile(document)["playing"])
+    report["cameraPlayer"] = start_active_playback(
+        workspace.click, workspace.wait, tile, f"Play:{first['id']}", anchor)
+    if source == "archive":
+        workspace.wait("active playback entered the blank media gap", lambda document:
+                       tile(document)["playing"] and not tile(document)["visible"]
+                       and tile(document)["frameId"] is None and tile(document)["requestedTimeNs"] is None)
+    time.sleep(HOLD_SECONDS)
+    before_save = workspace.observe()
+    assert tile(before_save)["playing"] and not tile(before_save)["followsSession"]
+    if source == "archive":
+        assert not tile(before_save)["visible"] and tile(before_save)["frameId"] is None
+        image = author.editor.capture("playing-archive-gap-before-save.png")
+        receipt = image.with_suffix(".png.capture.json")
+        author.editor.wait("active gap screenshot receipt", receipt.is_file)
+        assert json.loads(receipt.read_bytes())["includesUi"]
+        report["cameraPlayer"]["image"] = str(image)
+    else:
+        assert tile(before_save)["frameTimeNs"] == frame_start
+        report["cameraPlayer"]["pixels"] = workspace.capture("playing-file-before-save", {"file": (tile(before_save), {0})})
+    assert video(author.snapshot())["status"] == "Playing"
+    report["cameraPlayer"]["beforeSave"] = tile(before_save)
+    save_before = time.monotonic_ns()
+    save(author, project)
+    save_after = time.monotonic_ns()
+    # No Pause is issued: both independent clocks must still be running after
+    # the real native Save As action and file publication.
+    after_save = workspace.observe()
+    after_panel = video(author.snapshot())
+    assert tile(after_save)["playing"] and after_panel["status"] == "Playing"
+    assert after_panel["presentedTimeNs"] == frame_start
+    report["saveAction"] = {"beforeNs": save_before, "afterNs": save_after,
+                            "tileAfter": tile(after_save), "panelAfter": after_panel}
+    document = json.loads(project.read_bytes())
+    saved_tile, = document["cameraLayout"]["tiles"]
+    saved_panel, = (node for node in document["sceneObjects"]["nodes"] if node["kind"] == "video")
+    report["saved"] = {"project": str(project), "cameraPlayerNs": saved_tile["positionNs"],
+                       "positionedVideoNs": saved_panel["video"]["positionNs"]}
+    errors = []
+    for key, cursor in (("cameraPlayer", saved_tile["positionNs"]), ("positionedVideo", saved_panel["video"]["positionNs"])):
+        clock = report[key]
+        # Bound the actual native serialization with host observations of Play
+        # and Save. No production-reported position supplies the expected value.
+        low = clock["anchorNs"] + save_before - clock["afterPlayNs"]
+        high = clock["anchorNs"] + save_after - clock["beforePlayNs"]
+        clock["saveCursorBoundsNs"] = [low, high]
+        assert clock["anchorNs"] < low <= high
+        if not low <= cursor <= high:
+            errors.append(f"{source}/{key}: active Save wrote {cursor} ns, expected the running cursor within [{low}, {high}]")
+    if source == "archive":
+        assert not tile(after_save)["visible"] and tile(after_save)["frameId"] is None
+        assert report["cameraPlayer"]["saveCursorBoundsNs"][1] < witness["gapEndNs"], "Save outlasted the media gap"
+        if not witness["gapStartNs"] <= saved_tile["positionNs"] < witness["gapEndNs"]:
+            errors.append(f"archive: active Save restored a frame instead of the blank gap: {saved_tile['positionNs']}")
+    else:
+        assert tile(after_save)["frameTimeNs"] == frame_start
+    assert report["positionedVideo"]["saveCursorBoundsNs"][1] < frame_start + witness["firstSampleDurationNs"]
+    assert saved_tile["id"] == first["id"] and saved_panel["id"] == panel["id"]
+    assert saved_tile["asset"] == saved_panel["asset"] == report["asset"]
+    assert not saved_tile["followSession"] and not saved_panel["video"]["sessionTime"]
+    write_json(author.editor.work / "active-position-evidence.json", report)
+    assert not errors, "\n".join(errors)
+    # Recovery probes every two seconds. A manual save must establish a clean
+    # recovery baseline even while the clocks advance within the same sample
+    # or the same blank archive gap.
+    time.sleep(3)
+    recovery = workspace.observe()
+    report["postSaveRecovery"] = {"observedNs": time.monotonic_ns(),
+                                  "state": recovery["reviewRecovery"],
+                                  "tile": tile(recovery), "positionedVideo": video(recovery)}
+    write_json(author.editor.work / "active-position-evidence.json", report)
+    assert tile(recovery)["playing"] and video(recovery)["status"] == "Playing", report["postSaveRecovery"]
+    assert video(recovery)["presentedTimeNs"] == frame_start, report["postSaveRecovery"]
+    if source == "archive":
+        assert not tile(recovery)["visible"] and tile(recovery)["frameId"] is None, report["postSaveRecovery"]
+    else:
+        assert tile(recovery)["frameTimeNs"] == frame_start, report["postSaveRecovery"]
+    assert not recovery["reviewRecovery"]["dirty"], report["postSaveRecovery"]
+    assert recovery["reviewRecovery"]["lastCheckpointSequence"] == 0, report["postSaveRecovery"]
+    return report["saved"]
+
+
+def reopen_active_project(author, source, project, report, manifest):
+    author.file_dialog("Open Project menu", project)
+    verify_loaded(author, project.name, require_objects=True)
+    expected, frame_start, panel_id = report["saved"], report["frameStartNs"], report["panelId"]
+    state = author.wait_scene("reopened active panel is paused at the exact saved running cursor", lambda document:
+                              panel_id in nodes(document) and nodes(document)[panel_id]["overlayDrawn"]
+                              and nodes(document)[panel_id]["video"]["status"] == "Paused"
+                              and nodes(document)[panel_id]["video"]["positionNs"] == expected["positionedVideoNs"]
+                              and nodes(document)[panel_id]["video"]["presentedTimeNs"] == frame_start, timeout=30)
+    set_player_visible(author, False)
+    panel = {"telemetry": nodes(state)[panel_id]["video"],
+             "pixels": capture_panel(author, manifest, "reopened-active-panel", panel_id)}
+    workspace = compact_player(author)
+    def tile(document):
+        return next((row for row in document["cameraPlayer"]["tiles"] if row["id"] == report["tileId"]), None)
+    state = workspace.wait("reopened active tile is paused at its exact saved running cursor", lambda document:
+                           tile(document) and not tile(document)["playing"] and not tile(document)["followsSession"]
+                           and tile(document)["positionNs"] == expected["cameraPlayerNs"]
+                           and tile(document)["requestedTimeNs"] == expected["cameraPlayerNs"]
+                           and (not tile(document)["visible"] and tile(document)["frameId"] is None
+                                if source == "archive" else tile(document)["visible"]
+                                and tile(document)["frameTimeNs"] == frame_start), timeout=30)
+    result = {"cameraPlayer": {"telemetry": tile(state)}, "positionedVideo": panel}
+    if source == "file":
+        result["cameraPlayer"]["pixels"] = workspace.capture("reopened-active-file", {"file": (tile(state), {0})})
+    else:
+        image = author.editor.capture("reopened-active-archive-gap.png")
+        receipt = image.with_suffix(".png.capture.json")
+        author.editor.wait("reopened blank gap screenshot receipt", receipt.is_file)
+        assert json.loads(receipt.read_bytes())["includesUi"]
+        result["cameraPlayer"]["image"] = str(image)
+    second_save = project.with_name(f"reopened-{project.name}")
+    save(author, second_save)
+    document = json.loads(second_save.read_bytes())
+    saved_tile, = document["cameraLayout"]["tiles"]
+    saved_panel, = (node for node in document["sceneObjects"]["nodes"] if node["kind"] == "video")
+    assert saved_tile["positionNs"] == expected["cameraPlayerNs"]
+    assert saved_panel["video"]["positionNs"] == expected["positionedVideoNs"]
+    result["secondSave"] = str(second_save)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("build-dir", "fixtures", "ffmpeg", "ffprobe", "output-dir"):
@@ -384,12 +584,13 @@ def main():
     parser.add_argument("--source", choices=("file", "archive", "both"), default="both")
     parser.add_argument("--fixture-only", action="store_true", help="Prepare and independently inspect media without launching the editor")
     parser.add_argument("--gap-step-only", action="store_true", help="Check native Previous/Next from a blank independent archive gap")
-    parser.add_argument("--archive", type=Path, help="Reuse an independent paused-project archive for --gap-step-only")
+    parser.add_argument("--active-save-only", action="store_true", help="Save while tile and positioned video clocks are running, then reopen paused")
+    parser.add_argument("--archive", type=Path, help="Reuse a paused-project archive for --gap-step-only or --active-save-only")
     args = parser.parse_args()
-    if args.archive and not args.gap_step_only:
-        parser.error("--archive requires --gap-step-only")
-    if args.gap_step_only and args.fixture_only:
-        parser.error("--gap-step-only cannot be combined with --fixture-only")
+    if args.archive and not (args.gap_step_only or args.active_save_only):
+        parser.error("--archive requires --gap-step-only or --active-save-only")
+    if sum((args.gap_step_only, args.active_save_only, args.fixture_only)) > 1:
+        parser.error("--gap-step-only, --active-save-only and --fixture-only are mutually exclusive")
     for name in ("build_dir", "fixtures", "ffmpeg", "ffprobe", "probe_exe", "archive"):
         if getattr(args, name) is not None:
             setattr(args, name, getattr(args, name).resolve(strict=True))
@@ -425,6 +626,22 @@ def main():
                        [*flags, "--editor-layout", str(work / "gap-layout.ini"),
                         "--review-recovery-dir", str(work / "gap-recovery")],
                        lambda author: verify_archive_gap_steps(author, inputs["archive"], witness, case))
+            report["passed"] = True
+            return 0
+        if args.active_save_only:
+            witness = archive_gap_witness(args, inputs["archive"])
+            inputs.setdefault("file", Path(witness["media"]))
+            for source in (inputs if args.source == "both" else (args.source,)):
+                case = report["sources"][source] = {"decoder": args.decoder, "expectedRevision": args.expected_revision}
+                project = work / f"playing-{source}.vsrproject"
+                run_editor(probe, work, "playing-" + source, env,
+                    [*flags, "--editor-layout", str(work / f"playing-{source}-layout.ini"),
+                     "--review-recovery-dir", str(work / f"playing-{source}-recovery")],
+                    lambda author: author_active_project(author, source, inputs[source], manifest, witness, project, case))
+                case["reopened"] = run_editor(probe, work, "playing-" + source + "-reopened", env,
+                    [*flags, "--editor-layout", str(work / f"playing-{source}-reopened-layout.ini"),
+                     "--review-recovery-dir", str(work / f"playing-{source}-reopened-recovery")],
+                    lambda author: reopen_active_project(author, source, project, case, manifest))
             report["passed"] = True
             return 0
         for source in (inputs if args.source == "both" else (args.source,)):

@@ -490,6 +490,13 @@ struct ReviewVideoPanel {
     Clock::time_point started;
     int64_t origin;
     double speed;
+
+    [[nodiscard]] int64_t positionAt(Clock::time_point now, int64_t end) const {
+      const auto elapsed = std::chrono::duration<long double, std::nano>(now - started).count();
+      const auto target = static_cast<long double>(origin) + elapsed * speed;
+      if (target >= static_cast<long double>(end)) return end;
+      return static_cast<int64_t>(target);
+    }
   };
 
   Asset source;
@@ -503,17 +510,20 @@ struct ReviewVideoPanel {
   std::string status, detail, failure;
   bool canPlay{}, canSeek{}, playing{};
 
-  std::optional<int64_t> positionForSave(const util::ReviewSceneVideo& settings) const {
+  std::optional<int64_t> positionForSave(const util::ReviewSceneVideo& settings,
+                                         bool samplePlayingPosition = false) const {
     if (issuedPosition != settings.positionNs) return {};
     if (file) {
-      const auto snapshot = file->snapshot();
+      const auto snapshot = file->snapshot(samplePlayingPosition);
       if (snapshot.requestedPts) return issuedPosition;
-      if (const auto paused = reviewCameraPausedTimeNs(snapshot)) return paused;
+      if (const auto position = reviewCameraPlaybackTimeNs(snapshot)) return position;
     } else if (archive && !settings.sessionTime) {
-      const auto snapshot = archive->snapshot();
+      const auto snapshot = archive->snapshot(samplePlayingPosition);
       if (snapshot.requestedMediaNs) return snapshot.requestedMediaNs;
-      if (snapshot.pausedMediaNs) return snapshot.pausedMediaNs;
+      if (snapshot.playbackMediaNs) return snapshot.playbackMediaNs;
     }
+    if (samplePlayingPosition && sessionClock && sessionEnd)
+      return sessionClock->positionAt(Clock::now(), *sessionEnd);
     if (!sessionClock && sessionRequested) return sessionRequested;
     if (frame && frameTime) return frameTime;
     if (sessionRequested) return sessionRequested;
@@ -597,17 +607,10 @@ struct ReviewVideoPanel {
         const auto now = Clock::now();
         if (sessionClock->speed != settings.speed)
           sessionClock = SessionClock{now, sessionRequested.value_or(sessionClock->origin), settings.speed};
-        const auto elapsed = std::chrono::duration<long double, std::nano>(now - sessionClock->started).count();
-        const auto target = static_cast<long double>(sessionClock->origin) + elapsed * sessionClock->speed;
-        if (target >= static_cast<long double>(*sessionEnd)) {
-          sessionRequested = *sessionEnd;
-          archive->follow(*sessionEnd);
-          sessionClock.reset();
-        } else {
-          const auto time = static_cast<int64_t>(target);
-          if (time != sessionRequested) archive->follow(time);
-          sessionRequested = time;
-        }
+        const auto time = sessionClock->positionAt(now, *sessionEnd);
+        if (time != sessionRequested) archive->follow(time);
+        sessionRequested = time;
+        if (time == *sessionEnd) sessionClock.reset();
       }
       auto view = archive->snapshot();
       if (view.speed != settings.speed) archive->setSpeed(settings.speed);
@@ -1126,14 +1129,15 @@ void RendererFrontend::placeReviewCameraPanel(std::string_view assetId, const ut
   controls.setVisible(true);
 }
 
-void RendererFrontend::captureReviewSceneObjects(util::ReviewProject& project) const {
+void RendererFrontend::captureReviewSceneObjects(util::ReviewProject& project, bool samplePlayingPosition) const {
   if (!authoredScene_) return;
   project.sceneObjects = authoredScene_->document;
   for (auto& node : project.sceneObjects.nodes) {
     if (!node.video) continue;
     const auto panel = authoredScene_->videos.find(node.id);
     if (panel != authoredScene_->videos.end()) {
-      if (const auto position = panel->second.positionForSave(*node.video)) node.video->positionNs = *position;
+      if (const auto position = panel->second.positionForSave(*node.video, samplePlayingPosition))
+        node.video->positionNs = *position;
     }
   }
 }

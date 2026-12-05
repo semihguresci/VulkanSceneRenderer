@@ -129,9 +129,9 @@ std::optional<int64_t> reviewCameraTimeNs(std::optional<int64_t> pts, video::Tim
   return *pts < 0 ? -int64_t(ns) : int64_t(ns);
 }
 
-std::optional<int64_t> reviewCameraPausedTimeNs(const video::PlaybackSnapshot& snapshot) {
-  if (!snapshot.pausedPosition || !snapshot.description) return {};
-  const auto& position = *snapshot.pausedPosition;
+std::optional<int64_t> reviewCameraPlaybackTimeNs(const video::PlaybackSnapshot& snapshot) {
+  if (!snapshot.playbackPosition || !snapshot.description) return {};
+  const auto& position = *snapshot.playbackPosition;
   const auto frameNs = reviewCameraTimeNs(position.framePts, snapshot.description->timeBase);
   if (!frameNs) return {};
   // The unsigned distance to INT64_MAX also handles negative frame timestamps.

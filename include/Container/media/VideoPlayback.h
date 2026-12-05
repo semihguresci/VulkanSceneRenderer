@@ -8,7 +8,7 @@ namespace container::video {
 
 enum class PlaybackStatus { Idle, Opening, Paused, Playing, Seeking, Ended, Failed, Unavailable };
 
-struct PausedVideoPosition {
+struct VideoPlaybackPosition {
   int64_t framePts{};
   uint64_t nanosecondsAfterFrame{};
 };
@@ -19,7 +19,8 @@ struct PlaybackSnapshot {
   std::optional<VideoDescription> description;
   std::shared_ptr<const VideoFrame> frame;
   std::optional<int64_t> requestedPts;
-  std::optional<PausedVideoPosition> pausedPosition;
+  // Frozen at Pause, or sampled from the clock on request while playing.
+  std::optional<VideoPlaybackPosition> playbackPosition;
   uint64_t frameSerial{};
   std::string message;
   double speed{1.0};
@@ -43,7 +44,7 @@ public:
   // offset from a finer-grained timeline. Returns whether the seek was queued.
   bool seek(int64_t pts, uint64_t nanosecondsAfterPts = 0);
   void close();
-  [[nodiscard]] PlaybackSnapshot snapshot() const;
+  [[nodiscard]] PlaybackSnapshot snapshot(bool samplePlayingPosition = false) const;
 
 private:
   class Impl;

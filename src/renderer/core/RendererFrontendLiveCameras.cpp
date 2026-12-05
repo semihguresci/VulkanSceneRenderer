@@ -224,15 +224,15 @@ struct Tile {
 
   std::optional<Tick> playbackPosition(const video::PlaybackSnapshot& snapshot) const {
     if (snapshot.requestedPts && fileSeekNs) return fileSeekNs;
-    return reviewCameraPausedTimeNs(snapshot);
+    return reviewCameraPlaybackTimeNs(snapshot);
   }
 
-  Tick positionForSave() const {
-    if (file) return playbackPosition(file->snapshot()).value_or(positionNs);
+  Tick positionForSave(bool samplePlayingPosition = false) const {
+    if (file) return playbackPosition(file->snapshot(samplePlayingPosition)).value_or(positionNs);
     if (archive && !follow && !evidenceOnly) {
-      const auto snapshot = archive->snapshot();
+      const auto snapshot = archive->snapshot(samplePlayingPosition);
       if (snapshot.requestedMediaNs) return *snapshot.requestedMediaNs;
-      if (snapshot.pausedMediaNs) return *snapshot.pausedMediaNs;
+      if (snapshot.playbackMediaNs) return *snapshot.playbackMediaNs;
     }
     return positionNs;
   }
@@ -1062,7 +1062,7 @@ struct RendererFrontend::LiveCamerasState {
       if (tile->evidenceOnly || !tile->media || (tile->source != Source::Archive && tile->source != Source::File)) return;
       if (tile->mediaJob || (tile->source == Source::Archive && !catalog) ||
           (tile->source == Source::File && !tile->file)) return;
-      util::ReviewSceneVideo settings{.positionNs = tile->positionForSave(), .speed = tile->savedSpeed};
+      util::ReviewSceneVideo settings{.positionNs = tile->positionForSave(true), .speed = tile->savedSpeed};
       if (tile->source == Source::Archive) {
         settings.robotId = tile->robot;
         settings.cameraId = tile->camera;
@@ -1247,7 +1247,7 @@ struct RendererFrontend::LiveCamerasState {
       if (!track.firstSessionNs && snapshot.frame) view.status = "Unsynchronized";
       view.requestedTimeNs = tile.follow ? std::optional{group.cursor} : snapshot.requestedMediaNs;
       if (!tile.follow && !tile.evidenceOnly)
-        playbackPosition = snapshot.requestedMediaNs ? snapshot.requestedMediaNs : snapshot.pausedMediaNs;
+        playbackPosition = snapshot.requestedMediaNs ? snapshot.requestedMediaNs : snapshot.playbackMediaNs;
       // When crossing a declared gap, never keep drawing the old segment
       // while waiting for the tile's worker to observe the new request.
       const auto target = tile.follow ? reader->at(tile.index, group.cursor) : video::CameraSessionTimelineSample{};
@@ -1485,7 +1485,9 @@ void RendererFrontend::captureReviewCameraLayout(util::ReviewProject& project, b
     layout.visible = subs_.guiManager && subs_.guiManager->liveCamerasVisible() && !state.evidenceOpenedPanel;
     if (state.sessionAsset) {
       layout.sessionAsset = state.sessionAsset->id;
-      layout.sessionPositionNs = state.group.cursor;
+      auto group = state.group;
+      if (requireReady) group.tick(Clock::now());
+      layout.sessionPositionNs = group.cursor;
       layout.sessionSpeed = state.group.speed;
       used.insert(state.sessionAsset->id);
     }
@@ -1506,7 +1508,7 @@ void RendererFrontend::captureReviewCameraLayout(util::ReviewProject& project, b
       } else {
         saved.source = tile->source == Source::File ? SavedSource::File : SavedSource::Archive;
         saved.asset = tile->media->id;
-        saved.positionNs = tile->positionForSave();
+        saved.positionNs = tile->positionForSave(requireReady);
         saved.speed = tile->savedSpeed;
         if (tile->source == Source::Archive) {
           saved.robotId = tile->robot;

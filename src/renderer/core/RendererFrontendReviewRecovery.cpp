@@ -246,7 +246,11 @@ void RendererFrontend::onReviewProjectManuallySaved(const util::ReviewProjectRec
   state.base = base;
   state.checkpointDiagnostic = std::move(diagnostic);
   try {
-    state.baseline = util::FingerprintReviewProject(saved);
+    auto recoveryBaseline = saved;
+    // Recovery snapshots omit the live playback cursors used by manual Save.
+    captureReviewSceneObjects(recoveryBaseline, false);
+    captureReviewCameraLayout(recoveryBaseline, false);
+    state.baseline = util::FingerprintReviewProject(recoveryBaseline);
   } catch (const std::exception& error) {
     state.checkpointDiagnostic = "Project saved. The recovery baseline is unavailable. " + std::string(error.what());
   }

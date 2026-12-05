@@ -102,16 +102,11 @@ public:
     if (action == Action::Open || action == Action::Close || action == Action::Seek)
       interrupt_.request_stop();
     pending_ = Command{action, std::move(path), pts, nanosecondsAfterPts};
-    state_.pausedPosition.reset();
+    state_.playbackPosition.reset();
     if (action == Action::Toggle && state_.status == Status::Playing) {
       // Saving can sample the pause before the worker publishes Paused.
       pending_->pausePosition = clock_->positionAt(Clock::now());
-      const auto pts = state_.frame->pts;
-      const auto frameTime = clock_->timeFromOrigin(pts, state_.description->timeBase);
-      const auto offsetNs = std::max(0.0L, *pending_->pausePosition - frameTime) * 1'000'000'000;
-      constexpr auto limit = static_cast<long double>(std::numeric_limits<uint64_t>::max()) + 1.0L;
-      if (offsetNs < limit)
-        state_.pausedPosition = PausedVideoPosition{pts, static_cast<uint64_t>(offsetNs)};
+      state_.playbackPosition = positionAt(*pending_->pausePosition);
     }
     ++ticket_;
     changed_.notify_one();
@@ -129,12 +124,24 @@ public:
     changed_.notify_one();
   }
 
-  [[nodiscard]] PlaybackSnapshot snapshot() const {
+  [[nodiscard]] PlaybackSnapshot snapshot(bool samplePlayingPosition) const {
     std::scoped_lock lock(mutex_);
-    return state_;
+    auto snapshot = state_;
+    if (samplePlayingPosition && state_.status == Status::Playing && !snapshot.playbackPosition)
+      snapshot.playbackPosition = positionAt(clock_->positionAt(Clock::now()));
+    return snapshot;
   }
 
 private:
+  [[nodiscard]] std::optional<VideoPlaybackPosition> positionAt(long double mediaSeconds) const {
+    const auto pts = state_.frame->pts;
+    const auto frameTime = clock_->timeFromOrigin(pts, state_.description->timeBase);
+    const auto offsetNs = std::max(0.0L, mediaSeconds - frameTime) * 1'000'000'000;
+    constexpr auto limit = static_cast<long double>(std::numeric_limits<uint64_t>::max()) + 1.0L;
+    if (offsetNs >= limit) return std::nullopt;
+    return VideoPlaybackPosition{pts, static_cast<uint64_t>(offsetNs)};
+  }
+
   struct Command {
     Action action;
     std::filesystem::path path;
@@ -377,7 +384,7 @@ private:
           if (operation.stop_requested() || stop.stop_requested() || ticket != ticket_) continue;
           state_.status = Status::Failed;
           state_.message = error.what();
-          state_.pausedPosition.reset();
+          state_.playbackPosition.reset();
           clock_.reset();
         }
         source = {};
@@ -411,6 +418,8 @@ bool VideoPlayback::seek(int64_t pts, uint64_t nanosecondsAfterPts) {
   return impl_->request(Impl::Action::Seek, {}, pts, nanosecondsAfterPts);
 }
 void VideoPlayback::close() { impl_->request(Impl::Action::Close); }
-PlaybackSnapshot VideoPlayback::snapshot() const { return impl_->snapshot(); }
+PlaybackSnapshot VideoPlayback::snapshot(bool samplePlayingPosition) const {
+  return impl_->snapshot(samplePlayingPosition);
+}
 
 } // namespace container::video

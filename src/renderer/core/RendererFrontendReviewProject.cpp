@@ -1326,7 +1326,7 @@ RendererFrontend::CapturedReviewProject RendererFrontend::captureReviewProjectSn
   captureExplodedAssemblyViews(project);
   captureAssemblyPartsReview(project);
   project.constructionSchedule = constructionSchedule_.document;
-  captureReviewSceneObjects(project);
+  captureReviewSceneObjects(project, forceRevalidation);
   captureReviewCameraLayout(project, forceRevalidation);
   if (project.sources.empty() && project.sceneObjects.nodes.empty() && !project.cameraLayout && project.inspectionChecks.empty() &&
       !reviewInspection_ && !reviewProject_)

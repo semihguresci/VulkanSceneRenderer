@@ -11,7 +11,8 @@ struct CameraArchivePlaybackSnapshot {
   std::shared_ptr<const VideoFrame> frame;
   std::optional<CameraSessionFrameRef> index;
   std::optional<int64_t> requestedSessionNs, requestedMediaNs;
-  std::optional<int64_t> pausedMediaNs;
+  // Independent media clock at Pause, or sampled on request while playing.
+  std::optional<int64_t> playbackMediaNs;
   uint64_t frameSerial{};
   double speed{1.0};
   std::string message;
@@ -37,7 +38,7 @@ class CameraArchivePlayback {
   void togglePlayback();
   void setSpeed(double speed);
   void close();
-  [[nodiscard]] CameraArchivePlaybackSnapshot snapshot() const;
+  [[nodiscard]] CameraArchivePlaybackSnapshot snapshot(bool samplePlayingPosition = false) const;
 
  private:
   class Impl;

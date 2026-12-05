@@ -501,13 +501,13 @@ python tests/validation/video_hardware_runtime_regression.py --build-dir $build 
 Use **File → Save Project As…** to store the **Camera player** columns, pinned
 tile, tile order and identities, shared session clock, and independent
 playback positions in a `.vsrproject`. **File → Open Project…** restores the
-layout and opens recordings paused at their saved positions. Pausing playback
-or seeking between frames saves the exact position while the preview shows
-the covering frame. This also applies to positioned video panels. Live tiles store
-their robot and camera IDs. Connection settings and credentials stay outside
-the project. Start the renderer with your local
-`--live-cameras FILE` configuration to reconnect them. A tile whose profile
-is missing keeps its identity and shows **Disconnected**.
+layout and opens recordings paused at their saved positions. Save records the
+current playback time for playing and paused recordings, including positioned
+video panels. On reopen, the preview shows the covering frame or stays blank if
+the saved position is in a gap. Live tiles store their robot and camera IDs.
+Connection settings and credentials stay outside the project. Start the renderer
+with your local `--live-cameras FILE` configuration to reconnect them. A tile
+whose profile is missing keeps its identity and shows **Disconnected**.
 
 Once a recording tile is displaying a frame, choose **Place in scene**.
 The panel starts with the recording's display aspect ratio. In
