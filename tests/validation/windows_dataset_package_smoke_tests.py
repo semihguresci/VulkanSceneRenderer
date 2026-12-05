@@ -525,6 +525,16 @@ class PreviewRetirementTests(unittest.TestCase):
             smoke.preview_files_to_retire(self.previous, self.current)
 
 
+class FfmpegEvidenceRetirementTests(unittest.TestCase):
+    def test_only_omitted_direct_evidence_is_retired(self):
+        source = "THIRD_PARTY_LICENSES/ffmpeg/FFmpeg+fixture-src.tar.xz"
+        descriptor = "THIRD_PARTY_LICENSES/ffmpeg/ffmpeg-redistribution.json"
+        nested = "THIRD_PARTY_LICENSES/ffmpeg/notes/local.txt"
+        previous = {"runtime_sha256": {source: "a" * 64, descriptor: "b" * 64, nested: "c" * 64}}
+        current = {"runtime_sha256": {descriptor.lower(): "d" * 64}}
+        self.assertEqual(smoke.ffmpeg_evidence_to_retire(previous, current), [source])
+
+
 class OrdinaryInstallerPreflightTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

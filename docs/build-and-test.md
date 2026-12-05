@@ -435,6 +435,10 @@ installed editor reopen the sample and annotation export.
 To qualify an upgrade that removes an optional backend, enable the backend in
 the older package and omit it from the newer package. The harness compares the
 upgraded DLL and compiled shader inventories with the newer ZIP.
+It also checks that obsolete FFmpeg notices and source archives from the old
+package are removed. Setup retires omitted FFmpeg files when their hashes match
+the previous package. Edited or user-created evidence in that directory survives
+uninstall if the current package did not ship it.
 
 For a robotics-preview-to-ordinary smoke upgrade, add
 `--expect-modified-preview-preservation`. The harness edits installed preview
