@@ -1483,9 +1483,9 @@ void includeBoundsBox(const BimElementBounds &bounds, glm::vec3 &boundsMin,
 }
 
 [[nodiscard]] bool excludesFloorPlan(std::string_view classification) {
-  constexpr std::array<std::string_view, 8> excluded{
+  constexpr std::array<std::string_view, 10> excluded{
       "roof", "rooftype", "roof slab", "roof covering", "covering",
-      "coveringtype", "terrain", "site"};
+      "coveringtype", "terrain", "terrain dtm", "terrain dsm", "site"};
   return std::ranges::find(excluded, classification) != excluded.end();
 }
 

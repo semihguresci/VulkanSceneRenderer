@@ -50,6 +50,16 @@ STOREY_CASES = (
     (36, "clear", "forward-raster", "", GROUND, True),
     (40, "back-to-deferred", "deferred-raster", "", SOURCE, True),
 )
+TERRAIN_PLAN_PANELS = (
+    ("Terrain DTM", (-3.65, .75, -2.05, 1.75)),
+    ("IfcWall", (-.7, 1.2, .7, 2.05)),
+    ("Terrain DSM", (2.05, 1.65, 3.65, 2.45)),
+)
+TERRAIN_PLAN_CASES = (
+    (4, "deferred-raster", None), (8, "deferred-raster", GROUND), (12, "deferred-raster", SOURCE),
+    (16, "forward-raster", None), (20, "forward-raster", GROUND), (24, "forward-raster", SOURCE),
+)
+TERRAIN_PLAN_MODES = ("terrain-exclusion", "terrain-edge-control")
 OVERVIEW_EXTENT = (512, 384)
 OVERVIEW_CASES = (
     (4, "deferred-off", "deferred-raster", False),
@@ -122,10 +132,11 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def panel(mesh_id, bounds, z):
+def panel(mesh_id, bounds, z, *, upper_z=None):
     left, bottom, right, top = bounds
+    upper_z = z if upper_z is None else upper_z
     # Dotbim Z-up axes map (x, y, z) to (x, z, -y) in renderer space.
-    points = [[x, -z, y] for x, y in ((left, bottom), (right, bottom), (right, top), (left, top))]
+    points = [[left, -z, bottom], [right, -z, bottom], [right, -upper_z, top], [left, -upper_z, top]]
     return {"mesh_id": mesh_id, "coordinates": [value for point in points for value in point],
             "indices": [0, 1, 2, 0, 2, 3]}
 
@@ -151,6 +162,18 @@ def storey_fixture(path):
         model["meshes"].append(panel(index, bounds, 0))
         model["elements"].append({"mesh_id": index, "guid": f"panel-{index}", "type": "IfcWall",
                                   "color": {"r": 164, "g": 164, "b": 164, "a": 255}, **metadata})
+    path.write_text(json.dumps(model, indent=2) + "\n", encoding="utf-8")
+
+
+def terrain_plan_fixture(path, *, edge_control=False):
+    model = {"schema_version": "1.1.0", "meshes": [], "elements": []}
+    for index, (kind, bounds) in enumerate(TERRAIN_PLAN_PANELS, start=1):
+        terrain = kind != "IfcWall"
+        # A steep terrain face with horizontal top and bottom edges qualifies geometrically for linework.
+        model["meshes"].append(panel(index, bounds, 0, upper_z=-.35 if terrain else None))
+        color = {"r": 48, "g": 185, "b": 52} if terrain else {"r": 164, "g": 164, "b": 164}
+        model["elements"].append({"mesh_id": index, "guid": f"panel-{index}",
+                                  "type": "IfcWall" if edge_control else kind, "color": {**color, "a": 255}})
     path.write_text(json.dumps(model, indent=2) + "\n", encoding="utf-8")
 
 
@@ -272,6 +295,17 @@ def depth_transparency_cases(mode, dense):
 
 
 def sequence_plan(mode, comparison, *, dense=False, replacement=None):
+    if mode in TERRAIN_PLAN_MODES:
+        events = []
+        technique = TERRAIN_PLAN_CASES[0][1]
+        for frame, next_technique, elevation in TERRAIN_PLAN_CASES:
+            event = {"frame": frame - 1, "bimFloorPlan":
+                     settings(enabled=elevation is not None, elevation=elevation or GROUND, color=(0, 0, 1))}
+            if next_technique != technique:
+                event["technique"] = next_technique
+            events.append(event)
+            technique = next_technique
+        return [case[0] for case in TERRAIN_PLAN_CASES], events
     if mode in SSR_FLOOR_PLAN_MODES:
         events = []
         last_technique, last_style = SSR_GLASS_CASES[0][1], None
@@ -709,6 +743,45 @@ def check_storey_filter(samples):
                           ("all-source", "back-to-deferred")):
         np.testing.assert_array_equal(masks[before], masks[after], err_msg=f"{before} vs. {after}")
     return counts
+
+
+def check_terrain_plan(samples, *, edge_control):
+    import numpy as np
+
+    fixed_camera(samples)
+    evidence = {}
+    for sample, (frame, technique, elevation) in zip(samples, TERRAIN_PLAN_CASES, strict=True):
+        require(sample["frame"] == frame and sample["state"]["technique"] == technique, sample["image"])
+        pixels = sample["pixels"]
+        blue_lanes = np.array_split(line_mask(pixels, channel=2), 3, axis=1)
+        green_lanes = np.array_split(line_mask(pixels, channel=1), 3, axis=1)
+        counts = evidence.setdefault(technique, {}).setdefault(elevation or "off", {})
+        for (kind, bounds), blue, green in zip(TERRAIN_PLAN_PANELS, blue_lanes, green_lanes, strict=True):
+            rows, _ = np.where(blue)
+            if elevation is not None and (kind == "IfcWall" or edge_control):
+                expected_row = analytic_line_row(bounds[1] if elevation == SOURCE else 0)
+                require(len(rows) > 20 and abs(float(np.median(rows)) - expected_row) <= 4,
+                        f"{sample['image']}: expected {kind} control edges at row {expected_row:.1f}, got {len(rows)}")
+            else:
+                require(not len(rows), f"{sample['image']}: {kind} contributed {len(rows)} floor-plan pixels")
+            counts[kind] = {"planPixels": len(rows)}
+            if elevation is None and kind != "IfcWall":
+                terrain_pixels = int(np.count_nonzero(green))
+                require(terrain_pixels > 50, f"{sample['image']}: expected the {kind} surface to remain visible")
+                counts[kind]["surfacePixels"] = terrain_pixels
+    return evidence
+
+
+def run_terrain_exclusion(renderer, model, output, report, *, generate_only):
+    control = output / "terrain-floor-plan-edge-control.bim"
+    checks = report["checks"].setdefault("terrainFloorPlan", {})
+    for path, mode in zip((model, control), TERRAIN_PLAN_MODES, strict=True):
+        edge_control = path == control
+        terrain_plan_fixture(path, edge_control=edge_control)
+        samples = record(renderer, path, output, "deferred-raster", mode, report, comparison="forward-raster",
+                         generate_only=generate_only, check_telemetry=True)
+        if not generate_only:
+            checks[mode] = check_terrain_plan(samples, edge_control=edge_control)
 
 
 def check_overview_transparency(samples):
@@ -1264,6 +1337,8 @@ def main():
                          help="check source-elevation plan visibility in Shadow Cascades and Lit")
     focused.add_argument("--gui-reload-only", action="store_true",
                          help="reload a BIM model in Forward and verify its plan across raster switches")
+    focused.add_argument("--terrain-exclusion-only", action="store_true",
+                         help="verify terrain stays visible without adding BIM plan lines in Deferred and Forward")
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--managed-output", action="store_true", help="write to a new run directory under --output")
     baseline = parser.add_mutually_exclusive_group()
@@ -1279,7 +1354,8 @@ def main():
     depth_only = (args.depth_transparency_only or args.dense_depth_transparency_only
                   or args.msaa_depth_transparency_only)
     if (args.storey_filter_only or args.shadow_cascades_only or args.gui_reload_only
-            or args.ssr_glass_only or args.ssr_diagnostic_only or depth_only) and expect_missing:
+            or args.ssr_glass_only or args.ssr_diagnostic_only or args.terrain_exclusion_only or depth_only
+            ) and expect_missing:
         parser.error("Focused raster checks require working overlays")
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
         print("SKIP: set CONTAINER_RUN_GPU_BIM_FLOOR_PLAN=1 to run GPU captures")
@@ -1303,10 +1379,10 @@ def main():
         depth_transparency_fixture(model, dense=args.dense_depth_transparency_only)
     elif args.shadow_cascades_only:
         shadow_cascades_fixture(model)
-    else:
+    elif not args.terrain_exclusion_only:
         (storey_fixture if args.storey_filter_only else fixture)(model)
     comparison = ("forward-raster" if args.storey_filter_only or args.shadow_cascades_only or args.gui_reload_only
-                  or ssr_only or depth_only
+                  or ssr_only or depth_only or args.terrain_exclusion_only
                   else args.comparison)
     report = {"fixture": str(model), "comparison": comparison,
               "expectedMissingPathOverlay": args.expect_missing_path_overlay,
@@ -1315,7 +1391,7 @@ def main():
     if not args.generate_only:
         report["executableSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
     try:
-        if depth_only or args.shadow_cascades_only or args.gui_reload_only or ssr_only:
+        if depth_only or args.shadow_cascades_only or args.gui_reload_only or ssr_only or args.terrain_exclusion_only:
             if args.ssr_glass_only:
                 samples = record(renderer, model, output, "deferred-raster", "ssr-glass", report,
                                  comparison=comparison, generate_only=args.generate_only, check_telemetry=False,
@@ -1336,6 +1412,8 @@ def main():
                 run_gui_reload(renderer, model, output, report, generate_only=args.generate_only)
             elif args.shadow_cascades_only:
                 run_shadow_cascades_plan(renderer, model, output, report, generate_only=args.generate_only)
+            elif args.terrain_exclusion_only:
+                run_terrain_exclusion(renderer, model, output, report, generate_only=args.generate_only)
             else:
                 run_depth_transparency(renderer, model, output, report, generate_only=args.generate_only,
                                        dense=args.dense_depth_transparency_only,
@@ -1390,6 +1468,8 @@ def main():
             depth_transparency_fixture(depth_roofs)
             run_depth_transparency(renderer, depth_roofs, output, report, generate_only=args.generate_only)
             run_gui_reload(renderer, model, output, report, generate_only=args.generate_only)
+            run_terrain_exclusion(renderer, output / "terrain-floor-plan.bim", output, report,
+                                  generate_only=args.generate_only)
         if args.generate_only:
             return 0
         import numpy as np
