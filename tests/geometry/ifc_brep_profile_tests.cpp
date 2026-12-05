@@ -1513,6 +1513,136 @@ struct StepBuilder {
     return add("IFCCLOSEDSHELL((" + refs(faces) + "))");
   }
 };
+
+std::string surfaceFace(StepBuilder &step,
+                        std::initializer_list<glm::dvec3> outerPoints,
+                        bool reverseOuter = false,
+                        std::initializer_list<glm::dvec3> innerPoints = {}) {
+  const auto polyLoop = [&](std::initializer_list<glm::dvec3> points) {
+    std::vector<std::string> vertices;
+    for (const auto &point : points)
+      vertices.push_back(step.point(point));
+    return step.add("IFCPOLYLOOP((" + step.refs(vertices) + "))");
+  };
+  const auto outer = step.add("IFCFACEOUTERBOUND(" + polyLoop(outerPoints) +
+                              (reverseOuter ? ",.F.)" : ",.T.)"));
+  if (innerPoints.size() == 0)
+    return step.add("IFCFACE((" + outer + "))");
+
+  // Both source loops run counterclockwise. Reverse the inner bound to make
+  // it a hole, and list it first to check that the importer uses bound roles.
+  const auto inner = step.add("IFCFACEBOUND(" + polyLoop(innerPoints) + ",.F.)");
+  return step.add("IFCFACE((" + inner + "," + outer + "))");
+}
+
+TEST(IfcFaceBasedSurface, OpenSetsRetainHoleWindingAndMappedPlacement) {
+  for (const bool mapped : {false, true}) {
+    SCOPED_TRACE(mapped ? "mapped surface" : "direct surface");
+    StepBuilder step;
+    const auto perforated = surfaceFace(
+        step, {{0, 0, 1}, {6, 0, 1}, {6, 4, 1}, {0, 4, 1}}, false,
+        {{2, 1, 1}, {4, 1, 1}, {4, 3, 1}, {2, 3, 1}});
+    const auto reversed =
+        surfaceFace(step, {{8, 0, 3}, {11, 0, 3}, {8, 2, 3}}, true);
+    const auto firstSet = step.add("IFCCONNECTEDFACESET((" + perforated + "))");
+    const auto secondSet = step.add("IFCCONNECTEDFACESET((" + reversed + "))");
+    auto item = step.add("IFCFACEBASEDSURFACEMODEL((" + firstSet + "," +
+                         secondSet + "))");
+    if (mapped) {
+      const auto originPoint = step.point({0, 0, 0});
+      const auto origin = step.add("IFCAXIS2PLACEMENT3D(" + originPoint + ",$,$)");
+      const auto body = step.add(
+          "IFCSHAPEREPRESENTATION($,'Body','SurfaceModel',(" + item + "))");
+      const auto mapping =
+          step.add("IFCREPRESENTATIONMAP(" + origin + "," + body + ")");
+      const auto xAxis = step.add("IFCDIRECTION((0.,1.,0.))");
+      const auto yAxis = step.add("IFCDIRECTION((-1.,0.,0.))");
+      const auto translation = step.point({10, 20, 2});
+      const auto target = step.add("IFCCARTESIANTRANSFORMATIONOPERATOR3D(" +
+                                   xAxis + "," + yAxis + "," + translation +
+                                   ",2.,$)");
+      item = step.add("IFCMAPPEDITEM(" + mapping + "," + target + ")");
+    }
+    const auto model = LoadFromStep(fixture(
+        step.definitions, item,
+        mapped ? "'Body','MappedRepresentation'" : "'Body','SurfaceModel'"));
+    complete(model);
+
+    const double lowerHeight = mapped ? 4. : 1.;
+    const double upperHeight = mapped ? 8. : 3.;
+    const auto holeProbe =
+        mapped ? glm::dvec3(7, 4, -25) : glm::dvec3(2.5, 1, -1.5);
+    glm::dvec3 minimum(std::numeric_limits<double>::infinity()), maximum(-minimum);
+    double lowerArea = 0., upperArea = 0.;
+    for (const auto &element : model.elements) {
+      const auto mesh = std::ranges::find_if(model.meshRanges, [&](const auto &range) {
+        return range.meshId == element.meshId;
+      });
+      ASSERT_NE(mesh, model.meshRanges.end());
+      ASSERT_EQ(mesh->indexCount % 3, 0u);
+      const size_t end = size_t(mesh->firstIndex) + mesh->indexCount;
+      for (size_t i = mesh->firstIndex; i < end; i += 3) {
+        std::array<glm::dvec3, 3> points;
+        for (size_t corner = 0; corner < points.size(); ++corner) {
+          const auto p = model.vertices.at(model.indices.at(i + corner)).position;
+          points[corner] =
+              glm::dvec3(glm::dmat4(element.transform) * glm::dvec4(p, 1));
+          minimum = glm::min(minimum, points[corner]);
+          maximum = glm::max(maximum, points[corner]);
+        }
+        const auto &[a, b, c] = points;
+        const double signedArea = glm::cross(b - a, c - a).y / 2.;
+        if (std::abs(a.y - lowerHeight) < 1e-5) {
+          EXPECT_NEAR(b.y, lowerHeight, 1e-5);
+          EXPECT_NEAR(c.y, lowerHeight, 1e-5);
+          EXPECT_GT(signedArea, 0.);
+          lowerArea += signedArea;
+          EXPECT_TRUE(glm::cross(b - a, holeProbe - a).y < 0. ||
+                      glm::cross(c - b, holeProbe - b).y < 0. ||
+                      glm::cross(a - c, holeProbe - c).y < 0.);
+        } else {
+          EXPECT_NEAR(a.y, upperHeight, 1e-5);
+          EXPECT_NEAR(b.y, upperHeight, 1e-5);
+          EXPECT_NEAR(c.y, upperHeight, 1e-5);
+          EXPECT_LT(signedArea, 0.);
+          upperArea -= signedArea;
+        }
+      }
+    }
+    EXPECT_NEAR(lowerArea, mapped ? 80. : 20., 1e-5);
+    EXPECT_NEAR(upperArea, mapped ? 12. : 3., 1e-5);
+    const auto expectedMin = mapped ? glm::dvec3(2, 4, -42) : glm::dvec3(0, 1, -4);
+    const auto expectedMax = mapped ? glm::dvec3(10, 8, -20) : glm::dvec3(11, 3, 0);
+    EXPECT_LT(glm::length(minimum - expectedMin), 1e-5);
+    EXPECT_LT(glm::length(maximum - expectedMax), 1e-5);
+  }
+}
+
+TEST(IfcFaceBasedSurface, NonplanarFaceReportsItsSourceWithoutEmittingGeometry) {
+  StepBuilder step;
+  const auto face =
+      surfaceFace(step, {{0, 0, 0}, {2, 0, 0}, {2, 2, 1}, {0, 2, 0}});
+  const auto connected = step.add("IFCCONNECTEDFACESET((" + face + "))");
+  const auto surface = step.add("IFCFACEBASEDSURFACEMODEL((" + connected + "))");
+  const auto model =
+      LoadFromStep(fixture(step.definitions, surface, "'Body','SurfaceModel'"));
+  EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Failed);
+  EXPECT_TRUE(model.vertices.empty());
+  EXPECT_TRUE(model.indices.empty());
+  EXPECT_TRUE(model.meshRanges.empty());
+  EXPECT_TRUE(model.elements.empty());
+  const auto &warnings = model.importReport.representationWarnings;
+  const auto warning = warnings.find("IFCFACEBASEDSURFACEMODEL");
+  ASSERT_NE(warning, warnings.end());
+  EXPECT_EQ(warning->second, 1u);
+  ASSERT_EQ(model.importReport.diagnostics.size(), 1u);
+  const auto &diagnostic = model.importReport.diagnostics.front();
+  EXPECT_EQ(diagnostic.entityId, std::stoul(surface.substr(1)));
+  EXPECT_EQ(diagnostic.productId, 900003u);
+  EXPECT_EQ(diagnostic.productGuid, "brep-profile");
+  EXPECT_NE(diagnostic.reason.find("Face " + face), std::string::npos);
+}
+
 struct CurvedBuilder : StepBuilder {
   std::map<std::string, std::string> vertices;
   std::vector<std::string> faces;

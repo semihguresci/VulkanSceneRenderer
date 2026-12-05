@@ -4037,8 +4037,9 @@ private:
       } else if (faceSet->type == "IFCFACETEDBREP" ||
                  faceSet->type == "IFCFACETEDBREPWITHVOIDS" ||
                  faceSet->type == "IFCADVANCEDBREP" ||
-                 faceSet->type == "IFCADVANCEDBREPWITHVOIDS") {
-        groups = appendBrepGeometry(*faceSet);
+                 faceSet->type == "IFCADVANCEDBREPWITHVOIDS" ||
+                 faceSet->type == "IFCFACEBASEDSURFACEMODEL") {
+        groups = appendBoundedFaceGeometry(*faceSet);
       } else {
         continue;
       }
@@ -5344,28 +5345,38 @@ private:
     return true;
   }
 
-  std::vector<MeshGroup> appendBrepGeometry(const Entity &brep) {
+  std::vector<MeshGroup> appendBoundedFaceGeometry(const Entity &item) {
     const auto fail = [&](std::string reason) -> std::vector<MeshGroup> {
-      conversionErrors_[brep.id] = std::move(reason);
+      conversionErrors_[item.id] = std::move(reason);
       return {};
     };
-    const bool advanced = brep.type == "IFCADVANCEDBREP" ||
-                          brep.type == "IFCADVANCEDBREPWITHVOIDS";
-    const bool hasVoids = brep.type == "IFCFACETEDBREPWITHVOIDS" ||
-                          brep.type == "IFCADVANCEDBREPWITHVOIDS";
-    const auto outer = firstRef(brep, 0);
-    if (!outer)
-      return fail("Missing B-rep outer shell");
-    std::vector<uint32_t> shells{*outer};
+    const bool faceBased = item.type == "IFCFACEBASEDSURFACEMODEL";
+    const bool advanced = item.type == "IFCADVANCEDBREP" ||
+                          item.type == "IFCADVANCEDBREPWITHVOIDS";
+    const bool hasVoids = item.type == "IFCFACETEDBREPWITHVOIDS" ||
+                          item.type == "IFCADVANCEDBREPWITHVOIDS";
+    constexpr size_t faceBudget = 65536;
+    std::vector<uint32_t> shells;
+    if (faceBased) {
+      shells = refList(argAt(item, 0));
+      if (shells.empty() || shells.size() > faceBudget ||
+          shells.size() != asList(argAt(item, 0)).size())
+        return fail("Invalid or excessive connected face sets");
+    } else {
+      const auto outer = firstRef(item, 0);
+      if (!outer)
+        return fail("Missing B-rep outer shell");
+      shells.push_back(*outer);
+    }
     if (hasVoids) {
-      const auto voids = refList(argAt(brep, 1));
+      const auto voids = refList(argAt(item, 1));
       if (voids.empty() || voids.size() > 128 ||
-          voids.size() != asList(argAt(brep, 1)).size())
+          voids.size() != asList(argAt(item, 1)).size())
         return fail("Invalid or excessive B-rep void shells");
       shells.insert(shells.end(), voids.begin(), voids.end());
     }
-    const auto baseColor = styleColorByItem_.contains(brep.id)
-                               ? styleColorByItem_.at(brep.id)
+    const auto baseColor = styleColorByItem_.contains(item.id)
+                               ? styleColorByItem_.at(item.id)
                                : defaultColor();
     struct FaceGroup {
       glm::vec4 color;
@@ -5376,20 +5387,37 @@ private:
     std::unordered_set<uint32_t> shellIds, faceIds;
     std::vector<manifold::Manifold> solids;
     const auto angle = advanced ? projectPlaneAngleScale() : std::nullopt;
-    size_t triangleCount = 0, edgeSampleCount = 0;
+    size_t triangleCount = 0, edgeSampleCount = 0, connectedFaceCount = 0;
     uint32_t nextShellVertexId = 1;
     for (size_t shellIndex = 0; shellIndex < shells.size(); ++shellIndex) {
+      checkCancellation();
       const uint32_t shellRef = shells[shellIndex];
       const auto *shell = entity(shellRef);
-      if (!shell || shell->type != "IFCCLOSEDSHELL" ||
-          !shellIds.insert(shellRef).second)
-        return fail("Invalid or repeated closed shell #" +
+      const bool validShell =
+          shell && (shell->type == "IFCCLOSEDSHELL" ||
+                    (faceBased && (shell->type == "IFCCONNECTEDFACESET" ||
+                                   shell->type == "IFCOPENSHELL")));
+      if (!validShell || !shellIds.insert(shellRef).second)
+        return fail(std::string(faceBased ? "Invalid or repeated connected face set #"
+                                         : "Invalid or repeated closed shell #") +
                     std::to_string(shellRef));
       const auto faces = refList(argAt(*shell, 0));
-      if (faces.empty() || faces.size() > 65536 ||
+      if (faces.empty() || faces.size() > faceBudget ||
           faces.size() != asList(argAt(*shell, 0)).size())
-        return fail("Invalid or excessive faces in shell #" +
+        return fail(std::string(faceBased ? "Invalid or excessive faces in set #"
+                                         : "Invalid or excessive faces in shell #") +
                     std::to_string(shellRef));
+      if (faceBased) {
+        connectedFaceCount += faces.size();
+        if (connectedFaceCount > faceBudget)
+          return fail("Surface model exceeds its face budget");
+        // A face can belong to distinct connected sets, but cannot repeat
+        // within one set.
+        faceIds.clear();
+      }
+      const auto shellColor = faceBased && styleColorByItem_.contains(shellRef)
+                                  ? styleColorByItem_.at(shellRef)
+                                  : baseColor;
       std::map<std::array<float, 3>, uint32_t> shellVertexIds;
       BrepEdgeFeatureMap edgeFeatures;
       if (advanced) {
@@ -5734,19 +5762,23 @@ private:
           triangles = triangulatePlanarLoops(std::move(loops));
         if (!triangles || (triangleCount += triangles->size()) > 1000000)
           return faceFail("Invalid face loops or excessive triangulation");
-        // The manifold validation below uses the same exact shell-local
-        // positions and admits only one connected watertight component.
+        if (faceBased && !std::ranges::all_of(*triangles, validMeshTriangle))
+          return faceFail("Collapsed or non-finite face triangle");
         assignSurfaceVertexIds(*triangles, shellVertexIds, nextShellVertexId);
-        shellTriangles.insert(shellTriangles.end(), triangles->begin(),
-                              triangles->end());
+        if (!faceBased) {
+          shellTriangles.insert(shellTriangles.end(), triangles->begin(),
+                                triangles->end());
+        }
         const auto color = styleColorByItem_.contains(faceRef)
                                ? styleColorByItem_.at(faceRef)
-                               : baseColor;
+                               : shellColor;
         auto &group = groups[packColor(color)];
         group.color = color;
         group.triangles.insert(group.triangles.end(), triangles->begin(),
                                triangles->end());
       }
+      if (faceBased)
+        continue;
       for (const auto &[edge, use] : edgeUses)
         if (use.first != 2 || use.second != 0)
           return fail("Shell edge #" + std::to_string(edge) +
@@ -5824,6 +5856,17 @@ private:
     return result;
   }
 
+  static bool validMeshTriangle(const TriangleVertices &triangle) {
+    for (const auto &p : triangle.positions)
+      if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+        return false;
+    const auto cross = glm::cross(glm::dvec3(triangle.positions[1]) -
+                                      glm::dvec3(triangle.positions[0]),
+                                  glm::dvec3(triangle.positions[2]) -
+                                      glm::dvec3(triangle.positions[0]));
+    return glm::dot(cross, cross) > 0;
+  }
+
   std::optional<MeshGroup>
   appendTriangleMesh(std::span<const TriangleVertices> triangles,
                      glm::vec4 color,
@@ -5835,17 +5878,8 @@ private:
 
     // Validate before mutating buffers: finite STEP doubles may still overflow
     // float vertices after placement/extrusion, or collapse a tiny triangle.
-    for (const auto &triangle : triangles) {
-      for (const auto &p : triangle.positions)
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
-          return std::nullopt;
-      const auto cross = glm::cross(glm::dvec3(triangle.positions[1]) -
-                                        glm::dvec3(triangle.positions[0]),
-                                    glm::dvec3(triangle.positions[2]) -
-                                        glm::dvec3(triangle.positions[0]));
-      if (glm::dot(cross, cross) <= 0)
-        return std::nullopt;
-    }
+    if (!std::ranges::all_of(triangles, validMeshTriangle))
+      return std::nullopt;
 
     const uint32_t firstIndex = static_cast<uint32_t>(model_.indices.size());
     glm::vec3 minBounds(std::numeric_limits<float>::max());
@@ -7966,6 +8000,7 @@ private:
     }
     if (source->type == "IFCTRIANGULATEDFACESET" ||
         source->type == "IFCPOLYGONALFACESET" ||
+        source->type == "IFCFACEBASEDSURFACEMODEL" ||
         source->type == "IFCFACETEDBREP" ||
         source->type == "IFCFACETEDBREPWITHVOIDS" ||
         source->type == "IFCADVANCEDBREP" ||
