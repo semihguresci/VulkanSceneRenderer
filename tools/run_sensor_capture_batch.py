@@ -122,7 +122,7 @@ def run_batch(recipe, renderer, output, create, validation, headless=False):
                 report_progress(batch)
                 log = None
                 sample_id = None
-            batch.finish("complete")
+            batch.finish("complete", signalled=signalled)
         except (OSError, ValueError) as error:
             diagnostic = {"sampleId": sample_id, "message": str(error)[:4096],
                           "log": log.relative_to(batch.root).as_posix() if log and log.is_file() else None}
@@ -134,7 +134,7 @@ def run_batch(recipe, renderer, output, create, validation, headless=False):
                 raise ValueError(f"{error}; could not write batch diagnostics: {checkpoint_error}") from error
             raise
         report_progress(batch)
-    return 0
+    return 130 if batch.progress["state"] == "cancelled" else 0
 
 
 def inspect_batch(output, include_samples, stream):

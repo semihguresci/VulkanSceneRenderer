@@ -19,6 +19,7 @@ BATCH_SCHEMA = "container.sensor-capture-batch"
 PROGRESS_SCHEMA = "container.sensor-capture-batch-progress"
 VERSION = 1
 LOCK_NAME = ".capture.lock"
+CONTROL_LOCK_NAME = ".capture-control.lock"
 _SOURCE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _SAMPLE_INDEX = re.compile(r"0|[1-9][0-9]{0,5}")
 _DIRECTORY_INDEX = re.compile(r"[0-9]{8}")
@@ -133,6 +134,36 @@ def _writer_lock(root, create=False):
         yield
 
 
+@contextmanager
+def _control_lock(root):
+    """Serialize short transitions with native and Python v1 batch clients."""
+    path = root / CONTROL_LOCK_NAME
+    if os.path.lexists(path):
+        _plain_path(path, directory=False)
+    with path.open("a+b") as lock:
+        _plain_path(path, directory=False)
+        if os.name == "nt":
+            import msvcrt
+
+            # LK_LOCK has a ten-retry limit. Retry the exclusive byte-zero
+            # operation ourselves so a native LockFileEx owner is truly waited
+            # for, including when publication is delayed by a Windows reader.
+            while True:
+                try:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    time.sleep(0.02)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
 def _source_ranges(manifest):
     if (manifest.get("schema") != BATCH_SCHEMA or type(manifest.get("version")) is not int or
             manifest["version"] != VERSION or not isinstance(manifest.get("sources"), list) or
@@ -236,25 +267,20 @@ def read_batch(output):
 
 def request_cancel(output):
     root = _root_path(output)
-    _plain_path(root, directory=True)
-    manifest = _read_manifest(root)
-    ranges = _source_ranges(manifest)
-    progress = _read_progress(root, manifest, ranges)
-    if progress["state"] != "running":
+    _, observed = read_batch(root)
+    if observed["state"] != "running":
         return False
-    try:
-        with _writer_lock(root):
+    token = observed["runToken"]
+    with _control_lock(root):
+        _, progress = read_batch(root)
+        if progress["state"] != "running" or progress["runToken"] != token:
             return False
-    except BatchLocked:
-        progress = _read_progress(root, manifest, ranges)
-    if progress["state"] != "running":
-        return False
-    marker = root / f".cancel-{progress['runToken']}"
-    try:
-        marker.touch(exist_ok=False)
-    except FileExistsError:
-        _plain_path(marker, directory=False)
-    return True
+        marker = root / f".cancel-{token}"
+        try:
+            marker.touch(exist_ok=False)
+        except FileExistsError:
+            _plain_path(marker, directory=False)
+        return True
 
 
 def cancellation_pending(output, progress):
@@ -291,10 +317,11 @@ class BatchState:
         self.progress = progress
 
     def start(self):
-        previous = self.progress.get("runToken")
-        self._advance(state="running", current=None, diagnostic=None, runToken=uuid.uuid4().hex)
-        if previous is not None:
-            (self.root / f".cancel-{previous}").unlink(missing_ok=True)
+        with _control_lock(self.root):
+            previous = self.progress.get("runToken")
+            self._advance(state="running", current=None, diagnostic=None, runToken=uuid.uuid4().hex)
+            if previous is not None:
+                (self.root / f".cancel-{previous}").unlink(missing_ok=True)
 
     def start_sample(self, sample_id):
         if self.progress["state"] != "running" or self.progress["current"] is not None:
@@ -317,13 +344,16 @@ class BatchState:
             _plain_path(log, directory=False)
         return log
 
-    def finish(self, state, diagnostic=None):
+    def finish(self, state, diagnostic=None, *, signalled=None):
         if state not in ("complete", "cancelled", "failed"):
             raise ValueError(f"invalid terminal batch state: {state}")
-        token = self.progress.get("runToken")
-        self._advance(state=state, current=None, diagnostic=diagnostic)
-        if token is not None:
-            (self.root / f".cancel-{token}").unlink(missing_ok=True)
+        with _control_lock(self.root):
+            if state == "complete" and ((signalled and signalled()) or self.cancel_requested()):
+                state = "cancelled"
+            token = self.progress.get("runToken")
+            self._advance(state=state, current=None, diagnostic=diagnostic)
+            if token is not None:
+                (self.root / f".cancel-{token}").unlink(missing_ok=True)
 
     def _published_count(self):
         samples = self.root / "samples"

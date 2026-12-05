@@ -21,6 +21,7 @@ from sensor_capture_recipe_regression import stage_recipe
 
 
 SAMPLES = ("part:0", "part:1")
+PACKAGED_SAMPLES = ("assembly:0",)
 SUFFIX = ".exe" if os.name == "nt" else ""
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -78,12 +79,27 @@ def install_package(work, cmake, build, config):
     example = find_only(installed, "capture_example.py")
     assert find_only(installed, "__init__.py").parent.name == "container_capture", installed
 
+    # Keep the installed example intact. In its test copy, exercise a real
+    # cancelBatch marker when resuming an already published final sample.
+    source = shutil.copytree(example.parent, work / "SDK consumer source")
+    main = source / "main.cpp"
+    code = main.read_text(encoding="utf-8")
+    stop = "    if (cancelAfter && progress.completed >= cancelAfter) cancel.request_stop();"
+    assert code.count(stop) == 1, main
+    main.write_text(code.replace(stop, """    if (cancelAfter && progress.completed >= cancelAfter) {
+      if (mode == capture::RunMode::Resume && progress.state == "running" && progress.completed == progress.total) {
+        if (!capture::cancelBatch(output)) throw std::runtime_error("Final cancellation marker was rejected");
+      } else {
+        cancel.request_stop();
+      }
+    }"""), encoding="utf-8")
+
     # MSBuild's file tracker can exceed MAX_PATH in nested CMake try-compile directories.
     build_directory = (tempfile.TemporaryDirectory(prefix="capture-build-") if os.name == "nt"
                        else nullcontext(work / "example build"))
     with build_directory as directory:
         consumer = Path(directory)
-        configure = (cmake, "-S", example.parent, "-B", consumer, f"-DCMAKE_PREFIX_PATH={installed}",
+        configure = (cmake, "-S", source, "-B", consumer, f"-DCMAKE_PREFIX_PATH={installed}",
                      f"-DCMAKE_BUILD_TYPE={config}", f"-DCMAKE_TRY_COMPILE_CONFIGURATION={config}",
                      "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF",
                      "-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF")
@@ -145,31 +161,33 @@ def verify_validation(work, clients, renderer, recipe, contents):
     return batch
 
 
-def checkpoint(work, log, client, output, states, state, completed):
+def checkpoint(work, log, client, output, states, state, completed, *, samples=SAMPLES):
     response = invoke(work, log, (*client, "inspect", output, "--samples"))
     report = json.loads(response.stdout)
     progress = report["progress"]
-    assert report["batch"]["sampleCount"] == len(SAMPLES) and report["batch"]["captureTarget"] == "offscreen", report
+    assert report["batch"]["sampleCount"] == len(samples) and report["batch"]["captureTarget"] == "offscreen", report
     assert progress == read_json(output / "progress.json"), report
     assert (progress["schema"], progress["version"]) == ("container.sensor-capture-batch-progress", 1), progress
     assert (progress["state"], progress["completed"], progress["current"]) == (state, completed, None), progress
     assert report["cancelRequested"] is False, report
-    assert [(row["id"], row["state"]) for row in report["samples"]] == list(zip(SAMPLES, states, strict=True)), report
+    assert [(row["id"], row["state"]) for row in report["samples"]] == list(zip(samples, states, strict=True)), report
     for row in report["samples"]:
         sample = row["id"]
         assert row["path"] == sample_relative(sample).as_posix(), row
         assert row["log"] == sample_log(output, sample).relative_to(output).as_posix(), row
         assert (output / row["path"]).is_dir() == (row["state"] == "complete"), row
-    assert not list(output.glob(".capture-*")), output
+    assert not [entry for entry in output.glob(".capture-*") if entry.name != ".capture-control.lock"], output
+    assert not list(output.glob(".cancel-*")), output
     return progress
 
 
-def run_capture(work, log, client, action, recipe, output, expected, *, status=0, extra=()):
+def run_capture(work, log, client, action, recipe, output, expected, *, status=0, extra=(), sample_count=len(SAMPLES)):
     result = invoke(work, log, (*client, action, recipe, "--output", output, *extra), status=status)
     events = [json.loads(line) for line in result.stdout.splitlines()]
     assert tuple(event["current"] for event in events if event["current"] is not None) == expected, events
+    assert all(event["sampleCount"] == sample_count for event in events), events
     assert events[-1]["state"] == ("cancelled" if status == 130 else "complete"), events
-    assert events[-1]["completed"] == (1 if status == 130 else len(SAMPLES)), events
+    assert events[-1]["completed"] == (1 if status == 130 else sample_count), events
 
 
 def capture_files(output):
@@ -214,7 +232,40 @@ def verify_completed(work, name, client, output, manifest, renderer):
     return files
 
 
+def verify_final_sample_cancel(work, clients, renderer):
+    example = Path(__file__).resolve().parents[2] / "examples" / "dataset"
+    recipe = shutil.copytree(example, work / "packaged recipe") / "capture.json"
+    output = work / "one-sample cancelled batch"
+    cli, sdk = clients["cli"], clients["cpp"]
+    sample_id, = PACKAGED_SAMPLES
+    run_capture(work, "final-sample-cancel", cli, "run", recipe, output, PACKAGED_SAMPLES,
+                status=130, extra=("--cancel-after", "1"), sample_count=1)
+    checkpoint(work, "final-sample-cancelled", cli, output, ("complete",), "cancelled", 1, samples=PACKAGED_SAMPLES)
+    (_, receipt), = verify_result(output, PACKAGED_SAMPLES, renderer)
+    reopened = invoke(work, "final-sample-receipt", (*cli, "sample", output, sample_id))
+    assert json.loads(reopened.stdout) == receipt, output
+
+    sample = output / sample_relative(sample_id)
+    published = {entry: (entry.stat().st_mtime_ns, fingerprint(entry)) for entry in sample.iterdir()}
+    # A fully committed cancelled batch can be resumed without another render.
+    # Request a real marker from the SDK callback before its terminal checkpoint.
+    run_capture(work, "final-sample-marker", sdk, "resume", recipe, output, (),
+                status=130, extra=("--cancel-after", "1"), sample_count=1)
+    checkpoint(work, "final-sample-marker-cancelled", cli, output, ("complete",), "cancelled", 1,
+               samples=PACKAGED_SAMPLES)
+    run_capture(work, "final-sample-resume", cli, "resume", recipe, output, (), sample_count=1)
+    completed = checkpoint(work, "final-sample-resumed", cli, output, ("complete",), "complete", 1,
+                           samples=PACKAGED_SAMPLES)
+    expect_error(work, "cli-final-sample-cancel-completed", cli, ("cancel", output), "conflict", "batch is not running")
+    assert checkpoint(work, "final-sample-after-rejected-cancel", cli, output, ("complete",), "complete", 1,
+                      samples=PACKAGED_SAMPLES) == completed, output
+    reopened = invoke(work, "final-sample-resumed-receipt", (*cli, "sample", output, sample_id))
+    assert json.loads(reopened.stdout) == receipt, output
+    assert published == {entry: (entry.stat().st_mtime_ns, fingerprint(entry)) for entry in sample.iterdir()}, output
+
+
 def verify_gpu(work, clients, renderer, recipe, manifest):
+    verify_final_sample_cancel(work, clients, renderer)
     baseline = work / "baseline batch"
     run_capture(work, "baseline-run", clients["cli"], "run", recipe, baseline, SAMPLES)
     expected = verify_completed(work, "baseline", clients["cli"], baseline, manifest, renderer)
@@ -266,6 +317,7 @@ def main():
     mode.add_argument("--cpu-only", action="store_true", help="skip the headless Vulkan capture checks")
     mode.add_argument("--gpu", action="store_true", help="run the headless Vulkan capture checks")
     mode.add_argument("--require-gpu-env", action="store_true", help="skip the entire test unless Vulkan is opted in")
+    mode.add_argument("--final-cancel-only", action="store_true", help="run only the installed final sample cancellation check")
     args = parser.parse_args()
     enabled = os.environ.get("CONTAINER_RUN_GPU_SENSOR_CAMERA_HEADLESS") == "1"
     if args.require_gpu_env and not enabled:
@@ -278,6 +330,9 @@ def main():
     (work / "logs").mkdir()
     print(f"Installed capture API regression artifacts: {work}", flush=True)
     clients, renderer = install_package(work, args.cmake, args.build_dir.resolve(), args.config)
+    if args.final_cancel_only:
+        verify_final_sample_cancel(work, clients, renderer)
+        return 0
     recipe, contents = stage_recipe(work / "fixture recipe")
     manifest = verify_validation(work, clients, renderer, recipe, contents)
     if not args.cpu_only and (args.gpu or enabled):

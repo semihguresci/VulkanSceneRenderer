@@ -34,6 +34,7 @@ constexpr std::string_view kBatchSchema = "container.sensor-capture-batch";
 constexpr std::string_view kProgressSchema = "container.sensor-capture-batch-progress";
 constexpr std::size_t kMaxSamples = 1'000'000;
 constexpr auto kLockFile = ".capture.lock";
+constexpr auto kControlLockFile = ".capture-control.lock";
 constexpr std::string_view kSampleReceipt = "sample.json";
 
 [[noreturn]] void invalidResult(const std::string& message) {
@@ -344,14 +345,19 @@ void publishDirectory(const fs::path& from, const fs::path& to) {
 
 } // namespace
 
-class BatchWriter {
+class BatchLock {
  public:
-  BatchWriter(const fs::path& root, bool create = false) {
-    const auto path = root / kLockFile;
+  enum class Mode { OpenWriter, CreateWriter, Control };
+
+  explicit BatchLock(const fs::path& root, Mode mode = Mode::OpenWriter) {
+    const bool control = mode == Mode::Control;
+    const bool create = mode != Mode::OpenWriter;
+    const auto path = root / (control ? kControlLockFile : kLockFile);
     if (!create) requirePlain(path, fs::file_type::regular);
 #ifdef _WIN32
+    const DWORD openMode = control ? OPEN_ALWAYS : create ? CREATE_NEW : OPEN_EXISTING;
     HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | (create ? GENERIC_WRITE : 0),
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, create ? CREATE_NEW : OPEN_EXISTING,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, openMode,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (handle == INVALID_HANDLE_VALUE)
       ioFailure("cannot open batch lock", path, {static_cast<int>(GetLastError()), std::system_category()});
@@ -367,16 +373,18 @@ class BatchWriter {
       invalidResult("expected an ordinary batch lock file: " + util::pathToUtf8(path));
     }
     OVERLAPPED offset{};
-    if (LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &offset)) {
+    const DWORD lockMode = LOCKFILE_EXCLUSIVE_LOCK | (control ? 0 : LOCKFILE_FAIL_IMMEDIATELY);
+    if (LockFileEx(handle, lockMode, 0, 1, 0, &offset)) {
       handle_ = handle;
       return;
     }
     const auto error = GetLastError();
     CloseHandle(handle);
-    if (error != ERROR_LOCK_VIOLATION && error != ERROR_SHARING_VIOLATION)
+    if (control || (error != ERROR_LOCK_VIOLATION && error != ERROR_SHARING_VIOLATION))
       ioFailure("cannot lock batch", path, {static_cast<int>(error), std::system_category()});
 #else
-    const int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | (create ? O_RDWR | O_CREAT | O_EXCL : O_RDONLY);
+    const int openMode = control ? O_RDWR | O_CREAT : create ? O_RDWR | O_CREAT | O_EXCL : O_RDONLY;
+    const int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | openMode;
     const int fd = ::open(path.c_str(), flags, 0600);
     if (fd < 0) ioFailure("cannot open batch lock", path, {errno, std::generic_category()});
     struct stat status{};
@@ -391,7 +399,7 @@ class BatchWriter {
     }
     int result;
     do {
-      result = ::flock(fd, LOCK_EX | LOCK_NB);
+      result = ::flock(fd, LOCK_EX | (control ? 0 : LOCK_NB));
     } while (result != 0 && errno == EINTR);
     if (result == 0) {
       fd_ = fd;
@@ -399,12 +407,12 @@ class BatchWriter {
     }
     const auto error = errno;
     ::close(fd);
-    if (error != EACCES && error != EWOULDBLOCK && error != EAGAIN && error != EDEADLK)
+    if (control || (error != EACCES && error != EWOULDBLOCK && error != EAGAIN && error != EDEADLK))
       ioFailure("cannot lock batch", path, {error, std::generic_category()});
 #endif
   }
 
-  ~BatchWriter() {
+  ~BatchLock() {
 #ifdef _WIN32
     if (acquired()) CloseHandle(handle_);
 #else
@@ -412,8 +420,8 @@ class BatchWriter {
 #endif
   }
 
-  BatchWriter(const BatchWriter&) = delete;
-  BatchWriter& operator=(const BatchWriter&) = delete;
+  BatchLock(const BatchLock&) = delete;
+  BatchLock& operator=(const BatchLock&) = delete;
 
   [[nodiscard]] bool acquired() const noexcept {
 #ifdef _WIN32
@@ -448,7 +456,7 @@ std::pair<Json, Json> readBatch(const fs::path& output) {
   const auto ranges = sourceRanges(manifest);
   auto progress = readProgress(root, manifest, ranges);
   if (progress.at("state") == "running") {
-    const BatchWriter probe(root);
+    const BatchLock probe(root);
     if (probe.acquired()) {
       progress = readProgress(root, manifest, ranges);
       if (progress.at("state") == "running") {
@@ -462,9 +470,13 @@ std::pair<Json, Json> readBatch(const fs::path& output) {
 
 bool requestCancel(const fs::path& output) {
   const auto root = rootPath(output);
-  auto progress = readBatch(root).second;
-  if (progress.at("state") != "running") return false;
-  const auto marker = cancellationMarker(root, stringField(progress, "runToken"));
+  const auto observed = readBatch(root).second;
+  if (observed.at("state") != "running") return false;
+  const auto token = stringField(observed, "runToken");
+  const BatchLock control(root, BatchLock::Mode::Control);
+  const auto progress = readBatch(root).second;
+  if (progress.at("state") != "running" || stringField(progress, "runToken") != token) return false;
+  const auto marker = cancellationMarker(root, token);
   if (entryType(marker) == fs::file_type::not_found) {
     try {
       util::writeFileAtomically(marker, "", util::AtomicFilePublication::CreateNew);
@@ -491,7 +503,7 @@ BatchState::BatchState(const fs::path& output, Json manifest, bool create)
     : root_(rootPath(output)), manifest_(std::move(manifest)), ranges_(sourceRanges(manifest_)) {
   if (create) (void) ensureDirectory(root_, true);
   else requirePlain(root_, fs::file_type::directory);
-  writer_ = std::make_unique<BatchWriter>(root_, create);
+  writer_ = std::make_unique<BatchLock>(root_, create ? BatchLock::Mode::CreateWriter : BatchLock::Mode::OpenWriter);
   if (!writer_->acquired())
     throw CaptureError(ErrorCode::Conflict, "another process is writing this batch: " + util::pathToUtf8(root_));
   if (create) {
@@ -522,6 +534,7 @@ void BatchState::advance(const Json& changes) {
 }
 
 void BatchState::start() {
+  const BatchLock control(root_, BatchLock::Mode::Control);
   const std::string previous(stringField(progress_, "runToken"));
   advance({{"state", "running"}, {"current", nullptr}, {"diagnostic", nullptr}, {"runToken", newToken()}});
   removeCancellationMarker(root_, previous);
@@ -635,9 +648,13 @@ void BatchState::commitSample(const Json& receipt) {
   advance({{"completed", progress_.at("completed").get<std::size_t>() + 1}, {"current", nullptr}, {"rendererBuild", build}});
 }
 
-void BatchState::finish(std::string_view state, Json diagnostic) {
+void BatchState::finish(std::string_view state, Json diagnostic, std::stop_token stop) {
   if (state != "complete" && state != "cancelled" && state != "failed")
     invalidResult("invalid terminal batch state: " + std::string(state));
+  // Keep the final cancellation check and terminal publication indivisible
+  // to external requesters. The writer lease stays held during rendering.
+  const BatchLock control(root_, BatchLock::Mode::Control);
+  if (state == "complete" && (stop.stop_requested() || cancelRequested())) state = "cancelled";
   const std::string token(stringField(progress_, "runToken"));
   advance({{"state", state}, {"current", nullptr}, {"diagnostic", std::move(diagnostic)}});
   removeCancellationMarker(root_, token);
