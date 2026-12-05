@@ -95,6 +95,8 @@ class LiveCameraFeeds {
   void acknowledge(std::size_t feed, std::uint64_t serial);
   void setEnabled(std::size_t feed, bool enabled);
   void reconnect(std::size_t feed);
+  // Cancel all feed operations without waiting for decoder teardown.
+  void requestStop() noexcept;
 
  private:
   struct Impl;

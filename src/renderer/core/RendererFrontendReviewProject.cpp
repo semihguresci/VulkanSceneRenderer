@@ -1165,6 +1165,7 @@ void RendererFrontend::installReviewProjectSnapshot(util::ReviewProject project,
   incoming->project = std::move(project);
   if (!ui::bcf::ImportVisualizationInfo(incoming->project.viewpointStateXml))
     throw std::runtime_error("The project contains an invalid editor viewpoint.");
+  prepareReviewCameraWorkspaceSwitch();
 
   std::optional<PreparedReviewProjectSource> primary;
   std::optional<PreparedReviewProjectSource> bim;

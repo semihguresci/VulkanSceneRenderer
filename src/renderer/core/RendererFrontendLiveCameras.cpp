@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -454,6 +455,7 @@ class RetiredPlayers {
   std::size_t pending() const { return inFlight_.load(std::memory_order_relaxed); }
 
   void push(std::unique_ptr<Tile> tile) {
+    if (tile->mediaJob) tile->mediaJob->worker.request_stop();
     if (tile->file) tile->file->close();
     if (tile->archive) tile->archive->close();
     {
@@ -590,6 +592,19 @@ struct RendererFrontend::LiveCamerasState {
   std::uint64_t nextMediaId{1};
   std::uint64_t previewUploadCopies{}, previewUploadBytes{};
   std::string message;
+
+  void cancelBackgroundWork() {
+    if (cameras) cameras->requestStop();
+    if (loader) loader->worker.request_stop();
+    if (pendingEvidence) pendingEvidence->verifying->worker.request_stop();
+    for (auto& [_, evidence] : evidenceCatalogs)
+      if (evidence.verifying) evidence.verifying->worker.request_stop();
+    for (auto& tile : tiles) {
+      if (tile->mediaJob) tile->mediaJob->worker.request_stop();
+      if (tile->file) tile->file->close();
+      if (tile->archive) tile->archive->close();
+    }
+  }
 
   [[nodiscard]] Tile* find(TileId id) const {
     const auto match = std::ranges::find_if(tiles, [id](const auto& tile) { return tile->id == id; });
@@ -1411,6 +1426,59 @@ struct RendererFrontend::LiveCamerasState {
   }
 };
 
+// A retired workspace no longer owns GPU previews or publishes to the editor.
+// Either worker can finish while the other waits for a driver call to return.
+struct RendererFrontend::RetiredCameraWorkspaces {
+  RetiredCameraWorkspaces() {
+    queued_.reserve(workers_.size());
+    for (auto& worker : workers_)
+      worker = std::jthread([this](std::stop_token stop) { run(stop); });
+  }
+
+  ~RetiredCameraWorkspaces() {
+    for (auto& worker : workers_) worker.request_stop();
+    wake_.notify_all();
+  }
+
+  bool hasRoom() { return pending() < workers_.size(); }
+
+  std::size_t pending() {
+    const std::lock_guard lock(mutex_);
+    return inFlight_;
+  }
+
+  void push(std::shared_ptr<LiveCamerasState> workspace) {
+    assert(workspace->frameSlots.empty());
+    {
+      const std::lock_guard lock(mutex_);
+      assert(inFlight_ < workers_.size());
+      queued_.push_back(std::move(workspace));
+      ++inFlight_;
+    }
+    wake_.notify_one();
+  }
+
+ private:
+  void run(std::stop_token stop) {
+    std::unique_lock lock(mutex_);
+    while (wake_.wait(lock, stop, [&] { return !queued_.empty(); })) {
+      auto workspace = std::move(queued_.back());
+      queued_.pop_back();
+      lock.unlock();
+      workspace->cancelBackgroundWork();
+      workspace.reset();
+      lock.lock();
+      --inFlight_;
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable_any wake_;
+  std::vector<std::shared_ptr<LiveCamerasState>> queued_;
+  std::size_t inFlight_{};
+  std::array<std::jthread, 2> workers_;
+};
+
 std::vector<ui::ReviewInspectionCameraCandidate> RendererFrontend::reviewInspectionCameraEvidenceCandidates() const {
   std::vector<ui::ReviewInspectionCameraCandidate> candidates;
   if (!liveCameras_) return candidates;
@@ -1550,6 +1618,14 @@ void RendererFrontend::captureReviewCameraLayout(util::ReviewProject& project, b
   });
 }
 
+void RendererFrontend::prepareReviewCameraWorkspaceSwitch() {
+  if (!liveCameras_) return;
+  if (!retiredCameraWorkspaces_)
+    retiredCameraWorkspaces_ = std::make_shared<RetiredCameraWorkspaces>();
+  if (!retiredCameraWorkspaces_->hasRoom())
+    throw std::runtime_error("Camera workspaces are still closing. Try opening the project again shortly.");
+}
+
 void RendererFrontend::restoreReviewCameraLayout(const util::ReviewProject& project) {
   auto* gui = subs_.guiManager.get();
   if (!gui) return;
@@ -1560,7 +1636,9 @@ void RendererFrontend::restoreReviewCameraLayout(const util::ReviewProject& proj
       throw std::runtime_error("Could not retire the previous camera workspace.");
     retireLiveCameraResources();
   }
-  liveCameras_ = std::make_shared<LiveCamerasState>(svc_.config, configuredStartup);
+  auto workspace = std::make_shared<LiveCamerasState>(svc_.config, configuredStartup);
+  if (liveCameras_) retiredCameraWorkspaces_->push(std::move(liveCameras_));
+  liveCameras_ = std::move(workspace);
   gui->setLiveCamerasVisible(configuredStartup || (project.cameraLayout && project.cameraLayout->visible));
   if (project.cameraLayout) liveCameras_->restore(*project.cameraLayout, project.sceneObjects);
 }
@@ -1568,6 +1646,12 @@ void RendererFrontend::restoreReviewCameraLayout(const util::ReviewProject& proj
 void RendererFrontend::retireLiveCameraResources() {
   // The caller retired all submissions before resetting the ImGui backend.
   if (liveCameras_) liveCameras_->frameSlots.clear();
+}
+
+void RendererFrontend::shutdownLiveCameraWorkspaces() {
+  if (liveCameras_) liveCameras_->cancelBackgroundWork();
+  liveCameras_.reset();
+  retiredCameraWorkspaces_.reset();
 }
 
 void RendererFrontend::drawLiveCameras() {
@@ -1667,7 +1751,10 @@ void RendererFrontend::commitLiveCameraUploads() {
 }
 
 void RendererFrontend::appendLiveCameraTelemetry(Json& json) const {
-  if (liveCameras_) liveCameras_->telemetry(json);
+  if (!liveCameras_) return;
+  liveCameras_->telemetry(json);
+  json["cameraPlayer"]["workspacesClosing"] =
+      retiredCameraWorkspaces_ ? retiredCameraWorkspaces_->pending() : 0u;
 }
 
 } // namespace container::renderer
