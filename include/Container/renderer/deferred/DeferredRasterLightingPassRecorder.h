@@ -31,6 +31,7 @@ struct DeferredRasterLightingPassServices {
   std::optional<container::ui::GBufferViewMode> fallbackDisplayMode{};
   const DebugOverlayRenderer *debugOverlay{nullptr};
   bool tileCullPassActive{false};
+  bool screenReflectionsPassActive{false};
 };
 
 [[nodiscard]] bool hasDeferredRasterBimDisplayOverlays(const FrameRecordParams &p);

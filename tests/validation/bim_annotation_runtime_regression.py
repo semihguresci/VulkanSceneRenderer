@@ -274,15 +274,15 @@ def read_capture(path, technique, *, extent=(WIDTH, HEIGHT), mode=None):
 
 def record(renderer, output, model, bim, sequence, frames, technique, extension, report, generate_only, *,
            mode="lit", ordering=None, probes=None, samples=1, overlay_only_stages=None, reference_hover=False,
-           screen_reflections=None, editor_wireframe=False):
+           screen_reflections=None, editor_overlay=None):
     reference = technique in REFERENCE_BACKENDS
     name = f"{ordering}-ordering-{mode}-{extension}" if ordering else f"{technique}-{extension}"
     if overlay_only_stages is not None:
         name += "-opaque-only"
     if screen_reflections is not None:
         name += f"-ssr-{screen_reflections}"
-    if editor_wireframe:
-        name += f"-editor-wireframe-{samples}x"
+    if editor_overlay:
+        name += f"-editor-{editor_overlay}-{samples}x"
     screenshot = output / f"{name}.{extension}"
     log = output / f"{name}.log"
     extent = OVERVIEW_EXTENT if (ordering or reference) and model is None else (WIDTH, HEIGHT)
@@ -306,12 +306,12 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
     if reference:
         command += ["--no-ddgi", "--tone-map", "neutral", "--path-spp", "4", "--path-samples", str(REFERENCE_SAMPLES),
                     "--path-bounces", "2", "--path-seed", "23"]
-    if reference_hover or editor_wireframe:
+    if reference_hover or editor_overlay:
         command.remove("--no-ui")
         command += ["--editor-layout", str(output / f"{name}.ini"),
                     "--review-recovery-dir", str(output / f"{name}-recovery")]
     row = dict(technique=technique, mode=mode, format=extension, command=command, log=str(log), captures=[])
-    if editor_wireframe:
+    if editor_overlay:
         row["msaaSamples"] = samples
     report["runs"].append(row)
     if generate_only:
@@ -365,13 +365,14 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
                                         and not reflection["historyAvailable"])),
                     f"Unexpected {screen_reflections} SSR route in {image}: {reflection}")
             sample["screenReflections"] = reflection
-            if editor_wireframe:
+            if editor_overlay:
                 oit_passes = {"OitClear", "OitResolve"}
-                expected_oit = oit_passes if samples == 4 else set()
-                require(oit_passes & active_passes == expected_oit and not state["oit"]["overflowed"] and
+                expected_oit = samples == 4 and (editor_overlay == "wireframe" or kind in ("vertices", "normals"))
+                require(oit_passes & active_passes == (oit_passes if expected_oit else set()) and
+                        not state["oit"]["overflowed"] and
                         (not confidence or reflection["recordedSamples"] == samples),
-                        f"Unexpected {samples}x wireframe composition in {image}: {sorted(active_passes)}")
-                sample["oitActive"] = bool(expected_oit)
+                        f"Unexpected {samples}x editor {editor_overlay} composition in {image}: {sorted(active_passes)}")
+                sample["oitActive"] = expected_oit
         if reference:
             current = state["camera"]["unjitteredViewProjColumns"]
             path = state["referencePath"]
@@ -455,7 +456,7 @@ def run_ssr_wireframe(renderer, output, report, generate_only):
         for technique in TECHNIQUES:
             for reflections in reflection_modes:
                 images = record(renderer, output, None, bim, sequence, frames, technique, "png", report, generate_only,
-                                samples=samples, screen_reflections=reflections, editor_wireframe=True)
+                                samples=samples, screen_reflections=reflections, editor_overlay="wireframe")
                 if not generate_only:
                     inspect_ssr_wireframe(images, report, technique, reflections, samples)
 
@@ -477,6 +478,47 @@ def inspect_ssr_wireframe(images, report, technique, reflections, samples):
     require(contour_pixels["no-depth"] >= contour_pixels["depth"] + 100,
             f"{label}: disabling wireframe depth testing did not reveal the occluded box: {contour_pixels}")
     print(label, contour_pixels, flush=True)
+
+
+def run_ssr_editor_diagnostics(renderer, output, report, generate_only):
+    _, bim = fixtures(output)
+    frames = {"off": 4, "vertices": 8, "normals": 12, "off-again": 16}
+    events = [dict(frame=frame - 3, editorDiagnostics=dict(vertices=name == "vertices", normalValidation=name == "normals"))
+              for name, frame in frames.items()]
+    sequence = output / "ssr-editor-diagnostics.sequence.json"
+    sequence.write_text(json.dumps(dict(schemaVersion=1, frames=max(frames.values()),
+                                        sampleFrames=list(frames.values()), events=events), indent=2) + "\n",
+                        encoding="utf-8")
+    for samples in (1, 4):
+        for technique in TECHNIQUES:
+            for reflections in ("off", "confidence"):
+                images = record(renderer, output, None, bim, sequence, frames, technique, "png", report, generate_only,
+                                samples=samples, screen_reflections=reflections, editor_overlay="diagnostics")
+                if not generate_only:
+                    inspect_ssr_editor_diagnostics(images, report, technique, reflections, samples)
+
+
+def inspect_ssr_editor_diagnostics(images, report, technique, reflections, samples):
+    import numpy as np
+
+    label = f"{technique}-{samples}x-{reflections}"
+    background = images["off"].astype(np.int16)
+    changed = {name: np.any(np.abs(images[name].astype(np.int16) - background) > 2, axis=-1)
+               for name in ("vertices", "normals")}
+    # Inspect the front face of the left fixture wall, away from its silhouette.
+    # Normal strokes alone can survive 4x OIT even when SSR erases the blue face fill.
+    interior = np.s_[106:132, 96:115]
+    red, green, blue = np.moveaxis(images["normals"][interior].astype(np.int16), -1, 0)
+    face_fill = changed["normals"][interior] & (blue > red + 60) & (blue > green + 60)
+    evidence = dict(vertexPixels=int(np.count_nonzero(changed["vertices"])),
+                    normalPixels=int(np.count_nonzero(changed["normals"])),
+                    faceFillPixels=int(np.count_nonzero(face_fill)), faceInteriorPixels=int(face_fill.size))
+    report["checks"][label] = evidence
+    np.testing.assert_array_equal(images["off-again"], images["off"], err_msg=f"{label}: diagnostics left stale pixels")
+    require(evidence["vertexPixels"] >= 12, f"{label}: no visible vertex markers: {evidence}")
+    require(evidence["faceFillPixels"] >= .75 * evidence["faceInteriorPixels"],
+            f"{label}: missing Normal Validation face tint: {evidence}")
+    print(label, evidence, flush=True)
 
 
 def inspect(png, exr, missing_previews):
@@ -1195,6 +1237,8 @@ def main():
                          help="check Technical and Hidden line contours with SSR Off and Confidence in both raster engines")
     focused.add_argument("--ssr-wireframe-only", action="store_true",
                          help="check the editor Wireframe Overlay in both raster engines with SSR Confidence")
+    focused.add_argument("--ssr-editor-diagnostics-only", action="store_true",
+                         help="check vertex markers and Normal Validation with SSR Off and Confidence at 1x and 4x")
     focused.add_argument("--reference-sections-only", action="store_true",
                          help="check section graphics in both reference backends and raw exports")
     focused.add_argument("--reference-markers-only", action="store_true",
@@ -1224,13 +1268,14 @@ def main():
     ssr_check = next((runner for runner, selected in (
         (run_ssr_technical, args.ssr_technical_only),
         (run_ssr_wireframe, args.ssr_wireframe_only),
+        (run_ssr_editor_diagnostics, args.ssr_editor_diagnostics_only),
     ) if selected), None)
     if focused_check and expect_missing:
         parser.error("The depth-ordering checks require working raster annotation pipelines")
     if reference_check and expect_missing:
         parser.error("Reference annotation checks require current capture diagnostics")
     if ssr_check and expect_missing:
-        parser.error("SSR contour checks require working raster annotation pipelines")
+        parser.error("SSR overlay checks require current raster overlay pipelines")
     if args.msaa != 1 and not focused_check:
         parser.error("Multisample testing requires a focused depth-ordering check")
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
