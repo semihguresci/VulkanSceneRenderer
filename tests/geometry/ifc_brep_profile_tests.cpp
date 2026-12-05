@@ -1513,6 +1513,371 @@ struct StepBuilder {
     return add("IFCCLOSEDSHELL((" + refs(faces) + "))");
   }
 };
+
+std::string surfaceFace(StepBuilder &step,
+                        std::initializer_list<glm::dvec3> outerPoints,
+                        bool reverseOuter = false,
+                        std::initializer_list<glm::dvec3> innerPoints = {}) {
+  const auto polyLoop = [&](std::initializer_list<glm::dvec3> points) {
+    std::vector<std::string> vertices;
+    for (const auto &point : points)
+      vertices.push_back(step.point(point));
+    return step.add("IFCPOLYLOOP((" + step.refs(vertices) + "))");
+  };
+  const auto outer = step.add("IFCFACEOUTERBOUND(" + polyLoop(outerPoints) +
+                              (reverseOuter ? ",.F.)" : ",.T.)"));
+  if (innerPoints.size() == 0)
+    return step.add("IFCFACE((" + outer + "))");
+
+  // Both source loops run counterclockwise. Reverse the inner bound to make
+  // it a hole, and list it first to check that the importer uses bound roles.
+  const auto inner = step.add("IFCFACEBOUND(" + polyLoop(innerPoints) + ",.F.)");
+  return step.add("IFCFACE((" + inner + "," + outer + "))");
+}
+
+TEST(IfcFaceBasedSurface, OpenSetsRetainHoleWindingAndMappedPlacement) {
+  for (const bool mapped : {false, true}) {
+    SCOPED_TRACE(mapped ? "mapped surface" : "direct surface");
+    StepBuilder step;
+    const auto perforated = surfaceFace(
+        step, {{0, 0, 1}, {6, 0, 1}, {6, 4, 1}, {0, 4, 1}}, false,
+        {{2, 1, 1}, {4, 1, 1}, {4, 3, 1}, {2, 3, 1}});
+    const auto reversed =
+        surfaceFace(step, {{8, 0, 3}, {11, 0, 3}, {8, 2, 3}}, true);
+    const auto firstSet = step.add("IFCCONNECTEDFACESET((" + perforated + "))");
+    const auto secondSet = step.add("IFCCONNECTEDFACESET((" + reversed + "))");
+    auto item = step.add("IFCFACEBASEDSURFACEMODEL((" + firstSet + "," +
+                         secondSet + "))");
+    const auto styleItem = [&](const std::string &ref, const char *rgb) {
+      const auto color = step.add(std::string("IFCCOLOURRGB($,") + rgb + ")");
+      const auto shading = step.add("IFCSURFACESTYLESHADING(" + color + ",0.)");
+      const auto style = step.add("IFCSURFACESTYLE($,.BOTH.,(" + shading + "))");
+      step.add("IFCSTYLEDITEM(" + ref + ",(" + style + "),$)");
+    };
+    styleItem(item, "1.,0.,0.");
+    if (!mapped)
+      styleItem(firstSet, "0.,1.,0.");
+    styleItem(secondSet, "0.,1.,0.");
+    styleItem(reversed, "0.,0.,1.");
+    if (mapped) {
+      const auto originPoint = step.point({0, 0, 0});
+      const auto origin = step.add("IFCAXIS2PLACEMENT3D(" + originPoint + ",$,$)");
+      const auto body = step.add(
+          "IFCSHAPEREPRESENTATION($,'Body','SurfaceModel',(" + item + "))");
+      const auto mapping =
+          step.add("IFCREPRESENTATIONMAP(" + origin + "," + body + ")");
+      const auto xAxis = step.add("IFCDIRECTION((0.,1.,0.))");
+      const auto yAxis = step.add("IFCDIRECTION((-1.,0.,0.))");
+      const auto translation = step.point({10, 20, 2});
+      const auto target = step.add("IFCCARTESIANTRANSFORMATIONOPERATOR3D(" +
+                                   xAxis + "," + yAxis + "," + translation +
+                                   ",2.,$)");
+      item = step.add("IFCMAPPEDITEM(" + mapping + "," + target + ")");
+    }
+    const auto model = LoadFromStep(fixture(
+        step.definitions, item,
+        mapped ? "'Body','MappedRepresentation'" : "'Body','SurfaceModel'"));
+    complete(model);
+    ASSERT_EQ(model.elements.size(), 2u);
+
+    const double lowerHeight = mapped ? 4. : 1.;
+    const double upperHeight = mapped ? 8. : 3.;
+    const auto holeProbe =
+        mapped ? glm::dvec3(7, 4, -25) : glm::dvec3(2.5, 1, -1.5);
+    glm::dvec3 minimum(std::numeric_limits<double>::infinity()), maximum(-minimum);
+    double lowerArea = 0., upperArea = 0.;
+    for (const auto &element : model.elements) {
+      const auto mesh = std::ranges::find_if(model.meshRanges, [&](const auto &range) {
+        return range.meshId == element.meshId;
+      });
+      ASSERT_NE(mesh, model.meshRanges.end());
+      ASSERT_EQ(mesh->indexCount % 3, 0u);
+      const size_t end = size_t(mesh->firstIndex) + mesh->indexCount;
+      for (size_t i = mesh->firstIndex; i < end; i += 3) {
+        std::array<glm::dvec3, 3> points;
+        for (size_t corner = 0; corner < points.size(); ++corner) {
+          const auto p = model.vertices.at(model.indices.at(i + corner)).position;
+          points[corner] =
+              glm::dvec3(glm::dmat4(element.transform) * glm::dvec4(p, 1));
+          minimum = glm::min(minimum, points[corner]);
+          maximum = glm::max(maximum, points[corner]);
+        }
+        const auto &[a, b, c] = points;
+        const double signedArea = glm::cross(b - a, c - a).y / 2.;
+        if (std::abs(a.y - lowerHeight) < 1e-5) {
+          const auto expectedColor = mapped ? glm::vec3(1, 0, 0) : glm::vec3(0, 1, 0);
+          EXPECT_LT(glm::length(glm::vec3(element.color) - expectedColor), 1e-5);
+          EXPECT_NEAR(b.y, lowerHeight, 1e-5);
+          EXPECT_NEAR(c.y, lowerHeight, 1e-5);
+          EXPECT_GT(signedArea, 0.);
+          lowerArea += signedArea;
+          EXPECT_TRUE(glm::cross(b - a, holeProbe - a).y < 0. ||
+                      glm::cross(c - b, holeProbe - b).y < 0. ||
+                      glm::cross(a - c, holeProbe - c).y < 0.);
+        } else {
+          EXPECT_LT(glm::length(glm::vec3(element.color) - glm::vec3(0, 0, 1)), 1e-5);
+          EXPECT_NEAR(a.y, upperHeight, 1e-5);
+          EXPECT_NEAR(b.y, upperHeight, 1e-5);
+          EXPECT_NEAR(c.y, upperHeight, 1e-5);
+          EXPECT_LT(signedArea, 0.);
+          upperArea -= signedArea;
+        }
+      }
+    }
+    EXPECT_NEAR(lowerArea, mapped ? 80. : 20., 1e-5);
+    EXPECT_NEAR(upperArea, mapped ? 12. : 3., 1e-5);
+    const auto expectedMin = mapped ? glm::dvec3(2, 4, -42) : glm::dvec3(0, 1, -4);
+    const auto expectedMax = mapped ? glm::dvec3(10, 8, -20) : glm::dvec3(11, 3, 0);
+    EXPECT_LT(glm::length(minimum - expectedMin), 1e-5);
+    EXPECT_LT(glm::length(maximum - expectedMax), 1e-5);
+  }
+}
+
+TEST(IfcFaceBasedSurface, NonplanarFaceReportsItsSourceWithoutEmittingGeometry) {
+  StepBuilder step;
+  const auto face =
+      surfaceFace(step, {{0, 0, 0}, {2, 0, 0}, {2, 2, 1}, {0, 2, 0}});
+  const auto connected = step.add("IFCCONNECTEDFACESET((" + face + "))");
+  const auto surface = step.add("IFCFACEBASEDSURFACEMODEL((" + connected + "))");
+  const auto model =
+      LoadFromStep(fixture(step.definitions, surface, "'Body','SurfaceModel'"));
+  EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Failed);
+  EXPECT_TRUE(model.vertices.empty());
+  EXPECT_TRUE(model.indices.empty());
+  EXPECT_TRUE(model.meshRanges.empty());
+  EXPECT_TRUE(model.elements.empty());
+  const auto &warnings = model.importReport.representationWarnings;
+  const auto warning = warnings.find("IFCFACEBASEDSURFACEMODEL");
+  ASSERT_NE(warning, warnings.end());
+  EXPECT_EQ(warning->second, 1u);
+  ASSERT_EQ(model.importReport.diagnostics.size(), 1u);
+  const auto &diagnostic = model.importReport.diagnostics.front();
+  EXPECT_EQ(diagnostic.entityId, std::stoul(surface.substr(1)));
+  EXPECT_EQ(diagnostic.productId, 900003u);
+  EXPECT_EQ(diagnostic.productGuid, "brep-profile");
+  EXPECT_NE(diagnostic.reason.find("Face " + face), std::string::npos);
+}
+
+TEST(IfcFaceBasedSurface, NonplanarFaceRetainsValidFacesInBothSets) {
+  StepBuilder step;
+  const auto planar =
+      surfaceFace(step, {{0, 0, 0}, {3, 0, 0}, {3, 2, 0}, {0, 2, 0}});
+  // The malformed face shares the bottom face's first edge, but its last
+  // vertex is off the other three vertices' plane.
+  const auto nonplanar =
+      surfaceFace(step, {{3, 0, 0}, {0, 0, 0}, {0, 0, 1}, {3, 1, 1}});
+  const auto sibling = surfaceFace(step, {{5, 0, 3}, {9, 0, 3}, {5, 2, 3}});
+  const auto first = step.add("IFCCONNECTEDFACESET((" + planar + "," +
+                              nonplanar + ",$))");
+  const auto second = step.add("IFCCONNECTEDFACESET((" + sibling + "))");
+  const auto surface = step.add("IFCFACEBASEDSURFACEMODEL((" + first + "," +
+                                second + "))");
+
+  const auto model =
+      LoadFromStep(fixture(step.definitions, surface, "'Body','SurfaceModel'"));
+  EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Partial);
+  EXPECT_EQ(model.importReport.importedProductCount, 1u);
+  EXPECT_EQ(model.importReport.partialProductCount, 1u);
+  ASSERT_EQ(model.importReport.diagnostics.size(), 1u);
+  const auto &diagnostic = model.importReport.diagnostics.front();
+  EXPECT_EQ(diagnostic.entityId, std::stoul(surface.substr(1)));
+  EXPECT_EQ(diagnostic.productId, 900003u);
+  EXPECT_EQ(diagnostic.productGuid, "brep-profile");
+  EXPECT_EQ(diagnostic.representationType, "IFCFACEBASEDSURFACEMODEL");
+  EXPECT_NE(diagnostic.reason.find("Skipped 2"), std::string::npos);
+  EXPECT_NE(diagnostic.reason.find("Face " + nonplanar), std::string::npos);
+
+  ASSERT_FALSE(model.elements.empty());
+  ASSERT_EQ(model.indices.size(), 9u);
+  double lowerArea = 0., upperArea = 0.;
+  for (size_t i = 0; i < model.indices.size(); i += 3) {
+    const glm::dvec3 a = model.vertices.at(model.indices.at(i)).position;
+    const glm::dvec3 b = model.vertices.at(model.indices.at(i + 1)).position;
+    const glm::dvec3 c = model.vertices.at(model.indices.at(i + 2)).position;
+    const double area = glm::length(glm::cross(b - a, c - a)) / 2.;
+    if (a.z == 0.) {
+      EXPECT_EQ(b.z, 0.);
+      EXPECT_EQ(c.z, 0.);
+      lowerArea += area;
+    } else {
+      EXPECT_EQ(a.z, 3.);
+      EXPECT_EQ(b.z, 3.);
+      EXPECT_EQ(c.z, 3.);
+      upperArea += area;
+    }
+  }
+  EXPECT_NEAR(lowerArea, 6., 1e-5);
+  EXPECT_NEAR(upperArea, 4., 1e-5);
+}
+
+TEST(IfcFaceBasedSurface, DrawableSurfacesStaySeparateFromOpeningSolids) {
+  enum class Cutter {
+    Solid,
+    SolidWithSurface,
+    CircularWithInvalidSurface,
+    ClosedSurface
+  };
+  for (const auto cutter : {Cutter::Solid, Cutter::SolidWithSurface,
+                            Cutter::CircularWithInvalidSurface,
+                            Cutter::ClosedSurface}) {
+    SCOPED_TRACE(static_cast<int>(cutter));
+    const bool circular = cutter == Cutter::CircularWithInvalidSurface;
+    StepBuilder step;
+    const auto direction = step.add("IFCDIRECTION((0.,0.,1.))");
+    const auto hostProfile = step.add("IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,4.)");
+    const auto host = step.add("IFCEXTRUDEDAREASOLID(" + hostProfile +
+                               ",$," + direction + ",4.)");
+    const auto hostFace = surfaceFace(step, {{5, 0, 5}, {9, 0, 5}, {5, 2, 5}});
+    const auto connected = step.add("IFCCONNECTEDFACESET((" + hostFace + "))");
+    const auto surfaceRepresentation = [&](const std::string &faceSet) {
+      const auto item = step.add("IFCFACEBASEDSURFACEMODEL((" + faceSet + "))");
+      return step.add("IFCSHAPEREPRESENTATION($,'Clearance','SurfaceModel',(" +
+                      item + "))");
+    };
+    const auto hostSurface = surfaceRepresentation(connected);
+
+    std::vector<std::string> openingRepresentations;
+    if (cutter == Cutter::ClosedSurface) {
+      // Watertight mesh topology does not make an IFC surface item a solid.
+      const auto shell = step.prism({{{-1, -1}, {1, -1}, {1, 1}, {-1, 1}}},
+                                    {0, 0, -1}, 6, false);
+      openingRepresentations.push_back(surfaceRepresentation(shell));
+    } else {
+      const auto origin = step.point({0, 0, -1});
+      const auto axis = step.add("IFCAXIS2PLACEMENT3D(" + origin + ",$,$)");
+      const auto profile = step.add(circular ? "IFCCIRCLEPROFILEDEF(.AREA.,$,$,1.)"
+                                             : "IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.)");
+      const auto solid = step.add("IFCEXTRUDEDAREASOLID(" + profile + "," +
+                                  axis + "," + direction + ",6.)");
+      openingRepresentations.push_back(step.add(
+          "IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(" + solid + "))"));
+      if (cutter == Cutter::SolidWithSurface || circular) {
+        const auto face = surfaceFace(step, {{0, 0, 6}, {2, 0, 6}, {0, 2, 6}});
+        std::vector<std::string> faces{face};
+        if (circular) {
+          // A circle forces kernel subtraction, so this also exercises its
+          // handling of an invalid face in an auxiliary representation.
+          faces.push_back(surfaceFace(
+              step, {{2, 0, 6}, {0, 0, 6}, {0, 0, 7}, {2, 1, 7}}));
+        }
+        const auto set =
+            step.add("IFCCONNECTEDFACESET((" + step.refs(faces) + "))");
+        openingRepresentations.push_back(surfaceRepresentation(set));
+      }
+    }
+    const auto openingShape = step.add("IFCPRODUCTDEFINITIONSHAPE($,$,(" +
+                                       step.refs(openingRepresentations) + "))");
+    const auto opening = step.add("IFCOPENINGELEMENT('opening',$,$,$,$,$," +
+                                  openingShape + ",$)");
+    step.add("IFCRELVOIDSELEMENT('void',$,$,$,#900003," + opening + ")");
+    auto source = fixture(step.definitions, host, "'Body','SweptSolid'");
+    const std::string hostShape = "#900002=IFCPRODUCTDEFINITIONSHAPE($,$,(#900001";
+    const auto hostShapeStart = source.find(hostShape);
+    ASSERT_NE(hostShapeStart, std::string::npos);
+    source.insert(hostShapeStart + hostShape.size(), "," + hostSurface);
+
+    const auto model = LoadFromStep(source);
+    if (cutter == Cutter::ClosedSurface) {
+      EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Partial);
+      ASSERT_EQ(model.importReport.diagnostics.size(), 1u);
+      const auto &diagnostic = model.importReport.diagnostics.front();
+      EXPECT_EQ(diagnostic.productId, 900003u);
+      EXPECT_NE(diagnostic.reason.find("Opening subtraction is unsupported"),
+                std::string::npos);
+    } else {
+      complete(model);
+    }
+    ASSERT_EQ(model.elements.size(), 2u);
+
+    double solidVolume = 0., surfaceArea = 0.;
+    for (const auto &element : model.elements) {
+      EXPECT_EQ(element.guid, "brep-profile");
+      const auto mesh = std::ranges::find_if(model.meshRanges, [&](const auto &range) {
+        return range.meshId == element.meshId;
+      });
+      ASSERT_NE(mesh, model.meshRanges.end());
+      const size_t end = size_t(mesh->firstIndex) + mesh->indexCount;
+      for (size_t i = mesh->firstIndex; i < end; i += 3) {
+        std::array<glm::dvec3, 3> points;
+        for (size_t corner = 0; corner < points.size(); ++corner) {
+          const auto p = model.vertices.at(model.indices.at(i + corner)).position;
+          points[corner] = glm::dvec3(glm::dmat4(element.transform) * glm::dvec4(p, 1));
+        }
+        const auto &[a, b, c] = points;
+        if (std::abs(a.y - 5.) < 1e-5) {
+          EXPECT_NEAR(b.y, 5., 1e-5);
+          EXPECT_NEAR(c.y, 5., 1e-5);
+          surfaceArea += glm::length(glm::cross(b - a, c - a)) / 2.;
+        } else {
+          for (const auto &point : points) {
+            EXPECT_GE(point.y, -1e-5);
+            EXPECT_LE(point.y, 4. + 1e-5);
+          }
+          solidVolume += glm::dot(a, glm::cross(b, c)) / 6.;
+        }
+      }
+    }
+    const double expectedVolume =
+        circular ? 64. - 4. * pi : cutter == Cutter::ClosedSurface ? 64. : 48.;
+    EXPECT_NEAR(solidVolume, expectedVolume, circular ? .09 : 1e-5);
+    EXPECT_NEAR(surfaceArea, 4., 1e-5);
+  }
+}
+
+TEST(IfcFaceBasedSurface, FailedBooleanDoesNotReplaceDrawableSurfaceDiagnostics) {
+  for (const bool partiallyInvalid : {false, true}) {
+    SCOPED_TRACE(partiallyInvalid);
+    StepBuilder step;
+    const auto planar = surfaceFace(step, {{0, 0, 0}, {4, 0, 0}, {0, 2, 0}});
+    std::vector<std::string> faces{planar};
+    std::string nonplanar;
+    if (partiallyInvalid) {
+      nonplanar = surfaceFace(step, {{4, 0, 0}, {0, 0, 0}, {0, 0, 1}, {4, 1, 1}});
+      faces.push_back(nonplanar);
+    }
+    const auto set =
+        step.add("IFCCONNECTEDFACESET((" + step.refs(faces) + "))");
+    const auto surface = step.add("IFCFACEBASEDSURFACEMODEL((" + set + "))");
+    const auto direction = step.add("IFCDIRECTION((0.,0.,1.))");
+    const auto profile = step.add("IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.)");
+    const auto solid = step.add("IFCEXTRUDEDAREASOLID(" + profile + ",$," +
+                                direction + ",2.)");
+    const auto boolean = step.add("IFCBOOLEANRESULT(.DIFFERENCE.," + surface +
+                                  "," + solid + ")");
+    const auto booleanRep = step.add("IFCSHAPEREPRESENTATION($,'Body','CSG',(" +
+                                     boolean + "))");
+    const auto booleanShape =
+        step.add("IFCPRODUCTDEFINITIONSHAPE($,$,(" + booleanRep + "))");
+    // Its lower STEP ID makes the invalid Boolean occurrence import before
+    // the product that lawfully reuses the same drawable surface item.
+    step.add("IFCBUILDINGELEMENTPROXY('invalid-boolean',$,$,$,$,$," +
+             booleanShape + ",$,$)");
+    const auto model =
+        LoadFromStep(fixture(step.definitions, surface, "'Body','SurfaceModel'"));
+
+    EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Partial);
+    EXPECT_EQ(model.importReport.importedProductCount, 1u);
+    EXPECT_EQ(model.importReport.skippedProductCount, 1u);
+    EXPECT_EQ(model.importReport.partialProductCount, partiallyInvalid ? 1u : 0u);
+    ASSERT_EQ(model.elements.size(), 1u);
+    EXPECT_EQ(model.elements.front().guid, "brep-profile");
+    EXPECT_EQ(model.indices.size(), 3u);
+    const auto &diagnostics = model.importReport.diagnostics;
+    ASSERT_EQ(diagnostics.size(), partiallyInvalid ? 2u : 1u);
+    const auto &booleanDiagnostic = diagnostics.front();
+    EXPECT_EQ(booleanDiagnostic.productGuid, "invalid-boolean");
+    EXPECT_EQ(booleanDiagnostic.entityId, std::stoul(boolean.substr(1)));
+    EXPECT_NE(booleanDiagnostic.reason.find("solid operand"), std::string::npos);
+    if (partiallyInvalid) {
+      const auto &surfaceDiagnostic = diagnostics.back();
+      EXPECT_EQ(surfaceDiagnostic.productGuid, "brep-profile");
+      EXPECT_EQ(surfaceDiagnostic.entityId, std::stoul(surface.substr(1)));
+      EXPECT_NE(surfaceDiagnostic.reason.find("Face " + nonplanar), std::string::npos);
+      EXPECT_EQ(surfaceDiagnostic.reason.find("solid operand"), std::string::npos);
+    }
+  }
+}
+
 struct CurvedBuilder : StepBuilder {
   std::map<std::string, std::string> vertices;
   std::vector<std::string> faces;
