@@ -74,6 +74,11 @@ bool SamePath(const fs::path& a, const fs::path& b) {
   return a == b || (!a.empty() && !b.empty() && fs::equivalent(a, b, error));
 }
 
+bool HasUntitledReviewContent(const util::ReviewProject& project) {
+  return !project.sceneObjects.nodes.empty() || !project.measurements.empty() || !project.inspectionChecks.empty() ||
+      (project.cameraLayout && (!project.cameraLayout->tiles.empty() || project.cameraLayout->sessionAsset));
+}
+
 } // namespace
 
 struct RendererFrontend::ReviewRecoveryState {
@@ -129,7 +134,7 @@ struct RendererFrontend::ReviewRecoveryState {
     if (!checkpoint.valid() || (!wait && !Ready(checkpoint))) return;
     try {
       const auto result = checkpoint.get();
-      if (!baseline && !recovered) baseline = result.signature;
+      if (!baseline && !recovered && !result.dirty) baseline = result.signature;
       dirty = result.dirty;
       checkpointDiagnostic = result.diagnostic;
       if (result.checkpoint) {
@@ -261,20 +266,27 @@ void RendererFrontend::updateReviewRecovery(bool force) {
   auto& state = *reviewRecovery_;
   state.settle(force);
   const auto now = Clock::now();
-  if (state.checkpoint.valid() || (!force && (modelLoadPending() || now < state.nextProbe)) ||
-      (!reviewProject_ && !reviewInspection_ && activePrimaryModelPath_.empty() && activeAuxiliaryModelPath_.empty()))
+  if (state.checkpoint.valid() || (!force && (modelLoadPending() || now < state.nextProbe)))
+    return;
+  const bool hasProjectContext = reviewProject_ || reviewInspection_;
+  const bool hasRecovery = state.dirty || state.storedSignature.has_value();
+  if (!hasProjectContext && activePrimaryModelPath_.empty() && activeAuxiliaryModelPath_.empty() &&
+      !hasReviewSceneObjects() && !hasReviewCameraLayout() && !hasRecovery)
     return;
   state.nextProbe = now + kProbeInterval;
   try {
     auto snapshot = captureReviewProjectRecoverySnapshot();
+    const bool untitledContent = HasUntitledReviewContent(snapshot);
+    const bool hasContent = hasProjectContext || !snapshot.sources.empty() || untitledContent;
+    if (!hasContent && !hasRecovery) return;
     if (!state.writer) state.writer = std::make_shared<Writer>(state.root);
     const bool due = force || !state.lastCheckpoint || now - state.writtenAt >= kCheckpointInterval;
     state.checkpoint = std::async(std::launch::async,
         [writer = state.writer, base = state.base, baseline = state.baseline, stored = state.storedSignature,
-         recovered = state.recovered, due, project = std::move(snapshot)] {
+         recovered = state.recovered, due, hasContent, untitledContent, project = std::move(snapshot)] {
           CheckpointResult result;
           result.signature = util::FingerprintReviewProject(project);
-          result.dirty = recovered || (baseline ? *baseline != result.signature : !project.inspectionChecks.empty());
+          result.dirty = recovered || (hasContent && (baseline ? *baseline != result.signature : untitledContent));
           try {
             if (result.dirty && due && stored != result.signature)
               result.checkpoint = writer->checkpoint(project, base);

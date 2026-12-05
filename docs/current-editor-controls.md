@@ -294,9 +294,10 @@ new source location or revision.
 
 The editor periodically checkpoints unsaved review changes, including
 measurements, review annotations, camera and sections, to a local recovery
-directory. Manual project saves and source assets have their own files. A
-normal close with unsaved changes records a final checkpoint. A manual save
-retires that session's checkpoints.
+directory. Untitled reviews with authored objects or verified Camera Player
+recordings also get checkpoints. Manual project saves and source assets have
+their own files. A normal close with unsaved changes records a final checkpoint.
+A manual save retires that session's checkpoints.
 
 On restart, **Project Recovery** shows the newest complete checkpoint for
 each interrupted or unsaved session, with its timestamp. Choose **Inspect**
