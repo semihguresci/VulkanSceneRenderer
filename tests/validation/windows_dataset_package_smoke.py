@@ -54,6 +54,8 @@ PREVIEW_LOCAL_EDITS = {
 }
 PREVIEW_COLLISION_DIAGNOSTIC = "Setup would replace a file it cannot verify as part of the current robotics preview: "
 LOADER_COLLISION_DIAGNOSTIC = "Setup cannot verify the app-local vulkan-1.dll for this system-loader upgrade."
+LOCKED_LOADER_DIAGNOSTIC = "Setup cannot retire the app-local vulkan-1.dll for this system-loader upgrade."
+VULKAN_LOADER_UPGRADE_BACKUP = "vulkan-1.dll.container-upgrade"
 # The staged guides use same-line links and images with a bare or angle-wrapped
 # destination, optionally followed by a quoted title. Code examples are prose data.
 HELP_LINK = re.compile(
@@ -1083,7 +1085,7 @@ def installer_lock():
 
 
 @contextmanager
-def deny_preview_delete_sharing(path):
+def deny_file_delete_sharing(path):
     import ctypes
     from ctypes import wintypes
 
@@ -1118,7 +1120,7 @@ def verify_locked_preview_preservation(run, install, app_id, other_app_id, group
     paths = sorted(entry.relative_to(install).as_posix() for entry in install.rglob("*"))
     shortcuts = [(os.path.lexists(group), file_snapshot(group)) for group in groups]
     log = run.directory / "locked-preview-uninstall.log"
-    with deny_preview_delete_sharing(locked):
+    with deny_file_delete_sharing(locked):
         rejected = run.run("reject-locked-preview-uninstall", executable, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
                            f"/LOG={log}", expected=None)
         record_preview_edits("afterBlockedUninstall")
@@ -1148,9 +1150,72 @@ def verify_locked_preview_preservation(run, install, app_id, other_app_id, group
     return result
 
 
+def verify_vulkan_upgrade_failure(run, install, upgrade_setup, args, groups, other_app_id, recipe,
+                                  loader, installed_loader, *, block_payload_install=False):
+    project = recipe.parent.parent
+    # This file is the first package payload written by the ordinary installers.
+    locked = install / "BimRoboticsTwin.exe" if block_payload_install else loader
+    lane = "rollback-vulkan-loader-upgrade" if block_payload_install else "locked-vulkan-loader-upgrade"
+    installed = file_snapshot(install)
+    project_files = file_snapshot(project)
+    registrations = registry_rows(SMOKE_APP_ID)
+    unrelated = registry_rows(other_app_id)
+    shortcuts = [(os.path.lexists(group), file_snapshot(group)) for group in groups]
+    log = run.directory / f"{lane}.log"
+    evidence = run.directory / f"{lane}.json"
+    require(loader.resolve(strict=True) == loader and fingerprint(loader) == installed_loader,
+            "The Vulkan loader differs from the verified package")
+    require(locked.resolve(strict=True) == locked and locked.is_file(), f"Refusing to lock an unexpected file: {locked}")
+    with deny_file_delete_sharing(locked):
+        upgrade = run.run(lane, upgrade_setup, *args, f"/DIR={install}", f"/LOG={log}", expected=None)
+    log_text = log.read_text(encoding="utf-8-sig", errors="replace")
+    manifest = read_json(install / "build-info.json")
+    current = file_snapshot(install)
+    if block_payload_install:
+        # Inno can write its uninstaller internals before copying the package payload.
+        for name in installed.keys() | current.keys():
+            if re.fullmatch(r"unins\d+\.(exe|dat|msg)", name, re.IGNORECASE):
+                installed.pop(name, None)
+                current.pop(name, None)
+    staged = log_text.find("Staged the verified app-local Vulkan loader before upgrade: ")
+    restored = log_text.find("Restored the app-local Vulkan loader: ")
+    result = {
+        "lockedFile": locked.name, "exitCode": upgrade.returncode, "setupLog": str(log),
+        "installedVersionAfterAttempt": manifest["version"],
+        "installerDiagnostic": LOCKED_LOADER_DIAGNOSTIC in log_text and "Close any applications" in log_text,
+        "failedRetirementLogged": f"Could not retire obsolete runtime file: {loader.name}" in log_text,
+        "loaderStagedAndRestored": 0 <= staged < restored,
+        "packagedLoaderUnchanged": loader.is_file() and fingerprint(loader) == installed_loader,
+        "stagedLoaderAbsent": not os.path.lexists(install / VULKAN_LOADER_UPGRADE_BACKUP),
+        "applicationPayloadUnchanged": current == installed,
+        "projectUnchanged": file_snapshot(project) == project_files,
+        "registrationsUnchanged": registry_rows(SMOKE_APP_ID) == registrations and registry_rows(other_app_id) == unrelated,
+        "shortcutsUnchanged": [(os.path.lexists(group), file_snapshot(group)) for group in groups] == shortcuts,
+    }
+    write_json(evidence, result)
+    if (not block_payload_install and upgrade.returncode == 0 and manifest["portable_vulkan_loader"] is False
+            and result["packagedLoaderUnchanged"]):
+        diagnostic = run.directory / "locked-upgrade-runtime-diagnostics.json"
+        result["unreadyInstalledRuntime"] = diagnose(
+            run, install / "ContainerCapture.exe", recipe, run.directory / "locked upgrade diagnostic batch",
+            diagnostic, expected=1, renderer_status="unexpected-vulkan-loader")
+        write_json(evidence, result)
+    if block_payload_install:
+        require(upgrade.returncode != 0 and result["loaderStagedAndRestored"] and f"Dest filename: {locked}" in log_text,
+                f"The failed install did not restore the staged app-local Vulkan loader. See {evidence}")
+    else:
+        require(upgrade.returncode == 7 and result["installerDiagnostic"],
+                f"Setup did not reject the locked app-local Vulkan loader during preflight. See {evidence}")
+    require(all(result[name] for name in ("packagedLoaderUnchanged", "stagedLoaderAbsent", "applicationPayloadUnchanged", "projectUnchanged",
+                                          "registrationsUnchanged", "shortcutsUnchanged")),
+            f"The blocked upgrade changed the previous installation or user project. See {evidence}")
+    return result
+
+
 def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, expect_vulkan_loader_retirement=False,
                         expect_unowned_preview_collision=False, expect_modified_vulkan_loader_collision=False,
-                        expect_modified_preview_preservation=False, expect_locked_preview_preservation=False):
+                        expect_modified_preview_preservation=False, expect_locked_preview_preservation=False,
+                        expect_locked_vulkan_loader_retirement=False, expect_vulkan_loader_rollback=False):
     first, first_version = installer_descriptor(v1, app_id=app_id)
     second, second_version = installer_descriptor(v2, app_id=app_id)
     require(first_version < second_version, "The second installer must carry a newer version")
@@ -1164,9 +1229,11 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
     if expect_unowned_preview_collision:
         require(app_id == SMOKE_APP_ID and not first_preview and second_preview and not expect_vulkan_loader_retirement,
                 "Preview collision smoke requires an ordinary smoke installer followed by a newer robotics preview smoke installer")
-    if expect_modified_vulkan_loader_collision:
+    test_loader_rejection = (expect_modified_vulkan_loader_collision or expect_locked_vulkan_loader_retirement
+                             or expect_vulkan_loader_rollback)
+    if test_loader_rejection:
         require(app_id == SMOKE_APP_ID and expect_vulkan_loader_retirement and not first_preview and not second_preview,
-                "Modified Vulkan loader collision requires two ordinary payloads with the smoke AppId")
+                "Vulkan loader upgrade rejection requires two ordinary payloads with the smoke AppId")
     loader_name = "vulkan-1.dll"
     if preview_upgrade or expect_vulkan_loader_retirement or expect_unowned_preview_collision:
         upgrade_manifest = read_json(upgrade_runtime / "build-info.json")
@@ -1186,12 +1253,12 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         groups = release_program_groups()
         require(not any(os.path.lexists(group) for group in groups),
                 "A VulkanSceneRenderer Start menu group already exists. Refusing to replace it.")
-    elif expect_unowned_preview_collision or expect_modified_vulkan_loader_collision or expect_modified_preview_preservation:
+    elif expect_unowned_preview_collision or test_loader_rejection or expect_modified_preview_preservation:
         groups = tuple(group.with_name("VulkanSceneRenderer Installer Smoke Test") for group in release_program_groups())
         require(not any(os.path.lexists(group) for group in groups),
                 "A VulkanSceneRenderer smoke Start menu group already exists. Refusing to replace it.")
     run = runner(work, timeout)
-    if release or preview_upgrade or expect_unowned_preview_collision or expect_modified_vulkan_loader_collision:
+    if release or preview_upgrade or expect_unowned_preview_collision or test_loader_rejection:
         first_archive_work = work / "initial portable package"
         first_archive_work.mkdir()
         first_runtime, first_archive = extract_archive(v1.with_name(first["portableZip"]), first_archive_work,
@@ -1284,10 +1351,18 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         registrations = registry_rows(app_id)
         require(owned_registrations(registrations, install) and all(row[2] == first["packageVersion"] for row in registrations)
                 and registry_rows(other_app_id) == other_before, "Installer registration changed before the upgrade")
-        if expect_modified_vulkan_loader_collision:
+        if test_loader_rejection:
             user_output = project / "existing-user-output.txt"
             with user_output.open("xb") as stream:
                 stream.write(b"User-owned output predating the upgrade.\n")
+        if expect_locked_vulkan_loader_retirement:
+            locked_loader = verify_vulkan_upgrade_failure(run, install, upgrade_setup, args, groups, other_app_id,
+                                                          recipe, app_loader, installed_loader)
+        if expect_vulkan_loader_rollback:
+            loader_rollback = verify_vulkan_upgrade_failure(run, install, upgrade_setup, args, groups, other_app_id,
+                                                            recipe, app_loader, installed_loader,
+                                                            block_payload_install=True)
+        if expect_modified_vulkan_loader_collision:
             project_before = file_snapshot(project)
             system_loader = system_vulkan_loader()
             modified_loader = fingerprint(system_loader)
@@ -1375,6 +1450,8 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         record_preview_edits("afterUpgrade")
         if expect_vulkan_loader_retirement:
             require(not os.path.lexists(app_loader), f"The upgrade left the app-local Vulkan loader in place: {app_loader}")
+            require(not os.path.lexists(install / VULKAN_LOADER_UPGRADE_BACKUP),
+                    "The upgrade left an app-local Vulkan loader staging file in the installation")
         if preview_upgrade:
             remaining_preview = [name for name in sorted(installed_preview.keys() - modified_preview.keys())
                                  if os.path.lexists(install / safe_relative(name))]
@@ -1467,6 +1544,10 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
     if expect_modified_vulkan_loader_collision:
         require(fingerprint(preserved_loader) == modified_loader, "Retry or uninstall changed the preserved Vulkan loader")
         receipt["modifiedVulkanLoaderCollision"] = {**loader_collision, "upgradeAfterRestoringPackagedLoader": True}
+    if expect_locked_vulkan_loader_retirement:
+        receipt["lockedVulkanLoaderRetirement"] = {**locked_loader, "upgradeAfterReleasingHandle": True}
+    if expect_vulkan_loader_rollback:
+        receipt["vulkanLoaderRollback"] = {**loader_rollback, "upgradeAfterReleasingHandle": True}
     if preview_upgrade:
         receipt["roboticsPreviewRetirement"] = {
             "installedBeforeUpgrade": installed_preview,
@@ -1501,6 +1582,10 @@ def main(argv=None):
                         help="Verify an installer upgrade from a bundled Vulkan loader to the installed system loader")
     parser.add_argument("--expect-modified-vulkan-loader-collision", action="store_true",
                         help="Verify a smoke installer preserves a modified app-local Vulkan loader and rejects the upgrade")
+    parser.add_argument("--expect-locked-vulkan-loader-retirement", action="store_true",
+                        help="Verify a smoke installer rejects an upgrade while the verified app-local Vulkan loader is in use")
+    parser.add_argument("--expect-vulkan-loader-rollback", action="store_true",
+                        help="Verify a smoke installer restores the staged Vulkan loader if payload installation fails")
     parser.add_argument("--expect-unowned-preview-collision", action="store_true",
                         help="Run the installer lifecycle for an unowned robotics preview script collision")
     parser.add_argument("--expect-modified-preview-preservation", action="store_true",
@@ -1523,6 +1608,10 @@ def main(argv=None):
         parser.error("--expect-vulkan-loader-retirement requires the upgrade archive and both installers")
     if args.expect_modified_vulkan_loader_collision and (args.release_installers or not args.expect_vulkan_loader_retirement):
         parser.error("--expect-modified-vulkan-loader-collision requires smoke installers and --expect-vulkan-loader-retirement")
+    if args.expect_locked_vulkan_loader_retirement and (args.release_installers or not args.expect_vulkan_loader_retirement):
+        parser.error("--expect-locked-vulkan-loader-retirement requires smoke installers and --expect-vulkan-loader-retirement")
+    if args.expect_vulkan_loader_rollback and (args.release_installers or not args.expect_vulkan_loader_retirement):
+        parser.error("--expect-vulkan-loader-rollback requires smoke installers and --expect-vulkan-loader-retirement")
     if args.expect_unowned_preview_collision and (not (args.archive and args.installer_v1 and args.installer_v2)
                                                   or args.release_installers or args.expect_vulkan_loader_retirement):
         parser.error("--expect-unowned-preview-collision requires the preview ZIP and both smoke installers")
@@ -1556,9 +1645,10 @@ def main(argv=None):
             runtime = args.host_runtime.resolve(strict=True)
             recipe, exporter = ROOT / "examples/dataset/capture.json", ROOT / "tools/export_sensor_annotations.py"
         report["workingDirectory"] = str(run.cwd)
-        # Collision lanes capture and reopen their datasets within the installed lifecycle.
+        # Installer failure lanes capture and reopen their datasets within the installed lifecycle.
         focused_installer = (args.expect_unowned_preview_collision or args.expect_modified_vulkan_loader_collision
-                             or args.expect_modified_preview_preservation)
+                             or args.expect_modified_preview_preservation or args.expect_locked_vulkan_loader_retirement
+                             or args.expect_vulkan_loader_rollback)
         if not focused_installer or unsupported_icd or old_loader:
             userdata = work / "user output"
             userdata.mkdir()
@@ -1577,7 +1667,9 @@ def main(argv=None):
                     expect_unowned_preview_collision=args.expect_unowned_preview_collision,
                     expect_modified_vulkan_loader_collision=args.expect_modified_vulkan_loader_collision,
                     expect_modified_preview_preservation=args.expect_modified_preview_preservation,
-                    expect_locked_preview_preservation=args.expect_locked_preview_preservation)
+                    expect_locked_preview_preservation=args.expect_locked_preview_preservation,
+                    expect_locked_vulkan_loader_retirement=args.expect_locked_vulkan_loader_retirement,
+                    expect_vulkan_loader_rollback=args.expect_vulkan_loader_rollback)
         report["passed"] = True
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, AssertionError,
             subprocess.SubprocessError, zipfile.BadZipFile) as error:

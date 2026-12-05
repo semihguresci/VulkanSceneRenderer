@@ -31,6 +31,7 @@
 
 [Setup]
 AppId={#SetupAppId}
+SetupMutex={#SetupAppId}.Setup
 AppName={#SetupName}
 AppVersion={#PackageVersion}
 AppPublisher=VulkanSceneRenderer contributors
@@ -71,6 +72,7 @@ const
   ShaderDirectory = 'spv_shaders/';
   RendererName = 'vulkanscenerenderer.exe';
   VulkanLoaderName = 'vulkan-1.dll';
+  VulkanLoaderBackupName = 'vulkan-1.dll.container-upgrade';
   IncomingHasAppLocalVulkan = {#StagedAppLocalVulkan};
   PreviewPaths = '{#KnownPreviewPaths}';
   IncomingPreviewPaths = '{#StagedPreviewPaths}';
@@ -84,6 +86,7 @@ type
 var
   UpgradeDirectory: String;
   PreviousRuntime: TRuntimeHashes;
+  StagedVulkanLoader: String;
   PreservedPreviewDirectory: String;
   PreservedPreviewFiles: TArrayOfString;
 
@@ -371,17 +374,81 @@ begin
   end;
 end;
 
-function SystemVulkanUpgradeConflict(const Target: String): String;
+procedure RestoreStagedVulkanLoader;
 var
-  Path: String;
+  Target, Path, Message: String;
+begin
+  if StagedVulkanLoader = '' then Exit;
+  Target := ExtractFileDir(StagedVulkanLoader);
+  Path := AddBackslash(Target) + VulkanLoaderName;
+  if PlainDirectoryTree(Target) and PlainFile(StagedVulkanLoader) and RenameFile(StagedVulkanLoader, Path) then
+  begin
+    Log('Restored the app-local Vulkan loader: ' + Path);
+    StagedVulkanLoader := '';
+  end else
+  begin
+    Message := 'Setup could not restore the previous app-local Vulkan loader. Its backup is at ' + StagedVulkanLoader;
+    Log(Message);
+    SuppressibleMsgBox(Message, mbError, MB_OK, IDOK);
+  end;
+end;
+
+function StageSystemVulkanUpgrade(const Target: String): String;
+var
+  Path, Backup: String;
+  PathError: Integer;
 begin
   Result := '';
   if IncomingHasAppLocalVulkan then Exit;
   Path := AddBackslash(Target) + VulkanLoaderName;
-  if ReadPathAttributes(Path) = InvalidFileAttributes then Exit;
-  if MatchesPreviousRuntimeFile(Target, VulkanLoaderName, Path) then Exit;
-  Result := 'Setup cannot verify the app-local vulkan-1.dll for this system-loader upgrade. ' +
-      'Move the file out of the application directory, then run Setup again.';
+  Backup := AddBackslash(Target) + VulkanLoaderBackupName;
+  if ReadPathAttributes(Path) = InvalidFileAttributes then
+  begin
+    PathError := DLLGetLastError;
+    if (PathError <> FileNotFound) and (PathError <> PathNotFound) then
+      Result := 'Setup cannot access the app-local vulkan-1.dll. Check access to the application directory, then run Setup again.';
+    Exit;
+  end;
+  if not MatchesPreviousRuntimeFile(Target, VulkanLoaderName, Path) then
+  begin
+    Result := 'Setup cannot verify the app-local vulkan-1.dll for this system-loader upgrade. ' +
+        'Move the file out of the application directory, then run Setup again.';
+    Exit;
+  end;
+  if ReadPathAttributes(Backup) <> InvalidFileAttributes then
+  begin
+    Result := 'Setup cannot stage the previous Vulkan loader because this path is already in use: ' + Backup;
+    Exit;
+  end;
+  if not PlainDirectoryTree(Target) or not RenameFile(Path, Backup) then
+  begin
+    Result := 'Setup cannot retire the app-local vulkan-1.dll for this system-loader upgrade. ' +
+        'Close any applications using the file, then run Setup again.';
+    Exit;
+  end;
+  StagedVulkanLoader := Backup;
+  if not MatchesPreviousRuntimeFile(Target, VulkanLoaderName, Backup) then
+  begin
+    Result := 'The app-local Vulkan loader changed while Setup was preparing the upgrade. Run Setup again.';
+    RestoreStagedVulkanLoader;
+    Exit;
+  end;
+  Log('Staged the verified app-local Vulkan loader before upgrade: ' + Backup);
+end;
+
+procedure FinishSystemVulkanUpgrade;
+var
+  Backup: String;
+begin
+  Backup := StagedVulkanLoader;
+  if Backup = '' then Exit;
+  // The new package is installed. A remaining backup has a different name
+  // from the loader and must never be restored to the application path.
+  StagedVulkanLoader := '';
+  if MatchesPreviousRuntimeFile(UpgradeDirectory, VulkanLoaderName, Backup) and DeleteFile(Backup) then
+    Log('Retired obsolete runtime file: ' + VulkanLoaderName)
+  else
+    Log('Kept the staged Vulkan loader backup at: ' + Backup);
 end;
 
 function PreviewUpgradeConflict(const Target: String): String;
@@ -413,6 +480,12 @@ var
   Target, Previous: String;
 begin
   Result := '';
+  RestoreStagedVulkanLoader;
+  if StagedVulkanLoader <> '' then
+  begin
+    Result := 'Setup could not restore the previous Vulkan loader from ' + StagedVulkanLoader;
+    Exit;
+  end;
   UpgradeDirectory := '';
   SetArrayLength(PreviousRuntime, 0);
   Target := RemoveBackslashUnlessRoot(ExpandFileName(ExpandConstant('{app}')));
@@ -433,8 +506,8 @@ begin
         Log('Could not read the previous runtime inventory. ' + GetExceptionMessage);
       end;
     end;
-    if Result = '' then Result := SystemVulkanUpgradeConflict(Target);
     if Result = '' then Result := PreviewUpgradeConflict(Target);
+    if Result = '' then Result := StageSystemVulkanUpgrade(Target);
   end else if DirectoryHasContents(Target) then
     Result := 'Choose a new or empty application directory. Keep recipes and capture output in a separate folder.';
 end;
@@ -444,11 +517,17 @@ begin
   if (CurStep = ssDone) and (UpgradeDirectory <> '') then
   begin
     try
+      FinishSystemVulkanUpgrade;
       RetireObsoleteRuntime(UpgradeDirectory);
     except
       Log('Could not retire obsolete runtime files. ' + GetExceptionMessage);
     end;
   end;
+end;
+
+procedure DeinitializeSetup;
+begin
+  RestoreStagedVulkanLoader;
 end;
 
 function CreatePlainDirectoryTree(const Path: String): Boolean;
