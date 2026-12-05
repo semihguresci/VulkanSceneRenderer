@@ -1,0 +1,3 @@
+assets/*.ifc text eol=lf
+assets/*.gltf text eol=lf
+assets/*.png binary
