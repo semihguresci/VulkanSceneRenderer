@@ -560,6 +560,10 @@ struct RendererFrontend::LiveCamerasState {
     util::ReviewInspectionEvidence link;
     std::unique_ptr<MediaLoad> verifying;
   };
+  struct EvidencePlaybackRequest {
+    util::ReviewInspectionEvidence link;
+    CameraAsset asset;
+  };
 
   explicit LiveCamerasState(const app::AppConfig& config, bool useDefaults = true) {
     if (config.liveCameras) {
@@ -582,6 +586,8 @@ struct RendererFrontend::LiveCamerasState {
   std::vector<std::unique_ptr<Tile>> tiles;
   std::map<std::string, EvidenceCatalog, std::less<>> evidenceCatalogs;
   std::optional<PendingEvidence> pendingEvidence;
+  std::optional<EvidencePlaybackRequest> queuedEvidence;
+  std::unique_ptr<MediaLoad> retiringEvidence;
   std::uint64_t evidenceQuerySerial{};
   std::optional<TileId> evidenceTileId, pinBeforeEvidence;
   bool evidenceOpenedPanel{};
@@ -597,6 +603,7 @@ struct RendererFrontend::LiveCamerasState {
     if (cameras) cameras->requestStop();
     if (loader) loader->worker.request_stop();
     if (pendingEvidence) pendingEvidence->verifying->worker.request_stop();
+    if (retiringEvidence) retiringEvidence->worker.request_stop();
     for (auto& [_, evidence] : evidenceCatalogs)
       if (evidence.verifying) evidence.verifying->worker.request_stop();
     for (auto& tile : tiles) {
@@ -774,7 +781,37 @@ struct RendererFrontend::LiveCamerasState {
     return &found->second;
   }
 
+  void requestEvidencePlayback(const util::ReviewInspectionEvidence& link, const CameraAsset& asset) {
+    const bool sameQueued = queuedEvidence && queuedEvidence->link == link && queuedEvidence->asset == asset;
+    const bool sameActive = !queuedEvidence && pendingEvidence && pendingEvidence->link == link &&
+        pendingEvidence->verifying->original == asset;
+    if (sameQueued || sameActive) return;
+    queuedEvidence = EvidencePlaybackRequest{link, asset};
+    if (pendingEvidence) pendingEvidence->verifying->worker.request_stop();
+    message = "Verifying the recorded inspection observation.";
+  }
+
   void pollEvidencePlayback(RendererFrontend& renderer) {
+    if (retiringEvidence && retiringEvidence->finished.load(std::memory_order_acquire)) {
+      retiringEvidence.reset();
+    }
+    if (queuedEvidence) {
+      // Keep at most one cancelled verifier alongside the newest one. If both
+      // are still busy, coalesce additional clicks into the single queued request.
+      if (pendingEvidence && !pendingEvidence->verifying->finished.load(std::memory_order_acquire)) {
+        if (retiringEvidence) return;
+        retiringEvidence = std::move(pendingEvidence->verifying);
+      }
+      pendingEvidence.reset();
+      auto request = std::exchange(queuedEvidence, std::nullopt);
+      const auto* asset = renderer.findReviewCameraAsset(request->asset.id);
+      if (!asset || *asset != request->asset) {
+        message = "The inspection recording changed. Open the observation again.";
+        return;
+      }
+      pendingEvidence = PendingEvidence{std::move(request->link),
+          std::make_unique<MediaLoad>(asset->path, MediaLoad::Mode::Restore, true, *asset)};
+    }
     if (!pendingEvidence || !pendingEvidence->verifying->finished.load(std::memory_order_acquire)) return;
     const auto* old = evidenceTileId ? find(*evidenceTileId) : nullptr;
     if (old && old->archive && !retired.hasRoom(1)) return;
@@ -1547,10 +1584,7 @@ void RendererFrontend::openReviewInspectionCameraEvidence(const util::ReviewInsp
     throw std::runtime_error("Enable the optional video decoder to open recorded evidence.");
   if (!liveCameras_) liveCameras_ = std::make_shared<LiveCamerasState>(svc_.config, false);
   auto& state = *liveCameras_;
-  if (state.pendingEvidence && state.pendingEvidence->link == link) return;
-  state.pendingEvidence = LiveCamerasState::PendingEvidence{link,
-      std::make_unique<MediaLoad>(asset->path, MediaLoad::Mode::Restore, true, *asset)};
-  state.message = "Verifying the recorded inspection observation.";
+  state.requestEvidencePlayback(link, *asset);
   if (!gui->liveCamerasVisible()) state.evidenceOpenedPanel = true;
   gui->setLiveCamerasVisible(true);
 }
