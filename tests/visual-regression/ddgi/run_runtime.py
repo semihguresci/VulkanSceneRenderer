@@ -49,6 +49,7 @@ DDGI_KEYS = (
     "updateFrame", "updatedProbes", "tracedRays", "firstProbe", "nextProbe",
     "refreshRemainingProbes", "totalAllocatedBytes",
     "paused", "debugView", "debugProbeRadius",
+    "queueRoute", "asyncActive", "asyncSubmittedUpdates", "asyncPublishedUpdates",
 )
 
 

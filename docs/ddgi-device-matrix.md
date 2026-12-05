@@ -82,6 +82,8 @@ mode. Keep the other files alongside it.
   `--no-ray-query` case reports that ray queries were disabled by configuration.
   Descriptor failures name the Vulkan limit and show its reported and required
   values. The raster read layouts require 4,143 resources per fragment stage.
+  For async DDGI, an availability frame with an empty probe batch qualifies
+  when it records a prior publication and exactly one update in flight.
   The fallback uses a flat sky, and every sampled runtime PNG must show spatial contrast
   within a color channel.
 - Validated launches use private Khronos layer settings and discard inherited

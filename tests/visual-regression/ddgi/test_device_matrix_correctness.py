@@ -15,6 +15,53 @@ import device_matrix_correctness as correctness
 import run_runtime as runtime
 
 
+class ProbeAvailabilityTests(unittest.TestCase):
+    @staticmethod
+    def compact_probe(**overrides):
+        raw = {"ddgi": {"enabled": True, "supported": True, "active": True, "paused": False,
+                        "status": "DDGI active: asynchronous update in flight", "updateFrame": 7,
+                        "updatedProbes": 0, "tracedRays": 0, "asyncActive": True,
+                        "queueRoute": "dedicated", "asyncSubmittedUpdates": 8, "asyncPublishedUpdates": 7,
+                        **overrides},
+               "rayShadows": {"supported": False, "active": False}}
+        return runtime.compact_frame(16, raw)
+
+    def test_in_flight_async_frame_preserves_proof_of_completed_work(self):
+        frame = self.compact_probe()
+        correctness.check_available_probe(None, [frame])
+        gi = frame["ddgi"]
+        self.assertIs(gi["asyncActive"], True)
+        self.assertEqual((gi["asyncSubmittedUpdates"], gi["asyncPublishedUpdates"]), (8, 7))
+
+    def test_zero_batch_requires_prior_publication_and_one_outstanding_update(self):
+        for case, overrides in (
+            ("unpublished", {"asyncPublishedUpdates": 0, "asyncSubmittedUpdates": 1}),
+            ("multiple outstanding", {"asyncSubmittedUpdates": 9}),
+            ("finished", {"asyncSubmittedUpdates": 7}),
+            ("no completed frame", {"updateFrame": 0}),
+            ("paused", {"paused": True}),
+            ("inactive", {"active": False}),
+            ("serialized", {"asyncActive": False, "queueRoute": "serialized",
+                            "asyncSubmittedUpdates": 0, "asyncPublishedUpdates": 0}),
+            ("probes without rays", {"updatedProbes": 1}),
+            ("rays without probes", {"tracedRays": 1}),
+        ):
+            with self.subTest(case=case), self.assertRaises(AssertionError):
+                correctness.check_available_probe(None, [self.compact_probe(**overrides)])
+
+    def test_active_serialized_frame_with_work_still_qualifies(self):
+        frame = self.compact_probe(updatedProbes=8, tracedRays=1024, asyncActive=False, queueRoute="serialized",
+                                   asyncSubmittedUpdates=0, asyncPublishedUpdates=0,
+                                   status="DDGI active: bounded world-space probe volumes")
+        correctness.check_available_probe(None, [frame])
+
+    def test_unavailable_raster_with_no_work_still_qualifies_as_fallback(self):
+        frame = self.compact_probe(supported=False, active=False, updateFrame=0, asyncActive=False,
+                                   queueRoute="serialized", asyncSubmittedUpdates=0, asyncPublishedUpdates=0,
+                                   status=correctness.FORCED_NO_RAY_QUERY_REASON)
+        correctness.check_available_probe(None, [frame])
+
+
 class RuntimeCaptureReceiptTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

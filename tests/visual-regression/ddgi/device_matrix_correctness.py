@@ -76,8 +76,16 @@ def check_available_probe(_case, frames):
         require(type(gi["supported"]) is bool and gi["active"] is gi["supported"],
                 f"Unexpected DDGI start state: {gi['status']}")
         if gi["supported"]:
-            require(gi["updatedProbes"] > 0 and gi["tracedRays"] > 0,
-                    "The supported device did not execute DDGI")
+            probes, rays = gi["updatedProbes"], gi["tracedRays"]
+            if probes > 0 and rays > 0:
+                continue
+            # The async scheduler leaves the batch empty while its only
+            # outstanding update finishes. Require previously published work.
+            submitted, published = gi["asyncSubmittedUpdates"], gi["asyncPublishedUpdates"]
+            require(probes == rays == 0 and gi["asyncActive"] is True and gi["paused"] is False
+                    and gi["queueRoute"] in ("dedicated", "same-family") and gi["updateFrame"] > 0
+                    and type(submitted) is int and type(published) is int and 0 < published == submitted - 1,
+                    "The supported device did not execute DDGI or publish async history before an in-flight update")
         else:
             require(gi["status"] and gi["updatedProbes"] == gi["tracedRays"] == gi["updateFrame"] == 0,
                     "Capability fallback must report a reason and execute zero probes")
