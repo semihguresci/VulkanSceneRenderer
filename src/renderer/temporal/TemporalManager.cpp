@@ -918,9 +918,14 @@ void TemporalManager::recordResolve(VkCommandBuffer cmd,
        hasHighlight(p.bim.nativeCurveStrokeDraws) ||
        (p.bim.pointCurveStyle.points.enabled && hasDraws(p.bim.pointDraws)) ||
        (p.bim.pointCurveStyle.curves.enabled && hasDraws(p.bim.curveDraws)));
+  // DLSS receives the scene color without a reactive mask. Track an actual
+  // floor-plan draw separately so another overlay cannot mask its transition.
+  recordedSceneColorFloorPlan_ = p.screenshot.bimFloorPlanRecording &&
+      *p.screenshot.bimFloorPlanRecording == FrameBimFloorPlanRecording::SceneColor;
   const bool historyValid =
       state_.valid() && historySceneLinear_ == recordedSceneLinear_ &&
-      historyDisplayOverlays_ == recordedDisplayOverlays_;
+      historyDisplayOverlays_ == recordedDisplayOverlays_ &&
+      (!dlssActive() || historySceneColorFloorPlan_ == recordedSceneColorFloorPlan_);
   if (!upscalingActive()) {
     for (auto& history : histories_) {
       if (!history.initialized) {
@@ -1078,6 +1083,7 @@ void TemporalManager::commit() {
   if (resolveRecorded_) {
     historySceneLinear_ = recordedSceneLinear_;
     historyDisplayOverlays_ = recordedDisplayOverlays_;
+    historySceneColorFloorPlan_ = recordedSceneColorFloorPlan_;
   }
   if ((!settings_.enabled && !upscalingActive()) || resolveRecorded_)
     state_.commit();
