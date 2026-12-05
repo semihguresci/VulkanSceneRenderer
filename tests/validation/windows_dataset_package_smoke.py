@@ -1317,7 +1317,7 @@ def main(argv=None):
     parser.add_argument("--expect-vulkan-loader-retirement", action="store_true",
                         help="Verify an installer upgrade from a bundled Vulkan loader to the installed system loader")
     parser.add_argument("--expect-unowned-preview-collision", action="store_true",
-                        help="Check that a robotics preview smoke installer protects an existing unowned script")
+                        help="Run the installer lifecycle for an unowned robotics preview script collision")
     parser.add_argument("--unsupported-icd", type=Path, help="Optional installed ICD for an adapter below the renderer's Vulkan requirements")
     parser.add_argument("--old-vulkan-loader", type=Path, help="Optional Windows x64 Vulkan loader DLL below Vulkan 1.4")
     parser.add_argument("--verify-system-loader-layout", action="store_true",
@@ -1361,13 +1361,15 @@ def main(argv=None):
             runtime = args.host_runtime.resolve(strict=True)
             recipe, exporter = ROOT / "examples/dataset/capture.json", ROOT / "tools/export_sensor_annotations.py"
         report["workingDirectory"] = str(run.cwd)
-        userdata = work / "user output"
-        userdata.mkdir()
-        report["dataset"] = exercise(run, runtime, recipe, exporter, userdata, negative_case=True,
-                                     unsupported_icd=unsupported_icd, old_loader=old_loader)
-        if args.archive and read_json(runtime / "build-info.json").get("offline_equipment_example"):
-            report["equipment"] = verify_equipment_review(run, runtime, userdata / "equipment replay",
-                                                          report["archive"]["sourceCommit"], label="equipment-zip")
+        # The collision lane captures and reopens its dataset within the installed lifecycle.
+        if not args.expect_unowned_preview_collision or unsupported_icd or old_loader:
+            userdata = work / "user output"
+            userdata.mkdir()
+            report["dataset"] = exercise(run, runtime, recipe, exporter, userdata, negative_case=True,
+                                         unsupported_icd=unsupported_icd, old_loader=old_loader)
+            if args.archive and read_json(runtime / "build-info.json").get("offline_equipment_example"):
+                report["equipment"] = verify_equipment_review(run, runtime, userdata / "equipment replay",
+                                                              report["archive"]["sourceCommit"], label="equipment-zip")
         if args.installer_v1:
             with installer_lock():
                 report["installer"] = installer_lifecycle(

@@ -349,6 +349,7 @@ var
   Names: TArrayOfString;
   Name, Path: String;
   I, PreviousIndex: Integer;
+  MatchesPrevious: Boolean;
 begin
   Result := '';
   Names := StringSplit(IncomingPreviewPaths, ['|'], stExcludeEmpty);
@@ -360,18 +361,22 @@ begin
     Path := AddBackslash(Target) + Path;
     if ReadPathAttributes(Path) = InvalidFileAttributes then Continue;
     PreviousIndex := RuntimeIndex(PreviousRuntime, Name);
+    MatchesPrevious := False;
     if (UpgradeDirectory = Target) and (PreviousIndex >= 0) and
         PlainDirectoryTree(ExtractFileDir(Path)) and PlainFile(Path) then
     begin
       try
-        if CompareText(GetSHA256OfFile(Path), PreviousRuntime[PreviousIndex].Hash) = 0 then Continue;
+        MatchesPrevious := CompareText(GetSHA256OfFile(Path), PreviousRuntime[PreviousIndex].Hash) = 0;
       except
         Log('Could not verify the installed preview file: ' + Name + '. ' + GetExceptionMessage);
       end;
     end;
-    Result := 'Setup would replace a file it cannot verify as part of the current robotics preview: ' + Name +
-        '. Move the file out of the application directory, then run Setup again.';
-    Exit;
+    if not MatchesPrevious then
+    begin
+      Result := 'Setup would replace a file it cannot verify as part of the current robotics preview: ' + Name +
+          '. Move the file out of the application directory, then run Setup again.';
+      Exit;
+    end;
   end;
 end;
 
