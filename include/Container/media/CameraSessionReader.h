@@ -53,6 +53,8 @@ struct CameraSessionFrameRef {
   std::optional<int64_t> mediaNs, mediaEndNs;
   // Decoder that produced the frame during recording, when the receipt has it.
   std::optional<VideoHardwareInfo> sourceDecodeHardware;
+
+  [[nodiscard]] std::optional<int64_t> mediaTimeAtSession(int64_t sessionNanoseconds) const;
 };
 
 struct CameraSessionTimelineSample {
@@ -95,6 +97,9 @@ public:
   [[nodiscard]] std::optional<CameraSessionFrameRef> frame(std::size_t trackIndex, std::size_t frameIndex) const;
   [[nodiscard]] CameraSessionTimelineSample at(std::size_t trackIndex, int64_t sessionNanoseconds) const;
   [[nodiscard]] CameraSessionTimelineSample atMedia(std::size_t trackIndex, int64_t mediaNanoseconds) const;
+  // Map a shared cursor when taking a track off the session clock. Gaps that
+  // are compressed in media time advance to the next mapped frame.
+  [[nodiscard]] std::optional<int64_t> mediaTimeForSession(std::size_t trackIndex, int64_t sessionNanoseconds) const;
   [[nodiscard]] VideoFrame decode(std::size_t trackIndex, std::size_t frameIndex,
                                    CameraSessionDecodeCursor& cursor, std::stop_token stop = {}) const;
   // Session availability is half-open. A requested track is decoded only if

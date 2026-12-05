@@ -69,8 +69,7 @@ def archive_inventory(archive):
 
 
 def independent_time(segment, frame):
-    # All selected independent frames belong to the first stream segment.
-    # The reader builds a zero-based media timeline, rounding interval starts up to whole ns.
+    # Each stream segment starts at its first PTS. The reader rounds interval boundaries up to whole ns.
     first_pts = segment["frames"][0]["outputPts"]
     return math.ceil((frame["outputPts"] - first_pts) * fraction(segment["timeBase"]) * NANOSECONDS)
 
@@ -600,6 +599,116 @@ def exercise_session_placement(args, work, fixture, open_editor):
     return report
 
 
+def session_detach_cases(recording, fixture):
+    def media_times(track):
+        frames = {}
+        segment_start = 0
+        for segment in track["segments"]:
+            for frame in segment["frames"]:
+                end = {"outputPts": frame["outputPts"] + frame["outputDurationPts"]}
+                frames[frame["frameId"]] = (segment_start + independent_time(segment, frame),
+                                            segment_start + independent_time(segment, end))
+            segment_start = frames[segment["frames"][-1]["frameId"]][1]
+        return frames, segment_start
+
+    tracks = index_tracks(recording)
+    front, rear = tracks[FRONT_ID], tracks[REAR_ID]
+    front_media, _ = media_times(front)
+    _, rear_media_end = media_times(rear)
+    _, interior = frame_at(front, fixture.following.time_ns)
+    start, end = interior["sessionNs"], interior["sessionEndNs"]
+    cursor = start + (end - start) // 2
+    media_start, media_end = front_media[interior["frameId"]]
+    media_cursor = media_start + (cursor - start) * (media_end - media_start) // (end - start)
+    require(start < cursor < end and media_start < media_cursor < media_end,
+            "The detach test needs a strict interior cursor in both clocks")
+
+    disconnect = max((gap for gap in front["gaps"] if gap["reason"] == "disconnected"),
+                     key=lambda gap: gap["endNs"] - gap["startNs"])
+    gap_cursor = (disconnect["startNs"] + disconnect["endNs"]) // 2
+    _, previous = frame_at(front, disconnect["startNs"] - 1)
+    _, successor = frame_at(front, disconnect["endNs"])
+    seam = front_media[successor["frameId"]][0]
+    require(frame_at(front, gap_cursor) is None and front_media[previous["frameId"]][1] == seam,
+            "The detach test needs a session gap that collapses to a seam in the media timeline")
+
+    rear_end = max(frame["sessionEndNs"] for _, frame in index_frames(rear) if frame["sessionEndNs"] is not None)
+    require(frame_at(rear, rear_end) is None and frame_at(front, rear_end) is not None,
+            "The rear track must end while the group timeline is still available")
+    return {
+        "interior": {"track": FRONT_ID, "sessionNs": cursor, "beforeFrameId": interior["frameId"],
+                     "mediaNs": media_cursor, "frameId": interior["frameId"], "status": "Paused"},
+        "disconnect": {"track": FRONT_ID, "sessionNs": gap_cursor, "beforeFrameId": None,
+                       "beforeStatus": "Gap", "mediaNs": seam, "frameId": successor["frameId"], "status": "Paused"},
+        "ended": {"track": REAR_ID, "sessionNs": rear_end, "beforeFrameId": None, "beforeStatus": "Track ended",
+                  "mediaNs": rear_media_end, "frameId": None, "status": "Ended"},
+    }
+
+
+def exercise_session_detachment(args, work, fixture, open_editor):
+    witness = args.archive_witness or work / "recording-witness"
+    recording = json.loads((witness / "complete-inspect.json").read_bytes())
+    cases = session_detach_cases(recording, fixture)
+    path = work / "session-detach-witness.json"
+
+    def detach(author):
+        verify_loaded(author, fixture.seed.name, require_objects=False)
+        workspace = show_player(author)
+        workspace.set_sources(True)
+        workspace.enter("##CameraSessionPath", fixture.archive)
+        loaded = workspace.wait("the mapped archive session is loaded", lambda document:
+                                document["cameraPlayer"]["session"]["loaded"]
+                                and all(named_tile(document, track, "archive") for track in (FRONT_ID, REAR_ID)), timeout=30)
+        workspace.set_sources(False)
+        if args.expected_revision:
+            require(loaded["build"]["revision"] == args.expected_revision, f"Unexpected build {loaded['build']}")
+        report = {"build": loaded["build"], "cases": {}}
+        failures = []
+
+        for name, expected in cases.items():
+            def tile(document):
+                return named_tile(document, expected["track"], "archive")
+
+            def at_shared_position(document):
+                current = tile(document)
+                group = document["cameraPlayer"]["session"]
+                return (not group["playing"] and group["cursorNs"] == expected["sessionNs"] and current["followsSession"]
+                        and current["requestedTimeNs"] == expected["sessionNs"]
+                        and current["frameId"] == expected["beforeFrameId"]
+                        and current["visible"] == (expected["beforeFrameId"] is not None)
+                        and ("beforeStatus" not in expected or current["status"] == expected["beforeStatus"]))
+
+            current = tile(workspace.observe())
+            widget = f"Follow session:{current['id']}"
+            if not current["followsSession"]:
+                workspace.click(widget)
+            workspace.enter("##CameraGroupTimeNs", expected["sessionNs"])
+            before = workspace.wait(f"shared {name} cursor before detachment", at_shared_position)
+            report["cases"][name] = {"expected": expected, "before": tile(before)}
+            write_json(path, report)
+            workspace.click(widget)
+            after = workspace.wait(f"the independent {name} cursor", lambda document:
+                                   not tile(document)["followsSession"] and not tile(document)["playing"]
+                                   and tile(document)["status"] in {"Paused", "Ended"}
+                                   and tile(document)["requestedTimeNs"] is not None
+                                   and tile(document)["requestedTimeNs"] == tile(document)["positionNs"])
+            actual = tile(after)
+            group = after["cameraPlayer"]["session"]
+            report["cases"][name].update(after=actual, sharedCursorAfterNs=group["cursorNs"])
+            write_json(path, report)
+            if (actual["requestedTimeNs"] != expected["mediaNs"] or actual["frameId"] != expected["frameId"]
+                    or actual["status"] != expected["status"] or actual["visible"] != (expected["frameId"] is not None)
+                    or group["cursorNs"] != expected["sessionNs"] or group["playing"]):
+                failures.append(f"{name}: expected media time {expected['mediaNs']} ns, frame {expected['frameId']}, "
+                                f"status {expected['status']}; observed {actual['requestedTimeNs']} ns, "
+                                f"frame {actual['frameId']}, status {actual['status']}, group {group}")
+
+        require(not failures, "\n".join(failures))
+        return report
+
+    return open_editor("session-detach", fixture.seed, detach)
+
+
 def exercise(args, probe, work, fixture, profile):
     (work / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="ascii")
     env = {**os.environ, "VK_LAYER_SETTINGS_PATH": str(work), "VK_LOADER_DEBUG": "layer",
@@ -622,6 +731,8 @@ def exercise(args, probe, work, fixture, profile):
 
     if args.session_placement_only or args.viewport_placement_only:
         return exercise_session_placement(args, work, fixture, open_editor)
+    if args.session_detach_only:
+        return exercise_session_detachment(args, work, fixture, open_editor)
 
     def author_project(author):
         verify_loaded(author, fixture.seed.name, require_objects=False)
@@ -723,6 +834,8 @@ def main():
     focused.add_argument("--fixture-only", action="store_true", help="Verify archive bytes and independent frame IDs without Vulkan")
     focused.add_argument("--session-placement-only", action="store_true",
                          help="Check the exact shared session cursor when placing and reopening video")
+    focused.add_argument("--session-detach-only", action="store_true",
+                         help="Check the independent playback position when a camera stops following the session")
     focused.add_argument("--viewport-placement-only", action="store_true",
                          help="Check that a newly placed video panel fits within the docked scene viewport")
     placement = parser.add_mutually_exclusive_group()
@@ -748,9 +861,10 @@ def main():
                             "committedDependencyCount": len(fixture.committed_dependencies),
                             "following": vars(fixture.following), "independent": vars(fixture.independent),
                             "panel": vars(fixture.panel)}}
-    if args.session_placement_only or args.viewport_placement_only:
+    if args.session_detach_only or args.session_placement_only or args.viewport_placement_only:
         probe = args.probe_exe or build_camera_project_probe(args.build_dir, work)
-        lane = "viewportPlacement" if args.viewport_placement_only else "sessionPlacement"
+        lane = "sessionDetach" if args.session_detach_only else (
+            "viewportPlacement" if args.viewport_placement_only else "sessionPlacement")
         evidence[lane] = exercise(args, probe, work, fixture, None)
         evidence["probeExecutable"] = str(probe)
     elif not args.fixture_only:

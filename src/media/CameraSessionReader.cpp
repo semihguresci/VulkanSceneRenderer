@@ -497,10 +497,14 @@ Json availableRanges(const Track& track) {
   return result;
 }
 
-const IndexedFrame* frameAt(const Track& track, std::int64_t time) {
-  const auto candidate = std::ranges::upper_bound(track.intervals, time, {}, [](const IndexedFrame& frame) {
+auto intervalAfter(const Track& track, int64_t time) {
+  return std::ranges::upper_bound(track.intervals, time, {}, [](const IndexedFrame& frame) {
     return frame.range.start;
   });
+}
+
+const IndexedFrame* frameAt(const Track& track, std::int64_t time) {
+  const auto candidate = intervalAfter(track, time);
   if (candidate == track.intervals.begin()) return nullptr;
   const auto& frame = *std::prev(candidate);
   return time < frame.range.end ? &frame : nullptr;
@@ -547,6 +551,16 @@ CameraSessionFrameRef frameRef(const Segment& segment, std::size_t segmentIndex,
           .sourceDecodeHardware = hardware ? std::optional{*hardware} : std::nullopt};
 }
 
+int64_t mapMediaInterval(Bounds session, Bounds media, int64_t time) {
+  if (media.end <= media.start) return media.start;
+  const auto sessionOffset = static_cast<uint64_t>(time) - static_cast<uint64_t>(session.start);
+  const auto sessionDuration = static_cast<uint64_t>(session.end) - static_cast<uint64_t>(session.start);
+  const auto mediaDuration = media.end - media.start;
+  const auto offset = static_cast<long double>(sessionOffset) * mediaDuration / sessionDuration;
+  // Rounding near the end must stay inside the half-open media interval.
+  return offset >= static_cast<long double>(mediaDuration) ? media.end - 1 : media.start + static_cast<int64_t>(offset);
+}
+
 std::unique_ptr<VideoDecoder> openIndexed(const Segment& segment, std::stop_token stop) {
   require(regularFileSize(segment.media) == number(field(segment.metadata, "mediaBytes"), "segment media bytes"),
           "committed segment changed after opening the archive");
@@ -570,6 +584,12 @@ VideoFrame checkedFrame(std::optional<VideoFrame> frame, const Segment& segment,
 }
 
 } // namespace
+
+std::optional<int64_t> CameraSessionFrameRef::mediaTimeAtSession(int64_t sessionNanoseconds) const {
+  if (!sessionNs || !sessionEndNs || !mediaNs || !mediaEndNs ||
+      sessionNanoseconds < *sessionNs || sessionNanoseconds >= *sessionEndNs) return {};
+  return mapMediaInterval({*sessionNs, *sessionEndNs}, {*mediaNs, *mediaEndNs}, sessionNanoseconds);
+}
 
 struct CameraSessionReader::Impl {
   explicit Impl(const fs::path& directory) {
@@ -680,6 +700,28 @@ CameraSessionTimelineSample CameraSessionReader::atMedia(std::size_t trackIndex,
   if (!selected.mediaEndNs || mediaNanoseconds >= *selected.mediaEndNs)
     return {CameraTimelineStatus::Gap, {}, selected.frameIndex};
   return {CameraTimelineStatus::Available, selected};
+}
+
+std::optional<int64_t> CameraSessionReader::mediaTimeForSession(std::size_t trackIndex, int64_t sessionNanoseconds) const {
+  if (trackIndex >= impl_->tracks.size()) return {};
+  const auto& track = impl_->tracks[trackIndex];
+  if (!track.mediaEndNs || track.intervals.empty()) return {};
+  const auto next = intervalAfter(track, sessionNanoseconds);
+  if (next == track.intervals.begin()) return 0;
+  const auto& previous = *std::prev(next);
+  if (sessionNanoseconds < previous.range.end)
+    return frameRef(track.segments[previous.segment], previous.segment, previous.frame).mediaTimeAtSession(sessionNanoseconds);
+  if (next == track.intervals.end()) return track.mediaEndNs;
+
+  const auto before = frameRef(track.segments[previous.segment], previous.segment, previous.frame);
+  const auto after = frameRef(track.segments[next->segment], next->segment, next->frame);
+  // Only adjacent media frames can establish that both clocks are in a gap.
+  if (after.frameIndex - before.frameIndex == 1 && before.mediaEndNs && after.mediaNs &&
+      *before.mediaEndNs < *after.mediaNs) {
+    return mapMediaInterval({previous.range.end, next->range.start},
+                            {*before.mediaEndNs, *after.mediaNs}, sessionNanoseconds);
+  }
+  return after.mediaNs;
 }
 
 VideoFrame CameraSessionReader::decode(std::size_t trackIndex, std::size_t frameIndex,
