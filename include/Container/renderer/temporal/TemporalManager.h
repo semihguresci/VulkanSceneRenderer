@@ -22,6 +22,7 @@ class PipelineManager;
 } // namespace container::gpu
 namespace container::renderer {
 class PreparedGraphicsPipelines;
+struct DrawCommand;
 struct FrameRecordParams;
 enum class RenderPassId : uint8_t;
 class RenderGraphBuilder;
@@ -97,6 +98,18 @@ private:
     AttachmentImage color, depth, identity;
     bool initialized{false};
   };
+  struct SceneColorFloorPlan {
+    std::uintptr_t drawList{};
+    // Keep an old filtered list alive across cache replacement so its address
+    // cannot be reused by the next frame's draw list.
+    std::shared_ptr<const std::vector<DrawCommand>> retainedDraws;
+    uint64_t assetId{}, geometryRevision{}, metadataRevision{};
+    glm::vec3 color{};
+    float opacity{}, lineWidth{};
+    bool depthTest{};
+
+    bool operator==(const SceneColorFloorPlan &) const = default;
+  };
   struct Input {
     FrameResources frame{};
     std::array<VkDescriptorSet, 2> resolve{};
@@ -152,8 +165,8 @@ private:
   bool historySceneLinear_{false};
   bool recordedDisplayOverlays_{false};
   bool historyDisplayOverlays_{false};
-  bool recordedSceneColorFloorPlan_{false};
-  bool historySceneColorFloorPlan_{false};
+  std::optional<SceneColorFloorPlan> recordedSceneColorFloorPlan_;
+  std::optional<SceneColorFloorPlan> historySceneColorFloorPlan_;
 };
 
 void registerTemporalPasses(RenderGraphBuilder& graph, RenderPassId predecessor,
