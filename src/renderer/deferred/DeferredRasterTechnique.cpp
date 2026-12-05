@@ -1901,10 +1901,11 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
            canRecordReflections(p) && !capturesRawScreenReflectionDiagnostic(p) &&
            !usesMultisampleOit(p);
   };
-  const auto deferBimDisplayOverlays = [canRecordReflections](const FrameRecordParams& p) {
+  const auto deferBimDisplayOverlays = [canRecordReflections, deferred](const FrameRecordParams& p) {
     // Reflection diagnostics replace scene RGB, so viewport overlays also
     // need to be recorded afterward in diagnostic modes.
-    return canRecordReflections(p) && !usesMultisampleOit(p) && hasDeferredRasterBimDisplayOverlays(p);
+    return canRecordReflections(p) && !usesMultisampleOit(p) &&
+        deferred->lightingPassRecorder(p).hasBimDisplayOverlays(p);
   };
   const auto recordVolume = [deferred](VkCommandBuffer cmd, const FrameRecordParams &p) {
     if (p.services.openVdbVolumeRenderer) {

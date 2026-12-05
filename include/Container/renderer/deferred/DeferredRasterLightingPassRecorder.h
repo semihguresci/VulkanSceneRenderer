@@ -33,14 +33,14 @@ struct DeferredRasterLightingPassServices {
   bool tileCullPassActive{false};
 };
 
-[[nodiscard]] bool hasDeferredRasterBimDisplayOverlays(const FrameRecordParams &p);
-
 enum class DeferredLightingPhase { Combined, Opaque, Transparency };
 
 class DeferredRasterLightingPassRecorder {
 public:
   explicit DeferredRasterLightingPassRecorder(
       DeferredRasterLightingPassServices services);
+
+  [[nodiscard]] bool hasBimDisplayOverlays(const FrameRecordParams &p) const;
 
   void record(VkCommandBuffer cmd, const FrameRecordParams &p,
               VkDescriptorSet sceneSet,

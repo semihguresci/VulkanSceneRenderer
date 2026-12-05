@@ -409,10 +409,9 @@ void recordWireframeOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,
     (void)recordDeferredDebugOverlayWireframeOverlayCommands(cmd, inputs);
 }
 
-bool needsPostReflectionTechnicalLines(const FrameRecordParams &p) {
-  const auto &style = p.bim.technicalElevation;
-  return !p.screenshot.sceneLinear && style.enabled && style.depthTestLines &&
-      screenReflectionDebugView(p.debug.screenReflections) != 0u;
+bool usesPostReflectionWireframe(const FrameRecordParams &p) {
+  return !p.screenshot.sceneLinear &&
+      screenReflectionDebugView(p.debug.screenReflections) != 0u && !presentsBimTechnicalLines(p);
 }
 
 BimLightingOverlayPipelineHandles
@@ -551,10 +550,16 @@ void transitionBimDisplayAttachments(VkCommandBuffer cmd, VkImage color,
 
 } // namespace
 
-bool hasDeferredRasterBimDisplayOverlays(const FrameRecordParams &p) {
-  if ((!hasBimRasterDisplayOverlays(p) && !needsPostReflectionTechnicalLines(p)) ||
-      deferredRasterPipelineLayout(p, DeferredRasterPipelineLayoutId::Wireframe) == VK_NULL_HANDLE)
+bool DeferredRasterLightingPassRecorder::hasBimDisplayOverlays(const FrameRecordParams &p) const {
+  if (deferredRasterPipelineLayout(p, DeferredRasterPipelineLayoutId::Wireframe) == VK_NULL_HANDLE)
     return false;
+  if (!hasBimRasterDisplayOverlays(p)) {
+    if (!usesPostReflectionWireframe(p) || !services_.debugOverlay)
+      return false;
+    const auto lightingState = buildDeferredLightingFrameState(deferredLightingFrameInputs(p, services_));
+    if (buildDeferredDebugOverlayPlan(deferredDebugOverlayInputs(p, lightingState)).wireframeOverlaySourceCount == 0)
+      return false;
+  }
   const auto *lighting = deferredRasterRenderPass(p, DeferredRasterFramebufferId::Lighting);
   const auto *color = deferredRasterImageBinding(p, DeferredRasterImageId::SceneColor);
   const auto *depth = deferredRasterImageBinding(p, DeferredRasterImageId::DepthStencil);
@@ -786,11 +791,10 @@ void DeferredRasterLightingPassRecorder::record(
   if (oitActive && transparentOitEnabled)
     bimOverlays.nativeOitSet = deferredRasterDescriptorSet(p, DeferredRasterDescriptorSetId::Oit);
   recordRasterEditorDiagnostics(cmd, p, debugOverlayRecordInputs, bimOverlays.nativeOitSet);
-  // SSR diagnostics replace scene color. Move technical contours into the
-  // post-reflection scope while retaining the resolved opaque depth test.
-  const bool deferTechnicalLines = deferBimDisplayOverlays &&
-      lightingState.bimTechnicalElevationEnabled && needsPostReflectionTechnicalLines(p);
-  if (lightingState.wireframeOverlayMode && !deferTechnicalLines && !presentsBimTechnicalLines(p))
+  // SSR diagnostics replace scene color. Draw wireframe overlays in the
+  // post-reflection scope, where depth testing uses the resolved opaque depth.
+  const bool deferWireframe = deferBimDisplayOverlays && usesPostReflectionWireframe(p);
+  if (lightingState.wireframeOverlayMode && !deferWireframe && !presentsBimTechnicalLines(p))
     recordWireframeOverlay(cmd, p, debugOverlayRecordInputs,
                            wireframeSettings.depthTest, bimOverlays.nativeOitSet);
 
@@ -802,7 +806,7 @@ void DeferredRasterLightingPassRecorder::record(
 
 void DeferredRasterLightingPassRecorder::recordBimDisplayOverlays(
     VkCommandBuffer cmd, const FrameRecordParams &p, bool oitActive) const {
-  if (!hasDeferredRasterBimDisplayOverlays(p))
+  if (!hasBimDisplayOverlays(p))
     return;
 
   const auto *lighting = deferredRasterRenderPass(p, DeferredRasterFramebufferId::Lighting);
@@ -853,9 +857,9 @@ void DeferredRasterLightingPassRecorder::recordBimDisplayOverlays(
   auto overlays = bimRasterOverlayInputs(p, services_);
   if (oitActive)
     overlays.nativeOitSet = deferredRasterDescriptorSet(p, DeferredRasterDescriptorSetId::Oit);
-  if (needsPostReflectionTechnicalLines(p)) {
+  if (usesPostReflectionWireframe(p)) {
     const auto lightingState = buildDeferredLightingFrameState(deferredLightingFrameInputs(p, services_));
-    if (lightingState.bimTechnicalElevationEnabled) {
+    if (lightingState.wireframeOverlayMode) {
       const auto plan = buildDeferredDebugOverlayPlan(deferredDebugOverlayInputs(p, lightingState));
       const auto inputs = deferredDebugOverlayRecordInputs(p, services_, plan, lightingState);
       recordWireframeOverlay(cmd, p, inputs, lightingState.wireframeSettings.depthTest, overlays.nativeOitSet);
