@@ -1548,6 +1548,17 @@ TEST(IfcFaceBasedSurface, OpenSetsRetainHoleWindingAndMappedPlacement) {
     const auto secondSet = step.add("IFCCONNECTEDFACESET((" + reversed + "))");
     auto item = step.add("IFCFACEBASEDSURFACEMODEL((" + firstSet + "," +
                          secondSet + "))");
+    const auto styleItem = [&](const std::string &ref, const char *rgb) {
+      const auto color = step.add(std::string("IFCCOLOURRGB($,") + rgb + ")");
+      const auto shading = step.add("IFCSURFACESTYLESHADING(" + color + ",0.)");
+      const auto style = step.add("IFCSURFACESTYLE($,.BOTH.,(" + shading + "))");
+      step.add("IFCSTYLEDITEM(" + ref + ",(" + style + "),$)");
+    };
+    styleItem(item, "1.,0.,0.");
+    if (!mapped)
+      styleItem(firstSet, "0.,1.,0.");
+    styleItem(secondSet, "0.,1.,0.");
+    styleItem(reversed, "0.,0.,1.");
     if (mapped) {
       const auto originPoint = step.point({0, 0, 0});
       const auto origin = step.add("IFCAXIS2PLACEMENT3D(" + originPoint + ",$,$)");
@@ -1567,6 +1578,7 @@ TEST(IfcFaceBasedSurface, OpenSetsRetainHoleWindingAndMappedPlacement) {
         step.definitions, item,
         mapped ? "'Body','MappedRepresentation'" : "'Body','SurfaceModel'"));
     complete(model);
+    ASSERT_EQ(model.elements.size(), 2u);
 
     const double lowerHeight = mapped ? 4. : 1.;
     const double upperHeight = mapped ? 8. : 3.;
@@ -1593,6 +1605,8 @@ TEST(IfcFaceBasedSurface, OpenSetsRetainHoleWindingAndMappedPlacement) {
         const auto &[a, b, c] = points;
         const double signedArea = glm::cross(b - a, c - a).y / 2.;
         if (std::abs(a.y - lowerHeight) < 1e-5) {
+          const auto expectedColor = mapped ? glm::vec3(1, 0, 0) : glm::vec3(0, 1, 0);
+          EXPECT_LT(glm::length(glm::vec3(element.color) - expectedColor), 1e-5);
           EXPECT_NEAR(b.y, lowerHeight, 1e-5);
           EXPECT_NEAR(c.y, lowerHeight, 1e-5);
           EXPECT_GT(signedArea, 0.);
@@ -1601,6 +1615,7 @@ TEST(IfcFaceBasedSurface, OpenSetsRetainHoleWindingAndMappedPlacement) {
                       glm::cross(c - b, holeProbe - b).y < 0. ||
                       glm::cross(a - c, holeProbe - c).y < 0.);
         } else {
+          EXPECT_LT(glm::length(glm::vec3(element.color) - glm::vec3(0, 0, 1)), 1e-5);
           EXPECT_NEAR(a.y, upperHeight, 1e-5);
           EXPECT_NEAR(b.y, upperHeight, 1e-5);
           EXPECT_NEAR(c.y, upperHeight, 1e-5);
@@ -1641,6 +1656,102 @@ TEST(IfcFaceBasedSurface, NonplanarFaceReportsItsSourceWithoutEmittingGeometry) 
   EXPECT_EQ(diagnostic.productId, 900003u);
   EXPECT_EQ(diagnostic.productGuid, "brep-profile");
   EXPECT_NE(diagnostic.reason.find("Face " + face), std::string::npos);
+}
+
+TEST(IfcFaceBasedSurface, DrawableSurfacesStaySeparateFromOpeningSolids) {
+  enum class Cutter { Solid, SolidWithSurface, ClosedSurface };
+  for (const auto cutter : {Cutter::Solid, Cutter::SolidWithSurface,
+                            Cutter::ClosedSurface}) {
+    SCOPED_TRACE(static_cast<int>(cutter));
+    StepBuilder step;
+    const auto direction = step.add("IFCDIRECTION((0.,0.,1.))");
+    const auto hostProfile = step.add("IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,4.)");
+    const auto host = step.add("IFCEXTRUDEDAREASOLID(" + hostProfile +
+                               ",$," + direction + ",4.)");
+    const auto hostFace = surfaceFace(step, {{5, 0, 5}, {9, 0, 5}, {5, 2, 5}});
+    const auto connected = step.add("IFCCONNECTEDFACESET((" + hostFace + "))");
+    const auto surfaceRepresentation = [&](const std::string &faceSet) {
+      const auto item = step.add("IFCFACEBASEDSURFACEMODEL((" + faceSet + "))");
+      return step.add("IFCSHAPEREPRESENTATION($,'Clearance','SurfaceModel',(" +
+                      item + "))");
+    };
+    const auto hostSurface = surfaceRepresentation(connected);
+
+    std::vector<std::string> openingRepresentations;
+    if (cutter == Cutter::ClosedSurface) {
+      // Watertight mesh topology does not make an IFC surface item a solid.
+      const auto shell = step.prism({{{-1, -1}, {1, -1}, {1, 1}, {-1, 1}}},
+                                    {0, 0, -1}, 6, false);
+      openingRepresentations.push_back(surfaceRepresentation(shell));
+    } else {
+      const auto origin = step.point({0, 0, -1});
+      const auto axis = step.add("IFCAXIS2PLACEMENT3D(" + origin + ",$,$)");
+      const auto profile = step.add("IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.)");
+      const auto solid = step.add("IFCEXTRUDEDAREASOLID(" + profile + "," +
+                                  axis + "," + direction + ",6.)");
+      openingRepresentations.push_back(step.add(
+          "IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(" + solid + "))"));
+      if (cutter == Cutter::SolidWithSurface) {
+        const auto face = surfaceFace(step, {{0, 0, 6}, {2, 0, 6}, {0, 2, 6}});
+        const auto set = step.add("IFCCONNECTEDFACESET((" + face + "))");
+        openingRepresentations.push_back(surfaceRepresentation(set));
+      }
+    }
+    const auto openingShape = step.add("IFCPRODUCTDEFINITIONSHAPE($,$,(" +
+                                       step.refs(openingRepresentations) + "))");
+    const auto opening = step.add("IFCOPENINGELEMENT('opening',$,$,$,$,$," +
+                                  openingShape + ",$)");
+    step.add("IFCRELVOIDSELEMENT('void',$,$,$,#900003," + opening + ")");
+    auto source = fixture(step.definitions, host, "'Body','SweptSolid'");
+    const std::string hostShape = "#900002=IFCPRODUCTDEFINITIONSHAPE($,$,(#900001";
+    const auto hostShapeStart = source.find(hostShape);
+    ASSERT_NE(hostShapeStart, std::string::npos);
+    source.insert(hostShapeStart + hostShape.size(), "," + hostSurface);
+
+    const auto model = LoadFromStep(source);
+    if (cutter == Cutter::ClosedSurface) {
+      EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Partial);
+      ASSERT_EQ(model.importReport.diagnostics.size(), 1u);
+      const auto &diagnostic = model.importReport.diagnostics.front();
+      EXPECT_EQ(diagnostic.productId, 900003u);
+      EXPECT_NE(diagnostic.reason.find("Opening subtraction is unsupported"),
+                std::string::npos);
+    } else {
+      complete(model);
+    }
+    ASSERT_EQ(model.elements.size(), 2u);
+
+    double solidVolume = 0., surfaceArea = 0.;
+    for (const auto &element : model.elements) {
+      EXPECT_EQ(element.guid, "brep-profile");
+      const auto mesh = std::ranges::find_if(model.meshRanges, [&](const auto &range) {
+        return range.meshId == element.meshId;
+      });
+      ASSERT_NE(mesh, model.meshRanges.end());
+      const size_t end = size_t(mesh->firstIndex) + mesh->indexCount;
+      for (size_t i = mesh->firstIndex; i < end; i += 3) {
+        std::array<glm::dvec3, 3> points;
+        for (size_t corner = 0; corner < points.size(); ++corner) {
+          const auto p = model.vertices.at(model.indices.at(i + corner)).position;
+          points[corner] = glm::dvec3(glm::dmat4(element.transform) * glm::dvec4(p, 1));
+        }
+        const auto &[a, b, c] = points;
+        if (std::abs(a.y - 5.) < 1e-5) {
+          EXPECT_NEAR(b.y, 5., 1e-5);
+          EXPECT_NEAR(c.y, 5., 1e-5);
+          surfaceArea += glm::length(glm::cross(b - a, c - a)) / 2.;
+        } else {
+          for (const auto &point : points) {
+            EXPECT_GE(point.y, -1e-5);
+            EXPECT_LE(point.y, 4. + 1e-5);
+          }
+          solidVolume += glm::dot(a, glm::cross(b, c)) / 6.;
+        }
+      }
+    }
+    EXPECT_NEAR(solidVolume, cutter == Cutter::ClosedSurface ? 64. : 48., 1e-5);
+    EXPECT_NEAR(surfaceArea, 4., 1e-5);
+  }
 }
 
 struct CurvedBuilder : StepBuilder {

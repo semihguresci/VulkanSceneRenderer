@@ -59,6 +59,7 @@ struct MeshGroup {
   glm::vec4 color{0.8f, 0.82f, 0.86f, 1.0f};
   dotbim::GeometryKind geometryKind{dotbim::GeometryKind::Mesh};
   bool hasAuthoredCurveWidth{};
+  bool surfaceOnly{};
 };
 
 struct BoxSolid {
@@ -5849,10 +5850,13 @@ private:
     }
     std::vector<MeshGroup> result;
     std::unordered_map<uint32_t, uint32_t> sourceVertexMap;
-    for (const auto &[_, group] : groups)
+    for (const auto &[_, group] : groups) {
       if (auto mesh = appendTriangleMesh(group.triangles, group.color, std::nullopt,
-                                         &sourceVertexMap))
+                                         &sourceVertexMap)) {
+        mesh->surfaceOnly = faceBased;
         result.push_back(*mesh);
+      }
+    }
     return result;
   }
 
@@ -6941,6 +6945,9 @@ private:
       if (groups == groupsByItem_.end())
         return fail("Unsupported or invalid solid operand " + item->type +
                     " #" + std::to_string(ref));
+      if (groups->second.front().surfaceOnly)
+        return fail("Surface model cannot be used as a solid operand #" +
+                    std::to_string(ref));
       auto result = solidFromGroups(groups->second);
       if (!result)
         return fail(
@@ -8133,6 +8140,15 @@ private:
       revision_->productFromDrawable.push_back(productFromDrawable);
   }
 
+  static bool canUseAsSolid(const MeshGroup &group) {
+    return group.geometryKind == dotbim::GeometryKind::Mesh && !group.surfaceOnly;
+  }
+
+  bool canUseAsSolid(const GeometryInstance &instance) const {
+    return !instance.contextualGroup &&
+           canUseAsSolid(groupsByItem_.at(instance.geometryId).front());
+  }
+
   std::optional<glm::mat4> preciseOpeningPlacement(const Entity &host, const Entity &opening) {
     const auto productPlacement = [&](const Entity &product) -> std::optional<glm::dmat4> {
       const auto reference = firstRef(product, 5);
@@ -8182,9 +8198,7 @@ private:
       collectGeometryInstances(*openingRepresentationRef, glm::mat4(1.0f),
                                openingInstances);
       std::erase_if(openingInstances, [&](const auto &instance) {
-        return instance.contextualGroup ||
-               groupsByItem_.at(instance.geometryId).front().geometryKind !=
-                   dotbim::GeometryKind::Mesh;
+        return !canUseAsSolid(instance);
       });
       if (openingInstances.size() != 1u) {
         return false;
@@ -8283,9 +8297,7 @@ private:
       const size_t warningStart = model_.importReport.diagnostics.size();
       collectGeometryInstances(*rep, glm::mat4(1), openingInstances, &product);
       std::erase_if(openingInstances, [&](const auto &instance) {
-        return instance.contextualGroup ||
-               groupsByItem_.at(instance.geometryId).front().geometryKind !=
-                   dotbim::GeometryKind::Mesh;
+        return !canUseAsSolid(instance);
       });
       if (openingInstances.empty() ||
           model_.importReport.diagnostics.size() != warningStart)
@@ -8399,9 +8411,7 @@ private:
       const size_t elementStart = model_.elements.size();
       auto solidInstances = instances;
       std::erase_if(solidInstances, [&](const auto &instance) {
-        return instance.contextualGroup ||
-               groupsByItem_.at(instance.geometryId).front().geometryKind !=
-                   dotbim::GeometryKind::Mesh;
+        return !canUseAsSolid(instance);
       });
       const bool voided =
           appendVoidedProductElement(*product, placement, solidInstances,
@@ -8419,8 +8429,7 @@ private:
                                       groupsByItem_.at(instance.geometryId));
         const uint32_t surfaceOccurrence = groups.size() > 1 ? nextSurfaceOccurrenceId_++ : 0;
         for (const auto &group : groups) {
-          if (voided && !instance.contextualGroup &&
-              group.geometryKind == dotbim::GeometryKind::Mesh)
+          if (voided && !instance.contextualGroup && canUseAsSolid(group))
             continue;
           container::geometry::dotbim::Element element{};
           element.meshId = group.meshId;
@@ -8524,7 +8533,10 @@ private:
 
     std::vector<GeometryInstance> instances;
     collectGeometryInstances(*aperture, glm::mat4(1.0f), instances);
-    if (instances.size() != 1 || instances.front().contextualGroup)
+    std::erase_if(instances, [&](const auto &instance) {
+      return !canUseAsSolid(instance);
+    });
+    if (instances.size() != 1)
       return std::nullopt;
     const auto &instance = instances.front();
     const auto rendererFromCutter = rendererFromOpening * glm::dmat4(instance.transform);
