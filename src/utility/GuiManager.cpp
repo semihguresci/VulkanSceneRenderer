@@ -3960,7 +3960,12 @@ void GuiManager::drawBimSpatialHierarchy(const BimInspectionState &inspection,
                  ImVec2(0, 340))) {
     ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 2.0f);
     ImGui::TableSetupColumn("IFC type", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-    ImGui::TableSetupColumn("Focus", ImGuiTableColumnFlags_WidthFixed);
+    const auto &style = ImGui::GetStyle();
+    const float focusWidth = ImGui::CalcTextSize("Focus").x +
+                             2.0f * (style.FramePadding.x + style.CellPadding.x);
+    ImGui::TableSetupColumn(
+        "Focus", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize,
+        focusWidth);
     ImGui::TableSetupScrollFreeze(0, 1);
     ImGui::TableHeadersRow();
 
@@ -4008,6 +4013,8 @@ void GuiManager::drawBimSpatialHierarchy(const BimInspectionState &inspection,
         if (i == revealRow) ImGui::SetScrollHereY(0.5f);
         if (ImGui::BeginItemTooltip()) {
           ImGui::TextUnformatted(label.c_str());
+          if (!node.type.empty())
+            DrawSingleLineBimText(node.type);
           if (!node.sourceId.empty() && !node.sourceGroup)
             DrawSingleLineBimText(BimDisplayedSourceId(node.sourceId));
           if (!node.type.empty() && node.objectIndex == BimSpatialHierarchy::kInvalid)
