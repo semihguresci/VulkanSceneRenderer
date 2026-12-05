@@ -932,8 +932,9 @@ an IFC element, and positioning a cut. **Restore viewpoint** reapplies the
 projection, selected element, clipping, and BIM review settings. **Export
 current BCF** and **Export selected BCF** write a BCF 3.0 `.bcfv` plus a
 `.bcfv.container.xml` companion. Keep both files together to retain floor-plan
-style, cap and hatching settings, layer choices, and the BIM source fingerprint
-when reopening in this editor. A standard `.bcfv` on its own restores camera,
+style, service-route visibility and projection, cap and hatching settings,
+layer choices, and the BIM source fingerprint when reopening in this editor.
+A standard `.bcfv` on its own restores camera,
 selection, component visibility, and the represented cut.
 
 For keyboard review, press **Ctrl+Shift+V**, enter a `.bcfv` path, and press
@@ -1015,6 +1016,8 @@ elevation. Choose **BIM Elevation View → Front** or a side view to review slop
 and compare the routing heights. **Projected plan** flattens the same routes
 onto the model ground plane. Use **Plumbing routes (cyan)** and **Electrical
 routes (amber)** to show each discipline independently.
+Captured viewpoints and native review projects retain the overlay toggle,
+elevation mode, and both discipline toggles.
 
 In Forward and Deferred raster, the service overlay draws over the model in
 **Lit** and in Overview’s **Lit** tile. The reference renderers show it in

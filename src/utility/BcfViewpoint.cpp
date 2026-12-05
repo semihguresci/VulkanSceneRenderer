@@ -542,6 +542,17 @@ void writePresentation(std::ostringstream& stream,
   writeAttribute(stream, "LineWidth", plan.lineWidth);
   stream << "/>\n";
 
+  if (presentation.serviceRoutes) {
+    const auto& routes = *presentation.serviceRoutes;
+    stream << "      <ServiceRoutes";
+    writeAttribute(stream, "Enabled", routes.enabled);
+    writeAttribute(stream, "Plumbing", routes.plumbing);
+    writeAttribute(stream, "Electrical", routes.electrical);
+    writeAttribute(stream, "Projection",
+                   container::renderer::bimServiceRouteProjectionName(routes.projection));
+    stream << "/>\n";
+  }
+
   const auto& cap = presentation.clipCapHatching;
   stream << "      <ClipCapHatching";
   writeAttribute(stream, "CapPreview", cap.capPreview);
@@ -1149,7 +1160,7 @@ glm::vec3 readVectorAttributes(std::string_view tag, std::string_view name,
           floatAttribute(tag, prefix + "Z", fallback.z)};
 }
 
-ViewpointPresentationState readPresentation(std::string_view xml) {
+std::optional<ViewpointPresentationState> readPresentation(std::string_view xml) {
   ViewpointPresentationState presentation;
   if (const auto tag = openTag(xml, "SectionPlane")) {
     auto& section = presentation.sectionPlane;
@@ -1180,6 +1191,21 @@ ViewpointPresentationState readPresentation(std::string_view xml) {
     plan.color = readVectorAttributes(*tag, "Color", plan.color);
     plan.opacity = floatAttribute(*tag, "Opacity", plan.opacity);
     plan.lineWidth = floatAttribute(*tag, "LineWidth", plan.lineWidth);
+  }
+  if (const auto tag = openTag(xml, "ServiceRoutes")) {
+    container::renderer::BimServiceRouteOverlaySettings routes;
+    const auto projection = stringAttribute(*tag, "Projection");
+    if (projection == "source-elevation") {
+      routes.projection = container::renderer::BimServiceRouteProjection::SourceElevation;
+    } else if (projection == "projected-plan") {
+      routes.projection = container::renderer::BimServiceRouteProjection::ProjectedPlan;
+    } else {
+      return std::nullopt;
+    }
+    routes.enabled = boolAttribute(*tag, "Enabled", routes.enabled);
+    routes.plumbing = boolAttribute(*tag, "Plumbing", routes.plumbing);
+    routes.electrical = boolAttribute(*tag, "Electrical", routes.electrical);
+    presentation.serviceRoutes = routes;
   }
   if (const auto tag = openTag(xml, "ClipCapHatching")) {
     auto& cap = presentation.clipCapHatching;
@@ -1365,8 +1391,10 @@ bool readNativeSnapshot(std::string_view body, std::string_view metadataTag,
     if (result.ec != std::errc{} || result.ptr != end) return false;
     snapshot.bimModelSourceFingerprints.push_back({std::move(hash), byteSize});
   }
-  if (const auto presentation = tagBody(body, "ViewpointPresentation"))
+  if (const auto presentation = tagBody(body, "ViewpointPresentation")) {
     snapshot.presentation = readPresentation(*presentation);
+    if (!snapshot.presentation) return false;
+  }
   if (const auto tag = openTag(body, "BimFilter")) readFilter(*tag, snapshot.bimFilter);
   if (const auto tag = openTag(body, "PhaseTimeline")) readPhaseTimeline(*tag, snapshot.phaseTimeline);
   return true;

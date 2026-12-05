@@ -164,7 +164,7 @@ def front_pixel(point):
     return [math.floor(WIDTH / 2 + x * WIDTH / 8), math.floor(HEIGHT / 2 + (2. - y) * HEIGHT / 6)]
 
 
-def write_sequence(path, *, full):
+def write_sequence(path, *, full, viewpoint_only=False):
     off, both = routes(enabled=False), routes()
     plumbing, electrical = routes(electrical=False), routes(plumbing=False)
     plan_off = {**FLOOR_PLAN, "enabled": False}
@@ -193,6 +193,19 @@ def write_sequence(path, *, full):
             ("source-pick", dict(bimServiceRoutes=both, bimFloorPlan=plan_off)),
             ("projected-pick", dict(bimServiceRoutes={**electrical, "projection": PROJECTED})),
             ("mesh-pick", dict(bimServiceRoutes=both)),
+            ("viewpoint-changed", dict(bimServiceRoutes=routes(plumbing=False, projection=PROJECTED))),
+            ("viewpoint-disabled", dict(bimServiceRoutes=routes(enabled=False, plumbing=False, projection=PROJECTED))),
+            ("viewpoint-restored", dict(bimViewpoint=dict(action="restore"))),
+        ])
+    if viewpoint_only:
+        names = {"off", "plumbing", "viewpoint-changed", "viewpoint-disabled", "viewpoint-restored"}
+        stages = [(name, fields) for name, fields in stages if name in names]
+        saved_viewpoint = str(path.with_name("service-route-viewpoint.bcfv"))
+        stages.extend([
+            ("viewpoint-bcf-changed", dict(bimServiceRoutes=routes(plumbing=False, projection=PROJECTED))),
+            ("viewpoint-imported", dict(bimViewpoint=dict(action="import", path=saved_viewpoint))),
+            ("viewpoint-import-override", dict(bimViewpoint=dict(action="import", path=saved_viewpoint),
+                                               bimServiceRoutes=routes(plumbing=False, projection=PROJECTED))),
         ])
     picks = {"source-pick": front_pixel(point_on_segment(CABLE, .45)),
              "projected-pick": front_pixel((point_on_segment(CABLE, .75)[0], 0., 0.)),
@@ -201,6 +214,10 @@ def write_sequence(path, *, full):
     for index, (name, settings) in enumerate(stages):
         frame = 1 + index * 5
         events.append(dict(frame=frame, **settings))
+        if full and name == "plumbing":
+            events.append(dict(frame=frame + 2, bimViewpoint=dict(action="capture")))
+            if viewpoint_only:
+                events.append(dict(frame=frame + 3, bimViewpoint=dict(action="export", path=saved_viewpoint)))
         if name in picks:
             events.append(dict(frame=frame + 2, viewportPointer=dict(action="select", pixel=picks[name])))
         samples[name] = frame + 4
@@ -309,12 +326,16 @@ def check_stroke(name, mask, matrix, segment, *, present=True, stations=(0., .18
     return measured
 
 
-def check_capture_set(captures, *, full):
+def check_capture_set(captures, *, full, viewpoint_only=False):
     import numpy as np
 
     before, matrix, _ = captures["off"]
     for name, (_, other, _) in captures.items():
-        require(np.array_equal(matrix, other), f"{name}: the calibrated camera changed")
+        if name in ("viewpoint-restored", "viewpoint-bcf-changed", "viewpoint-imported", "viewpoint-import-override"):
+            # Restoring an authored glTF camera reconstructs it as the editable viewport camera.
+            np.testing.assert_allclose(other, matrix, atol=1e-6, rtol=0., err_msg=f"{name}: the calibrated camera changed")
+        else:
+            require(np.array_equal(matrix, other), f"{name}: the calibrated camera changed")
 
     def check_state(name, settings):
         state = captures[name][2]["serviceRoutes"]
@@ -326,6 +347,38 @@ def check_capture_set(captures, *, full):
     def masks(name, baseline="off"):
         return tuple(stroke_mask(captures[baseline][0], captures[name][0], discipline)
                      for discipline in ("plumbing", "electrical"))
+
+    def flattened(points):
+        return tuple((x, 0., z) for x, _, z in points)
+
+    def check_restored_viewpoint(name):
+        restored = check_state(name, routes(electrical=False))
+        require((restored["plumbingSegments"], restored["electricalSegments"]) == (2, 0),
+                f"{name}: wrong restored route draws: {restored}")
+        restored_pipe, restored_cable = masks(name)
+        require(not restored_cable.any(), f"{name}: the plumbing-only viewpoint drew the electrical route")
+        check_stroke(f"{name} projected water", restored_pipe, matrix, flattened(WATER), present=False)
+        return {"water": check_stroke(f"{name} water", restored_pipe, matrix, WATER),
+                "upper": check_stroke(f"{name} upper route", restored_pipe, matrix, UPPER)}
+
+    def check_viewpoint():
+        captured = check_state("plumbing", routes(electrical=False))
+        changed = check_state("viewpoint-changed", routes(plumbing=False, projection=PROJECTED))
+        disabled = check_state("viewpoint-disabled", routes(enabled=False, plumbing=False, projection=PROJECTED))
+        require((captured["plumbingSegments"], captured["electricalSegments"]) == (2, 0)
+                and (changed["plumbingSegments"], changed["electricalSegments"]) == (0, 1)
+                and (disabled["plumbingSegments"], disabled["electricalSegments"]) == (0, 0),
+                f"Wrong route draws before viewpoint restore: {captured}, {changed}, {disabled}")
+        return check_restored_viewpoint("viewpoint-restored")
+
+    if viewpoint_only:
+        restored = check_viewpoint()
+        changed = check_state("viewpoint-bcf-changed", routes(plumbing=False, projection=PROJECTED))
+        overridden = check_state("viewpoint-import-override", routes(plumbing=False, projection=PROJECTED))
+        require((changed["plumbingSegments"], changed["electricalSegments"]) == (0, 1)
+                and (overridden["plumbingSegments"], overridden["electricalSegments"]) == (0, 1),
+                f"The explicit projected electrical settings did not apply: {changed}, {overridden}")
+        return {"restoredViewpoint": restored, "importedViewpoint": check_restored_viewpoint("viewpoint-imported")}
 
     off = check_state("off", routes(enabled=False))
     both = check_state("both", routes())
@@ -351,9 +404,6 @@ def check_capture_set(captures, *, full):
             "A route was invented for the represented mesh without an authored axis")
     if not full:
         return report
-
-    def flattened(points):
-        return tuple((x, 0., z) for x, _, z in points)
 
     check_state("projected-plumbing", routes(electrical=False, projection=PROJECTED))
     check_state("projected-electrical", routes(plumbing=False, projection=PROJECTED))
@@ -397,6 +447,8 @@ def check_capture_set(captures, *, full):
         picked[name] = selected
     require(picked["source-pick"] == picked["projected-pick"], "Projection changed the selected route identity")
     report["pickedOccurrences"] = picked
+
+    report["restoredViewpoint"] = check_viewpoint()
     return report
 
 
@@ -453,14 +505,15 @@ def check_overview(captures):
 
 
 def run_lane(renderer, output, model, camera, technique, side, report, *, layer_dir, generate_only, cache_dir,
-             overview=False):
+             overview=False, viewpoint_only=False):
     reference = technique in ("path-tracing", "ray-tracing")
     full = not side and not reference
     name = "overview-front" if overview else technique + ("-right" if side else "-front")
     lane = output / name
     lane.mkdir()
     sequence, target, log = lane / "events.json", lane / "routes.png", lane / "renderer.log"
-    samples = write_overview_sequence(sequence) if overview else write_sequence(sequence, full=full)
+    samples = (write_overview_sequence(sequence) if overview else
+               write_sequence(sequence, full=full, viewpoint_only=viewpoint_only))
     command = [str(renderer), "--model", str(camera), "--gltf-camera-node", "2" if side else "1",
                "--bim-model", str(model), "--import-scale", "1", "--hidden", "--validation",
                "--width", str(WIDTH), "--height", str(HEIGHT), "--msaa", "1", "--no-taa", "--no-bloom", "--no-ddgi",
@@ -499,7 +552,7 @@ def run_lane(renderer, output, model, camera, technique, side, report, *, layer_
     else:
         captures = {label: read_capture(sample_path(target, frame, max(samples.values())), model, technique, side)
                     for label, frame in samples.items()}
-        record["measurements"] = check_capture_set(captures, full=full)
+        record["measurements"] = check_capture_set(captures, full=full, viewpoint_only=viewpoint_only)
         print(f"{name}: authored elevations, slope, discipline controls, and represented mesh verified", flush=True)
 
 
@@ -513,6 +566,7 @@ def main():
     focused = parser.add_mutually_exclusive_group()
     focused.add_argument("--reference-only", choices=("path-tracing", "ray-tracing"))
     focused.add_argument("--overview-only", action="store_true", help="Run the live two-engine Overview lane")
+    focused.add_argument("--viewpoint-only", action="store_true", help="Run only the Forward BIM viewpoint restore cases")
     parser.add_argument("--native-ray-cache-dir", type=Path)
     args = parser.parse_args()
     if not args.generate_only and os.environ.get(OPT_IN) != "1":
@@ -530,7 +584,7 @@ def main():
     report = dict(passed=False, generatedOnly=args.generate_only, lanes={})
     if not args.generate_only:
         report["rendererSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
-    lanes = ((args.reference_only, False),) if args.reference_only else (
+    lanes = ((args.reference_only or "forward-raster", False),) if args.reference_only or args.viewpoint_only else (
         ("forward-raster", False), ("deferred-raster", False),
         ("deferred-raster", True), ("forward-raster", True))
     cache_dir = args.native_ray_cache_dir.resolve() if args.native_ray_cache_dir else None
@@ -538,8 +592,9 @@ def main():
         if not args.overview_only:
             for technique, side in lanes:
                 run_lane(renderer, output, model, camera, technique, side, report,
-                         layer_dir=args.layer_dir, generate_only=args.generate_only, cache_dir=cache_dir)
-        if not args.reference_only:
+                         layer_dir=args.layer_dir, generate_only=args.generate_only, cache_dir=cache_dir,
+                         viewpoint_only=args.viewpoint_only)
+        if not args.reference_only and not args.viewpoint_only:
             run_lane(renderer, output, model, camera, OVERVIEW_ENGINES[0], False, report,
                      layer_dir=args.layer_dir, generate_only=args.generate_only, cache_dir=cache_dir, overview=True)
         report["passed"] = not args.generate_only

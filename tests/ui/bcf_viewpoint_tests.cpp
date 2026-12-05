@@ -934,6 +934,117 @@ TEST_F(BcfProjectArchiveTest, RoundTripsExactStoreyFilterIdentity) {
   EXPECT_EQ(imported->bimFilter.storeyId, snapshot.bimFilter.storeyId);
 }
 
+TEST_F(BcfProjectArchiveTest, RoundTripsOptionalServiceRoutesWithoutChangingStandardBcf) {
+  using container::renderer::BimServiceRouteOverlaySettings;
+  using container::renderer::BimServiceRouteProjection;
+  const std::array settings{
+      BimServiceRouteOverlaySettings{false, false, false, BimServiceRouteProjection::SourceElevation},
+      BimServiceRouteOverlaySettings{true, true, false, BimServiceRouteProjection::ProjectedPlan},
+      BimServiceRouteOverlaySettings{true, false, true, BimServiceRouteProjection::SourceElevation},
+      BimServiceRouteOverlaySettings{false, true, true, BimServiceRouteProjection::ProjectedPlan}};
+  constexpr std::array<std::string_view, 4> expectedTags{
+      R"xml(<ServiceRoutes Enabled="false" Plumbing="false" Electrical="false" Projection="source-elevation"/>)xml",
+      R"xml(<ServiceRoutes Enabled="true" Plumbing="true" Electrical="false" Projection="projected-plan"/>)xml",
+      R"xml(<ServiceRoutes Enabled="true" Plumbing="false" Electrical="true" Projection="source-elevation"/>)xml",
+      R"xml(<ServiceRoutes Enabled="false" Plumbing="true" Electrical="true" Projection="projected-plan"/>)xml"};
+  auto snapshot = sampleSnapshot();
+  snapshot.presentation.emplace();
+  const auto standardWithoutRoutes = bcf::ExportVisualizationInfo(snapshot);
+  ASSERT_FALSE(standardWithoutRoutes.empty());
+  const auto nativeWithoutRoutes = bcf::ExportNativeViewpoint(snapshot);
+  EXPECT_EQ(nativeWithoutRoutes.find("ServiceRoutes"), std::string::npos);
+  const auto legacy = bcf::ImportVisualizationInfo(nativeWithoutRoutes);
+  ASSERT_TRUE(legacy);
+  ASSERT_TRUE(legacy->presentation);
+  EXPECT_FALSE(legacy->presentation->serviceRoutes);
+
+  const auto path = directory / "service-routes.bcfv";
+  for (size_t i = 0; i < settings.size(); ++i) {
+    SCOPED_TRACE(i);
+    snapshot.presentation->serviceRoutes = settings[i];
+    const auto xml = bcf::ExportNativeViewpoint(snapshot);
+    EXPECT_NE(xml.find(expectedTags[i]), std::string::npos);
+    EXPECT_EQ(bcf::ExportVisualizationInfo(snapshot), standardWithoutRoutes);
+    const auto standard = bcf::ImportVisualizationInfo(bcf::ExportVisualizationInfo(snapshot));
+    ASSERT_TRUE(standard);
+    EXPECT_FALSE(standard->presentation);
+
+    ASSERT_TRUE(bcf::SaveVisualizationInfo(snapshot, path));
+    const auto paired = bcf::LoadVisualizationInfo(path);
+    const auto native = bcf::ImportVisualizationInfo(xml);
+    for (const auto* restored : {&paired, &native}) {
+      ASSERT_TRUE(*restored);
+      ASSERT_TRUE((*restored)->presentation);
+      ASSERT_TRUE((*restored)->presentation->serviceRoutes);
+      EXPECT_EQ(*(*restored)->presentation->serviceRoutes, settings[i]);
+    }
+  }
+}
+
+TEST(BcfViewpoint, LegacyNativePresentationDoesNotSupplyServiceRoutes) {
+  const auto imported = bcf::ImportVisualizationInfo(R"xml(
+<VisualizationInfo>
+  <ContainerSnapshot>
+    <Camera PositionX="1" PositionY="2" PositionZ="3"/>
+    <ViewpointPresentation>
+      <FloorPlan Enabled="true" SourceElevation="true"/>
+    </ViewpointPresentation>
+  </ContainerSnapshot>
+</VisualizationInfo>)xml");
+  ASSERT_TRUE(imported);
+  ASSERT_TRUE(imported->presentation);
+  EXPECT_TRUE(imported->presentation->floorPlan.enabled);
+  EXPECT_EQ(imported->presentation->floorPlan.elevationMode,
+            container::ui::BimFloorPlanElevationMode::SourceElevation);
+  EXPECT_FALSE(imported->presentation->serviceRoutes);
+}
+
+TEST_F(BcfProjectArchiveTest, RejectsInvalidServiceRouteProjectionWithoutOverridingStandardBcf) {
+  auto snapshot = sampleSnapshot();
+  snapshot.presentation.emplace();
+  snapshot.presentation->serviceRoutes = container::renderer::BimServiceRouteOverlaySettings{
+      true, false, true, container::renderer::BimServiceRouteProjection::ProjectedPlan};
+  const auto path = directory / "invalid-service-routes.bcfv";
+  const auto companionPath = std::filesystem::path(path.string() + ".container.xml");
+  constexpr std::string_view validProjection = " Projection=\"projected-plan\"";
+  for (const std::string_view projection : {
+           "", " Projection=\"\"", " Projection=\"projected-ground\"",
+           " Projection=\"ProjectedPlan\""}) {
+    SCOPED_TRACE(projection);
+    const auto xml = std::format(R"xml(
+<VisualizationInfo>
+  <ContainerSnapshot>
+    <Camera PositionX="10"/>
+    <ViewpointPresentation>
+      <ServiceRoutes Enabled="true" Plumbing="false" Electrical="true"{}/>
+    </ViewpointPresentation>
+  </ContainerSnapshot>
+</VisualizationInfo>)xml", projection);
+    EXPECT_FALSE(bcf::ImportVisualizationInfo(xml));
+
+    ASSERT_TRUE(bcf::SaveVisualizationInfo(snapshot, path));
+    std::string companion;
+    {
+      std::ifstream input(companionPath, std::ios::binary);
+      ASSERT_TRUE(input);
+      companion.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    }
+    const auto attribute = companion.find(validProjection);
+    ASSERT_NE(attribute, std::string::npos);
+    companion.replace(attribute, validProjection.size(), projection);
+    {
+      std::ofstream output(companionPath, std::ios::binary);
+      output << companion;
+      ASSERT_TRUE(output);
+    }
+    const auto restored = bcf::LoadVisualizationInfo(path);
+    ASSERT_TRUE(restored);
+    EXPECT_TRUE(restored->standardMetricCoordinates);
+    EXPECT_EQ(restored->camera.position, snapshot.camera.position);
+    EXPECT_FALSE(restored->presentation);
+  }
+}
+
 TEST_F(BcfProjectArchiveTest, RoundTripsBimFilterDisciplinePresetValues) {
   using container::renderer::BimDisciplinePreset;
 
@@ -2070,6 +2181,8 @@ TEST_F(BcfProjectArchiveTest, PreservesSectionBoxAndEditorStateThroughFolderAndA
   snapshot.presentation->boxClip = {.enabled = true, .min = {1000, 2000, 3000}, .max = {5000, 6000, 7000}};
   snapshot.presentation->floorPlan.enabled = true;
   snapshot.presentation->floorPlan.elevationMode = container::ui::BimFloorPlanElevationMode::SourceElevation;
+  snapshot.presentation->serviceRoutes = container::renderer::BimServiceRouteOverlaySettings{
+      true, false, true, container::renderer::BimServiceRouteProjection::ProjectedPlan};
   snapshot.presentation->clipCapHatching.hatchingPreview = true;
   snapshot.presentation->clipCapHatching.hatchSpacing = 0.75f;
   snapshot.presentation->layers.spaceLayerVisible = true;
@@ -2112,6 +2225,8 @@ TEST_F(BcfProjectArchiveTest, PreservesSectionBoxAndEditorStateThroughFolderAndA
     EXPECT_TRUE(actual.presentation->floorPlan.enabled);
     EXPECT_EQ(actual.presentation->floorPlan.elevationMode,
               container::ui::BimFloorPlanElevationMode::SourceElevation);
+    ASSERT_TRUE(actual.presentation->serviceRoutes);
+    EXPECT_EQ(actual.presentation->serviceRoutes, snapshot.presentation->serviceRoutes);
     EXPECT_TRUE(actual.presentation->clipCapHatching.hatchingPreview);
     EXPECT_FLOAT_EQ(actual.presentation->clipCapHatching.hatchSpacing, 0.75f);
     EXPECT_TRUE(actual.presentation->layers.spaceLayerVisible);
