@@ -1403,6 +1403,15 @@ set_tests_properties(bim_floor_plan_ssr_diagnostic_gpu_regression PROPERTIES
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 500
     LABELS "bim;requires-vulkan;requires-display;visual-regression")
 
+add_test(NAME bim_floor_plan_ssr_msaa_diagnostic_gpu_regression
+    COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/bim_floor_plan_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+            --output "${TEST_RESULTS_DIR}/bim-floor-plan-ssr-msaa-diagnostic" --managed-output
+            --ssr-msaa-diagnostic-only)
+set_tests_properties(bim_floor_plan_ssr_msaa_diagnostic_gpu_regression PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 330
+    LABELS "bim;requires-vulkan;requires-display;visual-regression")
+
 add_test(NAME bim_floor_plan_shadow_cascades_gpu_regression
     COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/bim_floor_plan_runtime_regression.py"
             --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
