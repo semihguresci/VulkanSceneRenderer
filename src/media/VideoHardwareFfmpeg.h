@@ -51,5 +51,6 @@ struct HardwareVideoProfileCheck {
 [[nodiscard]] HardwareVideoProfileCheck checkHardwareVideoProfile(const HardwareDevice& device,
     VideoHardwareDirection direction, const HardwareVideoProfile& profile);
 [[nodiscard]] std::string configureVulkanDecodeImageFlags(AVHWFramesContext& frames);
+[[nodiscard]] std::string configureVulkanH264EncodeFrames(AVHWFramesContext& frames, int profile);
 
 } // namespace container::video

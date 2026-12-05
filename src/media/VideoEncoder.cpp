@@ -156,6 +156,10 @@ AvBufferRefPtr makeHardwareFrames(const HardwareDevice& device, const HardwareEn
   // The encoder owns a fixed-size input ring, so let FFmpeg allocate its
   // frame buffers on demand as valid surfaces are added to that ring.
   context->initial_pool_size = 0;
+  if (profile.device == AV_HWDEVICE_TYPE_VULKAN) {
+    const auto error = configureVulkanH264EncodeFrames(*context, profile.h264Profile);
+    if (!error.empty()) throw std::runtime_error(error);
+  }
   requireResult(av_hwframe_ctx_init(frames.get()), "Could not initialize NV12 hardware encoding surfaces");
   AVPixelFormat* uploadFormats{};
   const int upload = av_hwframe_transfer_get_formats(frames.get(), AV_HWFRAME_TRANSFER_DIRECTION_TO, &uploadFormats, 0);
