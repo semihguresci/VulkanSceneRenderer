@@ -215,9 +215,14 @@ uint32_t runProcess(const std::vector<fs::path>& arguments, const fs::path& log,
   startup.StartupInfo.hStdInput = nullInput.value;
   startup.lpAttributeList = attributes;
   PROCESS_INFORMATION process{};
+  auto workingDirectory = executable.parent_path();
+  // CreateProcessW still limits the child working directory. Renderer assets
+  // are discovered beside the executable and the capture arguments are absolute.
+  while (workingDirectory.native().size() >= MAX_PATH - 1 && workingDirectory.has_relative_path())
+    workingDirectory = workingDirectory.parent_path();
   if (!CreateProcessW(nativeExecutable.c_str(), command.data(), nullptr, nullptr, TRUE,
                       CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
-                      executable.parent_path().c_str(), &startup.StartupInfo, &process))
+                      workingDirectory.c_str(), &startup.StartupInfo, &process))
     winProcessError("start VulkanSceneRenderer");
   const Handle child(process.hProcess), thread(process.hThread);
   const DWORD wait = WaitForSingleObject(child.value, timeout ? static_cast<DWORD>(timeout->count()) : INFINITE);
