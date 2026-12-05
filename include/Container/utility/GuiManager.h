@@ -971,6 +971,7 @@ struct IfcSourcesRequest {
   uint64_t earthworksRevision{};
   std::optional<util::SiteNeuralCapturePlacement> radiancePlacement;
   std::vector<util::SiteNeuralCaptureExclusionRegion> neuralCaptureExclusionRegions;
+  bool discardHeightConversions{};
 };
 
 struct IfcSourcesUiRow {
@@ -3037,6 +3038,8 @@ private:
   double ifcMetresPerSourceUnit_{};
   bool ifcDeclareUnits_{}, ifcRotationEdited_{};
   util::SiteFrame ifcSiteFrameDraft_;
+  std::optional<util::SiteFrame> ifcSiteFramePending_;
+  uint64_t ifcSiteFramePendingGeneration_{};
   util::SiteLayer ifcSiteLayerDraft_;
   std::string ifcSiteLayerPath_;
   std::string ifcNeuralCapturePath_, ifcNeuralCapturePickerError_;
