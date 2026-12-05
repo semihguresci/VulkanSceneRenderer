@@ -2147,7 +2147,7 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
            recordBimXrayClashOverlay(passCmd, p, deferred->swapchainExtent(), deferred->debugOverlay());
            if (hasSelectionStroke)
              recordBimSelectionDisplay(passCmd, p, ppSets[0]);
-           recordBimSunHoursOverlay(passCmd, p);
+           recordBimSunHoursOverlay(passCmd, p, extent);
            if (p.screenshot.viewportOnly) {
              if (auto* gui = deferred->guiManager())
                gui->endFrame();

@@ -1112,7 +1112,7 @@ void recordForwardRasterPostProcessPass(
                                           resolvedDepthAvailable);
          if (hasSelectionStroke)
            recordBimSelectionDisplay(passCmd, p, postProcessSets[0]);
-         recordBimSunHoursOverlay(passCmd, p);
+         recordBimSunHoursOverlay(passCmd, p, extent);
          if (p.screenshot.viewportOnly) {
            if (auto* gui = sharedContext.guiManager())
              gui->endFrame();

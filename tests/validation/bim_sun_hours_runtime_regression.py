@@ -37,6 +37,16 @@ FRAMES = {label: frame for frame, label in enumerate((
     "night", "night_pick", "night_csv", "cancel_start", "cancel", "drain", "before_reload", "before_reload_pick",
     "reloaded", "replacement", "replacement_pick", "replacement_csv"), start=1)}
 PICTURES = ("day_csv", "overlay_off", "overlay_restored", "rotated")
+OVERVIEW_CASES = (
+    (3, "deferred-raster", False),
+    (4, "deferred-raster", True),
+    (5, "forward-raster", True),
+    (6, "forward-raster", True),
+    (7, "forward-raster", False),
+    (8, "forward-raster", True),
+    (9, "deferred-raster", True),
+    (10, "deferred-raster", True),
+)
 CSV_SETTINGS = {
     "min_x": "minX", "max_x": "maxX", "min_z": "minZ", "max_z": "maxZ",
     "columns": "columns", "rows": "rows", "latitude": "latitude", "longitude": "longitude",
@@ -107,15 +117,31 @@ def write_sequence(path, replacement, csv_files):
     path.write_text(json.dumps(sequence, indent=2) + "\n", encoding="utf-8")
 
 
-def capture_path(base, label):
-    frame = FRAMES[label]
-    return base if frame == max(FRAMES.values()) else base.with_name(f"{base.stem}.frame-{frame:04d}{base.suffix}")
+def write_overview_sequence(path):
+    frames = [frame for frame, _, _ in OVERVIEW_CASES]
+    events = [
+        {"frame": 1, "bimSunHours": {"action": "start", "settings": SETTINGS, "wait": True}},
+        {"frame": 2, "bimSunHours": {"action": "select", "column": 0, "row": 0}},
+        {"frame": 3, "bimSunHours": {"action": "overlay", "visible": False}},
+        {"frame": 4, "bimSunHours": {"action": "overlay", "visible": True}},
+        {"frame": 5, "technique": "forward-raster"},
+        {"frame": 7, "bimSunHours": {"action": "overlay", "visible": False}},
+        {"frame": 8, "bimSunHours": {"action": "overlay", "visible": True}},
+        {"frame": 9, "technique": "deferred-raster"},
+    ]
+    sequence = dict(schemaVersion=1, frames=frames[-1], events=events,
+                    sampleFrames=frames, telemetryFrames=frames)
+    path.write_text(json.dumps(sequence, indent=2) + "\n", encoding="utf-8")
+
+
+def capture_path(base, frame, last_frame):
+    return base if frame == last_frame else base.with_name(f"{base.stem}.frame-{frame:04d}{base.suffix}")
 
 
 def read_states(base, model, replacement):
     states = {}
     for label in FRAMES:
-        telemetry = capture_path(base, label).with_suffix(".telemetry.json")
+        telemetry = capture_path(base, FRAMES[label], max(FRAMES.values())).with_suffix(".telemetry.json")
         state = json.loads(telemetry.read_bytes())
         require(state["validationEnabled"] and state["technique"] == TECHNIQUE and
                 state["resolution"] == [WIDTH, HEIGHT], f"Wrong capture state at {label}")
@@ -175,13 +201,13 @@ def check_lifecycle(states, csv_files):
         require(results[label]["overlayVisible"] == (label != "overlay_off"), results[label])
 
 
-def read_picture(base, label):
+def read_picture(path, *, display_mode=0):
     import numpy as np
     from PIL import Image
 
-    path = capture_path(base, label)
     meta = json.loads(Path(f"{path}.capture.json").read_bytes())
-    require(meta["source"] == "viewport" and not meta["includesUi"], f"Wrong viewport capture route: {path}")
+    require(meta["source"] == "viewport" and not meta["includesUi"] and meta["displayMode"] == display_mode,
+            f"Wrong viewport capture route: {path}")
     with Image.open(path) as image:
         require(image.format == "PNG" and image.size == (WIDTH, HEIGHT), f"Wrong capture dimensions: {path}")
         return np.asarray(image.convert("RGB"), dtype=np.int16)
@@ -194,7 +220,8 @@ def check_heatmap(base, states):
     for label in PICTURES:
         np.testing.assert_allclose(states[label]["camera"]["unjitteredViewProjColumns"], matrix.T,
                                    atol=1e-6, rtol=0, err_msg=f"Camera changed at {label}")
-    selected, off, restored, rotated = (read_picture(base, label) for label in PICTURES)
+    selected, off, restored, rotated = (read_picture(capture_path(base, FRAMES[label], max(FRAMES.values())))
+                                       for label in PICTURES)
     changed = int(np.count_nonzero(np.max(np.abs(restored - off), axis=2) > 5))
     require(changed > 500, f"The study heatmap contributed only {changed} viewport pixels")
     np.testing.assert_array_equal(selected, restored, err_msg="Toggle did not restore the selected heatmap")
@@ -223,11 +250,64 @@ def check_heatmap(base, states):
     return changed
 
 
+def check_overview(base, model):
+    import numpy as np
+
+    states, pictures = {}, {}
+    last_frame = OVERVIEW_CASES[-1][0]
+    for frame, _, _ in OVERVIEW_CASES:
+        path = capture_path(base, frame, last_frame)
+        states[frame] = json.loads(path.with_suffix(".telemetry.json").read_bytes())
+        pictures[frame] = read_picture(path, display_mode=8)
+    # The first panel of the 3-by-4 Overview grid in post_process.slang. Count
+    # fragment centers in its inset so borders belong to the unchanged area.
+    left, top, right, bottom = (math.ceil(edge * size - .5)
+                                for edge, size in ((.026, WIDTH), (.046, HEIGHT), (.334, WIDTH), (.264, HEIGHT)))
+    lit_tile = np.zeros((HEIGHT, WIDTH), dtype=bool)
+    lit_tile[top:bottom, left:right] = True
+    off_frames = {engine: frame for frame, engine, visible in OVERVIEW_CASES if not visible}
+    regions, masks = {}, {}
+    for frame, engine, visible in OVERVIEW_CASES:
+        if visible:
+            difference = np.max(np.abs(pictures[frame] - pictures[off_frames[engine]]), axis=2)
+            masks[frame] = (difference > 5) & lit_tile
+            regions[frame] = {"technique": states[frame]["technique"],
+                              "insideLitTile": int(np.count_nonzero(masks[frame])),
+                              "outsideLitTile": int(np.count_nonzero(difference[~lit_tile]))}
+    evidence = base.parent / "overview-results.json"
+    evidence.write_text(json.dumps({"litTile": [left, top, right, bottom], "changedPixels": regions},
+                                   indent=2) + "\n", encoding="utf-8")
+
+    matrix = states[3]["camera"]["unjitteredViewProjColumns"]
+    selected = states[3]["bimSunHours"]["selected"]
+    require(selected and (selected["column"], selected["row"]) == SELECTED["day"], selected)
+    for frame, engine, visible in OVERVIEW_CASES:
+        state = states[frame]
+        require(state["validationEnabled"] and state["technique"] == engine and state["resolution"] == [WIDTH, HEIGHT]
+                and state["msaaSamples"] == 1 and not state["taa"]["enabled"]
+                and Path(state["scene"]["auxiliary"]).resolve() == model, f"Wrong Overview state at frame {frame}")
+        np.testing.assert_allclose(state["camera"]["unjitteredViewProjColumns"], matrix, atol=1e-6, rtol=0,
+                                   err_msg=f"Overview camera changed at frame {frame}")
+        study = state["bimSunHours"]
+        check_study("day", study)
+        require(study["selected"] == selected and study["overlayVisible"] == visible,
+                f"Sun Hours study changed at frame {frame}: {study}")
+    for frame, counts in regions.items():
+        require(counts["insideLitTile"] > 250 and counts["outsideLitTile"] == 0,
+                f"Sun Hours escaped or missed the Overview Lit tile at frame {frame}: {counts}; see {evidence}")
+    for first, second in ((4, 9), (9, 10), (5, 6), (6, 8)):
+        np.testing.assert_array_equal(masks[first], masks[second],
+                                      err_msg=f"Overview heatmap changed across frames {first} and {second}")
+    print(f"PASS Sun Hours in Overview's Lit tile on both raster switch frames ({evidence})", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--generate-only", action="store_true")
+    parser.add_argument("--overview-only", action="store_true",
+                        help="Check the Lit tile on the first frame after each raster engine switch.")
     parser.add_argument("--managed-output", action="store_true", help="Make a fresh run directory beneath the output.")
     args = parser.parse_args()
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_SUN_HOURS") != "1":
@@ -246,15 +326,19 @@ def main():
     csv_files = {study: output / f"{study}.csv" for study in STUDIES}
     base = output / "sun-hours.png"
     write_fixture(model, replacement=False)
-    write_fixture(replacement, replacement=True)
-    write_sequence(sequence, replacement, csv_files)
+    if args.overview_only:
+        write_overview_sequence(sequence)
+    else:
+        write_fixture(replacement, replacement=True)
+        write_sequence(sequence, replacement, csv_files)
     if args.generate_only:
         return 0
 
     command = [str(renderer), "--model", str(model), "--import-scale", "1",
                "--hidden", "--no-ui", "--validation", "--msaa", "1", "--no-taa", "--no-bloom",
                "--no-ray-query", "--no-ddgi", "--render-technique", TECHNIQUE,
-               "--display-mode", "lit", "--width", str(WIDTH), "--height", str(HEIGHT),
+               "--display-mode", "overview" if args.overview_only else "lit",
+               "--width", str(WIDTH), "--height", str(HEIGHT),
                "--camera-position", "-4", "7.5", "7.5", "--camera-target", "1.3", "0", "1.3", "--camera-fov", "43",
                "--sky", "plain", "--sky-horizon", "0", "0", "0", "--environment-intensity", "0",
                "--directional-intensity", "2", "--directional-direction", "-.3", "-.2", "-1", "--bounce-intensity", "0",
@@ -270,6 +354,9 @@ def main():
     require(process.returncode == 0 and not validation_log_error(text), f"Vulkan capture failed: {log}")
     if os.environ.get("VK_LOADER_DEBUG") == "layer":
         require('Insert instance layer "VK_LAYER_KHRONOS_validation"' in text, f"Missing validation layer: {log}")
+    if args.overview_only:
+        check_overview(base, model)
+        return 0
     states = read_states(base, model, replacement)
     check_lifecycle(states, csv_files)
     heatmap_pixels = check_heatmap(base, states)

@@ -3,6 +3,7 @@
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimSunHoursOverlay.h"
 #include "Container/renderer/core/FrameRecorder.h"
+#include "Container/renderer/scene/SceneViewport.h"
 #include "Container/renderer/temporal/TemporalCapture.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/GuiManager.h"
@@ -216,19 +217,23 @@ void RendererFrontend::prepareBimSunHoursOverlay(BimSunHoursOverlay& overlay,
   }
 }
 
-void recordBimSunHoursOverlay(VkCommandBuffer cmd, const FrameRecordParams& frame) {
+void recordBimSunHoursOverlay(VkCommandBuffer cmd, const FrameRecordParams& frame, VkExtent2D extent) {
   const auto& overlay = frame.bim.sunHours;
   if (frame.screenshot.sceneLinear || !overlay.vertexCount || overlay.vertices.buffer == VK_NULL_HANDLE) return;
   // The two raster paths and Path Tracing share the same display scope format.
   const auto pipeline = frame.pipelineHandle(RenderTechniqueId::DeferredRaster, kBimSunHoursPipeline);
   const auto layout = frame.pipelineLayout(RenderTechniqueId::DeferredRaster, kBimSunHoursPipeline);
   if (pipeline == VK_NULL_HANDLE || layout == VK_NULL_HANDLE) return;
+  const bool overview = frame.debug.displayMode == static_cast<uint32_t>(ui::GBufferViewMode::Overview);
+  if (overview && !recordOverviewLitTileViewport(cmd, extent)) return;
   const BimSunHoursOverlayPushConstants constants{overlay.viewProjection, frame.postProcess.encodeSrgbOutput ? 1u : 0u};
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
   vkCmdBindVertexBuffers(cmd, 0, 1, &overlay.vertices.buffer, &overlay.vertices.offset);
   vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                      0, offsetof(BimSunHoursOverlayPushConstants, encodeSrgb) + sizeof(uint32_t), &constants);
   vkCmdDraw(cmd, overlay.vertexCount, 1, 0, 0);
+  if (overview)
+    recordSceneViewportAndScissor(cmd, extent);
 }
 
 void RendererFrontend::saveBimSunHours(const std::filesystem::path& path) const {
