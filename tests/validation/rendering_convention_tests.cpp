@@ -10516,7 +10516,8 @@ TEST(RenderingConventionTests, BimSectionClipCapsExposeShaderStyleContract) {
       capStyleEnabledStart, capStyleEnabledEnd - capStyleEnabledStart);
   EXPECT_TRUE(contains(capStyleEnabledBlock, "capUi.sectionMarkersPreview"));
   EXPECT_TRUE(contains(bimManager, "sameSectionCapBuildOptions"));
-  EXPECT_TRUE(contains(bimManager, "sectionClipCapBuildOptionsValid_"));
+  EXPECT_TRUE(contains(bimManager, "sectionClipCapCacheValid_"));
+  EXPECT_TRUE(contains(bimManager, "bimDrawFiltersEqual(sectionClipCapFilter_"));
   EXPECT_TRUE(contains(bimManager, "appendSectionMarkerGeometry"));
   EXPECT_TRUE(contains(bimManager,
                        "sectionClipCapDrawData_.hatchDrawCommands.push_back"));
