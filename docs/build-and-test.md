@@ -421,6 +421,12 @@ CLI can initialize Vulkan, and that an unrelated application-folder file
 survives upgrade and uninstall. The machine needs a system Vulkan loader
 and driver that meet the renderer requirements.
 
+A system-loader upgrade stops before changing the installation if Setup
+cannot verify an existing app-local `vulkan-1.dll` against the installed
+package. Move that DLL out of the application directory and run Setup again.
+Add `--expect-modified-vulkan-loader-collision` to the smoke AppId lifecycle
+to verify the rejection and then test retirement of the original loader.
+
 Add `--verify-system-loader-layout` for a system-loader ZIP to verify the
 diagnostic for an unexpected app-local Vulkan loader. The harness copies
 the installed system loader into a scratch copy of the package binaries
