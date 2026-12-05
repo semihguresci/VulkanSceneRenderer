@@ -3731,20 +3731,6 @@ bool selectableAssetName(const char* id, std::string_view label, bool selected,
   return chosen;
 }
 
-std::string bimStoreyDisplayName(std::string_view name, std::string_view id) {
-  if (id.empty()) return std::string(name);
-  if (name.empty()) name = "Storey";
-  if (const auto identity = container::geometry::ifc::SplitIfcFederationSourceId(id))
-    return std::format("{} ({} / {})", name, identity->sourceKey, identity->rawSourceId);
-  return std::format("{} ({})", name, id);
-}
-
-std::string bimStoreyRangeLabel(const renderer::BimStoreyRange &range) {
-  return std::format("{} ({:.2f}..{:.2f})",
-                     bimStoreyDisplayName(range.label, range.storeyId),
-                     range.minElevation, range.maxElevation);
-}
-
 bool selectableBimStorey(const std::string &label, std::string_view id, bool selected) {
   if (id.empty()) return ImGui::Selectable(label.c_str(), selected);
   ImGui::PushID(static_cast<int>(ImHashData(id.data(), id.size())));
@@ -11961,6 +11947,21 @@ void GuiManager::drawSceneControls(
       };
 
       const auto storeyRanges = bimInspection.elementStoreyRanges;
+      const auto bimStoreyDisplayName = [&](std::string_view name, std::string_view id) {
+        if (id.empty()) return std::string(name);
+        if (name.empty()) name = "Storey";
+        const auto identity = container::geometry::ifc::SplitIfcFederationSourceId(id);
+        if (!identity) return std::format("{} ({})", name, id);
+        const auto source = ifcSourceLabel(id);
+        if (std::ranges::count(ifcSourcesUiState_.rows, source, &IfcSourcesUiRow::name) > 1)
+          return std::format("{} ({} [{}] / {})", name, source, identity->sourceKey, identity->rawSourceId);
+        return std::format("{} ({} / {})", name, source, identity->rawSourceId);
+      };
+      const auto bimStoreyRangeLabel = [&](const renderer::BimStoreyRange &range) {
+        return std::format("{} ({:.2f}..{:.2f})",
+                           bimStoreyDisplayName(range.label, range.storeyId),
+                           range.minElevation, range.maxElevation);
+      };
       const auto findStoreyRange = [&](std::string_view name, std::string_view id) {
         return std::ranges::find_if(storeyRanges, [&](const auto &range) {
           return range.storeyId == id && (!id.empty() || range.label == name);
