@@ -5,6 +5,7 @@
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/Logger.h"
+#include "Container/utility/NativeFilePath.h"
 
 #include <imgui.h>
 #include <nlohmann/json.hpp>
@@ -17,6 +18,15 @@
 #include <set>
 #include <span>
 #include <stdexcept>
+#include <system_error>
+
+#ifdef _WIN32
+#include <Windows.h>
+#include <cstring>
+#else
+#include <cerrno>
+#include <sys/stat.h>
+#endif
 
 namespace container::renderer {
 namespace {
@@ -320,6 +330,52 @@ void RendererFrontend::refreshBimTwinBinding() {
     logger->warn("BIM twin replay: {} additional unresolved BIM assets", missing - individualDiagnostics);
 }
 
+RendererFrontend::BimTwinReplayState::FileVersion
+RendererFrontend::BimTwinReplayState::FileVersion::observe(const std::filesystem::path& path) {
+  // An atomic replacement is a different file even when its size and timestamp match.
+#ifdef _WIN32
+  const auto nativePath = util::nativeFilePath(path);
+  const auto handle = CreateFileW(nativePath.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE)
+    throw std::filesystem::filesystem_error("Could not inspect BIM twin snapshot", path,
+                                           {static_cast<int>(GetLastError()), std::system_category()});
+  const std::unique_ptr<void, decltype(&CloseHandle)> file(handle, &CloseHandle);
+  BY_HANDLE_FILE_INFORMATION information{};
+  if (!GetFileInformationByHandle(file.get(), &information))
+    throw std::filesystem::filesystem_error("Could not inspect BIM twin snapshot", path,
+                                           {static_cast<int>(GetLastError()), std::system_category()});
+  const auto combine = [](DWORD high, DWORD low) { return (static_cast<uint64_t>(high) << 32) | low; };
+  FileVersion version{
+      .modified = {combine(information.ftLastWriteTime.dwHighDateTime, information.ftLastWriteTime.dwLowDateTime), 0},
+      .bytes = combine(information.nFileSizeHigh, information.nFileSizeLow),
+      .volume = information.dwVolumeSerialNumber,
+      .fileId = {combine(information.nFileIndexHigh, information.nFileIndexLow), 0}};
+  // Prefer the full identifier on filesystems such as ReFS.
+  FILE_ID_INFO identity{};
+  if (GetFileInformationByHandleEx(file.get(), FileIdInfo, &identity, sizeof(identity))) {
+    version.volume = identity.VolumeSerialNumber;
+    static_assert(sizeof(identity.FileId.Identifier) == sizeof(version.fileId));
+    std::memcpy(version.fileId.data(), identity.FileId.Identifier, sizeof(identity.FileId.Identifier));
+  }
+  return version;
+#else
+  struct stat information{};
+  if (::stat(path.c_str(), &information) != 0)
+    throw std::filesystem::filesystem_error("Could not inspect BIM twin snapshot", path,
+                                           {errno, std::generic_category()});
+#ifdef __APPLE__
+  const auto modified = information.st_mtimespec;
+#else
+  const auto modified = information.st_mtim;
+#endif
+  return {.modified = {static_cast<uint64_t>(modified.tv_sec), static_cast<uint64_t>(modified.tv_nsec)},
+          .bytes = static_cast<uintmax_t>(information.st_size),
+          .volume = static_cast<uint64_t>(information.st_dev),
+          .fileId = {static_cast<uint64_t>(information.st_ino), 0}};
+#endif
+}
+
 void RendererFrontend::updateBimTwinFollow() {
   auto& state = *bimTwin_;
   if (state.followJob.valid()) {
@@ -365,12 +421,9 @@ void RendererFrontend::updateBimTwinFollow() {
   state.nextFollowPoll = now + std::chrono::milliseconds(500);
   state.followJob = std::async(std::launch::async,
       [path = state.followPath, seen = state.watchedVersion]() -> std::optional<BimTwinReplayState::FollowUpdate> {
-        const auto version = [&] {
-          return BimTwinReplayState::FileVersion{std::filesystem::last_write_time(path), std::filesystem::file_size(path)};
-        };
         BimTwinReplayState::FollowUpdate update;
         try {
-          const auto observed = version();
+          const auto observed = BimTwinReplayState::FileVersion::observe(path);
           if (seen == observed)
             return std::nullopt;
           try {
@@ -378,7 +431,7 @@ void RendererFrontend::updateBimTwinFollow() {
           } catch (const std::invalid_argument& error) {
             update.error = error.what();
           }
-          if (observed != version())
+          if (observed != BimTwinReplayState::FileVersion::observe(path))
             return std::nullopt;
           // A stable snapshot can be accepted or rejected once. An I/O error
           // leaves its version unset so a later poll can read the same file.

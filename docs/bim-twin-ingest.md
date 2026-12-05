@@ -131,9 +131,11 @@ Open the binding map and output recording in **BIM Equipment**. Use **BIM
 Twin Replay** to scrub the recording. The readings table shows the last accepted
 value for the selected occurrence with both timestamps and its reported quality.
 With **Follow JSON snapshots** enabled, publish updated recordings by
-atomically replacing the watched file. Live age advances using local monotonic time elapsed since
-the newest gateway receipt was loaded. The latest known receipt anchors that
-estimate in the feed's clock domain. Scrubbing uses the exact recorded timing.
+atomically replacing the watched file. The editor detects replacements even
+when they have the same size and modification time. Live age advances using
+local monotonic time elapsed since the newest gateway receipt was loaded. The
+latest known receipt anchors that estimate in the feed's clock domain.
+Scrubbing uses the exact recorded timing.
 
 Run the Windows editor and CLI comparison from a Visual Studio developer
 shell with a Ninja Release build of `VulkanSceneRenderer` and

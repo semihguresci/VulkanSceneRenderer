@@ -908,8 +908,11 @@ private:
   BimInspectionCache bimInspectionCache_{};
   struct BimTwinReplayState {
     struct FileVersion {
-      std::filesystem::file_time_type modified;
+      std::array<uint64_t, 2> modified{};
       uintmax_t bytes{};
+      uint64_t volume{};
+      std::array<uint64_t, 2> fileId{};
+      [[nodiscard]] static FileVersion observe(const std::filesystem::path& path);
       bool operator==(const FileVersion&) const = default;
     };
     struct FollowUpdate {
