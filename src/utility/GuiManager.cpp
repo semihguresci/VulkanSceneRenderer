@@ -12410,20 +12410,10 @@ void GuiManager::drawSceneControls(
             statusMessage_ = "Cleared BIM selection set";
           }
           ImGui::SameLine();
-          if (ImGui::SmallButton("Delete set")) {
-            bimSelectionSets_.erase(bimSelectionSets_.begin() +
-                                    selectedBimSelectionSetIndex_);
-            if (bimSelectionSets_.empty()) {
-              selectedBimSelectionSetIndex_ = -1;
-            } else {
-              selectedBimSelectionSetIndex_ =
-                  std::min<int>(selectedBimSelectionSetIndex_,
-                                static_cast<int>(bimSelectionSets_.size()) - 1);
-            }
-          }
+          const bool deleteSet = ImGui::SmallButton("Delete set");
 
           int removeMemberIndex = -1;
-          if (!set.members.empty() &&
+          if (!deleteSet && !set.members.empty() &&
               ImGui::BeginTable("BimSelectionSetMembers", 5,
                                 ImGuiTableFlags_Borders |
                                     ImGuiTableFlags_RowBg |
@@ -12470,7 +12460,12 @@ void GuiManager::drawSceneControls(
             }
             ImGui::EndTable();
           }
-          if (removeMemberIndex >= 0) {
+          if (deleteSet) {
+            bimSelectionSets_.erase(bimSelectionSets_.begin() + selectedBimSelectionSetIndex_);
+            selectedBimSelectionSetIndex_ = std::min(
+                selectedBimSelectionSetIndex_, static_cast<int>(bimSelectionSets_.size()) - 1);
+            statusMessage_ = "Deleted BIM selection set";
+          } else if (removeMemberIndex >= 0) {
             set.members.erase(set.members.begin() + removeMemberIndex);
           }
         }

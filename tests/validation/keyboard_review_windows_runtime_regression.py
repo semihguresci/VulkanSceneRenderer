@@ -79,16 +79,75 @@ def observe_diagnostics_widgets(source):
         '      {"paused", rendererDiagnosticsPausedTiming_.has_value()}};\n')
 
 
+def selection_set_probe_headers(work):
+    observation = work / 'keyboard_selection_sets_observation.h'
+    observation.write_text('''#pragma once
+#include <nlohmann/json.hpp>
+namespace keyboard_selection_sets_test {
+inline nlohmann::json snapshot;
+inline int frame{-1};
+inline int propertyFrame{-1};
+}
+''', encoding='utf-8')
+    playback = replace_once(PROBE_HEADER.read_text(encoding='utf-8'),
+                            '#include "windows_keyboard_review_observation.h"',
+                            f'#include "{OBSERVATION_HEADER.as_posix()}"\n#include "{observation.as_posix()}"')
+    playback = replace_once(playback, '      result["frame"] = context->FrameCount;',
+                            '      if (keyboard_selection_sets_test::frame == context->FrameCount)\n'
+                            '        result["bimSelectionSets"] = keyboard_selection_sets_test::snapshot;\n'
+                            '      result["selectionSetPropertyVisible"] = keyboard_selection_sets_test::propertyFrame == context->FrameCount;\n'
+                            '      result["frame"] = context->FrameCount;')
+    header = work / 'keyboard_selection_sets_playback.h'
+    header.write_text(playback, encoding='utf-8')
+    return header, observation
+
+
+def observe_selection_set_widgets(source):
+    widgets = {
+        'ImGui::TreeNode("Selection Sets")': '"Selection Sets"',
+        'ImGui::InputText("Selection set name", &bimSelectionSetNameInput_)': '"Selection set name"',
+        'ImGui::SmallButton("Create set from selection")': '"Create set from selection"',
+        'ImGui::BeginCombo("Active selection set", preview.c_str())': '"Active selection set"',
+        'ImGui::SmallButton("Delete set")': '"Delete set"',
+        'ImGui::SmallButton("Restore")': '"Restore selection member"',
+    }
+    for expression, label in widgets.items():
+        source = replace_once(source, expression, f'keyboard_review_test::ObserveWidget({label}, {expression})')
+    option = 'ImGui::Selectable(bimSelectionSets_[i].label.c_str(),\n                                    selected)'
+    source = replace_once(source, option, 'keyboard_review_test::ObserveNativeWidget('
+        f'"Selection set option: " + bimSelectionSets_[i].label, {option})')
+    source = replace_once(source, '  ImGui::NewFrame();\n',
+                          '  keyboard_review_test::ApplyReplayMousePosition();\n  ImGui::NewFrame();\n')
+    footer = '        ImGui::TextDisabled("Selection sets are stored in UI memory; "\n'
+    return replace_once(source, footer, r'''        nlohmann::json probeSets = nlohmann::json::array();
+        for (const auto& entry : bimSelectionSets_) {
+          nlohmann::json members = nlohmann::json::array();
+          for (const auto& member : entry.members)
+            members.push_back({{"label", member.label}, {"guid", member.snapshot.selectedBimGuid},
+                               {"sourceId", member.snapshot.selectedBimSourceId}});
+          probeSets.push_back({{"id", entry.id}, {"label", entry.label}, {"members", std::move(members)}});
+        }
+        keyboard_selection_sets_test::frame = ImGui::GetFrameCount();
+        keyboard_selection_sets_test::snapshot = {
+            {"sets", std::move(probeSets)}, {"selected", selectedBimSelectionSetIndex_},
+            {"inspectedGuid", bimInspection.hasSelection ? bimInspection.guid : std::string{}},
+            {"status", statusMessage_}};
+''' + footer)
+
+
 def build_probe(build, work, smoke_only, diagnostics_workflow=False, diagnostics_extension=None,
                 diagnostics_logs_extension=None, additional_ui_probes=()):
     cache = (build / 'CMakeCache.txt').read_text(encoding='utf-8')
     if 'CMAKE_BUILD_TYPE:STRING=Release' not in cache:
         raise RuntimeError('This workflow requires a Ninja Release build')
     ninja = re.search(r'^CMAKE_MAKE_PROGRAM:FILEPATH=(.+)$', cache, re.M)[1]
+    playback_header, selection_observation = (PROBE_HEADER, None)
+    if not smoke_only and not diagnostics_workflow:
+        playback_header, selection_observation = selection_set_probe_headers(work)
     src = REPO / 'src/app/Application.cpp'
     code = src.read_text(encoding='utf-8')
     code = replace_once(code, '#include <dwmapi.h>',
-                        '#include <dwmapi.h>\n#include "' + PROBE_HEADER.as_posix() + '"')
+                        '#include <dwmapi.h>\n#include "' + playback_header.as_posix() + '"')
     code = replace_once(code, '  uint64_t captureTick = 0;\n  while (!window_->shouldClose()) {',
                         '  uint64_t captureTick = 0;\n  keyboard_review_test::Playback playback;\n'
                         '  while (!window_->shouldClose()) {')
@@ -121,16 +180,19 @@ def build_probe(build, work, smoke_only, diagnostics_workflow=False, diagnostics
             target = 'src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/GuiManagerRendererDiagnosticsLogs.cpp.obj'
             objects.append(compile_copy(ninja, build, work, logs_src, diagnostics_logs_extension(code), target))
     elif not smoke_only:
+        source = f'#include "{selection_observation.as_posix()}"\n' + observe_selection_set_widgets(source)
         property_row = ('                  ImGui::TextWrapped("%s", property.value.c_str());\n'
                         '                  ImGui::TableNextColumn();\n'
                         '                  ImGui::TextWrapped("%s", property.category.c_str());')
         source = replace_once(source, property_row, property_row.replace(
             '                  ImGui::TableNextColumn();',
             '                  keyboard_review_test::ObserveProperty(bimInspection.guid, bimPropertySearch_,\n'
-            '                      property.name, property.value);\n                  ImGui::TableNextColumn();'))
+            '                      property.name, property.value);\n'
+            '                  if (property.name == "ReviewCheckRating" && bimPropertySearch_ == "ReviewCheckRating" && ImGui::IsItemVisible())\n'
+            '                    keyboard_selection_sets_test::propertyFrame = ImGui::GetFrameCount();\n'
+            '                  ImGui::TableNextColumn();'))
         expected_widgets = {
             'ImGui::SmallButton("Add point")': 'Add point',
-            'ImGui::Button("Finish")': 'Finish',
             'ImGui::SmallButton("Undo annotation")': 'Undo annotation',
             'ImGui::SmallButton(editableOutline ? "Edit saved outline" : "Edit saved measurement")': 'Edit saved measurement',
             'ImGui::TreeNode("Export annotations")': 'Export annotations',
@@ -143,6 +205,10 @@ def build_probe(build, work, smoke_only, diagnostics_workflow=False, diagnostics
         }
         for expression, label in expected_widgets.items():
             source = replace_once(source, expression, f'keyboard_review_test::ObserveWidget("{label}", {expression})')
+        measurements = source.index('void GuiManager::drawMeasurementsWindow(')
+        finish = 'ImGui::Button("Finish")'
+        source = source[:measurements] + replace_once(source[measurements:], finish,
+            f'keyboard_review_test::ObserveWidget("Finish", {finish})')
         numeric_start = 'const bool valid = FiniteMeasurementPosition(measurementNumericEdit_);'
         numeric_tail = source.index(numeric_start)
         source = source[:numeric_tail] + source[numeric_tail:].replace('ImGui::SmallButton("Use coordinates")',
@@ -321,6 +387,94 @@ def export_current_bcf(editor, path):
     return ElementTree.parse(path)
 
 
+def selection_set_deletion(editor, work):
+    def receipt(labels, selected):
+        def matches(state):
+            page = state.get('bimSelectionSets', {})
+            return page if ([row['label'] for row in page.get('sets', [])] == labels and
+                            page.get('selected') == selected) else None
+        return editor.observe('selection sets and active member', matches)
+
+    def focus_sets():
+        editor.keys('Ctrl', 'Shift', 'P')
+        state = editor.command('wait', frames=3)
+        if state['wantTextInput']:
+            editor.keys('Escape')
+        editor.tab_to('Selection Sets', reverse=True)
+
+    focus_sets()
+    editor.keys('Enter')
+    receipt([], -1)
+    created = []
+    for index, name in enumerate(('Set A', 'Set B', 'Set C')):
+        editor.tab_to('Selection set name', reverse=index > 0)
+        editor.text_focus()
+        editor.keys('Ctrl', 'A')
+        editor.text(name)
+        editor.tab_to('Create set from selection')
+        editor.keys('Enter')
+        state = receipt(['Set A', 'Set B', 'Set C'][:index + 1], index)
+        row = state['sets'][-1]
+        assert len(row['members']) == 1 and row['members'][0]['guid'] == IFC_GUID, state
+        created.append(row)
+    assert len({row['id'] for row in created}) == 3, created
+    editor.capture('selection-sets-populated.png')
+
+    editor.tab_to('Active selection set')
+    editor.keys('Enter')
+    editor.widget_focus('Selection set option: Set C')
+    option = editor.observe('visible Set B option', lambda state:
+                            state.get('nativeWidgets', {}).get('Selection set option: Set B'))
+    editor.command('click', position=[round(axis) for axis in option])
+    receipt(['Set A', 'Set B', 'Set C'], 1)
+    editor.tab_to('Delete set')
+    editor.keys('Enter')
+    middle = receipt(['Set A', 'Set C'], 1)
+    assert middle['sets'] == [created[0], created[2]], middle
+    editor.capture('selection-sets-successor.png')
+    editor.widget_focus('Delete set')
+    editor.keys('Enter')
+    last = receipt(['Set A'], 0)
+    assert last['sets'] == [created[0]], last
+    editor.capture('selection-sets-predecessor.png')
+
+    # Restore a surviving member after changing the real inspected IFC element.
+    editor.keys('Ctrl', 'F')
+    editor.text_focus()
+    editor.keys('Ctrl', 'A')
+    editor.text(OTHER_IFC_GUID)
+    editor.keys('Enter')
+    editor.observe('the other IFC selection', lambda state: state if
+        state.get('bimSelectionSets', {}).get('inspectedGuid') == OTHER_IFC_GUID else None)
+    focus_sets()
+    editor.tab_to('Restore selection member')
+    editor.keys('Enter')
+    restored = editor.observe('surviving selection member restored', lambda state:
+        state.get('bimSelectionSets') if state.get('bimSelectionSets', {}).get('inspectedGuid') == IFC_GUID and
+        state.get('bimSelectionSets', {}).get('status') == 'Restored BIM selection set member' else None)
+    assert restored['sets'] == [created[0]] and restored['selected'] == 0, restored
+    editor.tab_to('Delete set', reverse=True)
+    editor.keys('Enter')
+    empty = receipt([], -1)
+    editor.capture('selection-sets-empty.png')
+
+    # A normal inspector shortcut must remain usable after the final deletion.
+    editor.keys('Ctrl', 'Shift', 'P')
+    editor.text_focus()
+    editor.keys('Ctrl', 'A')
+    editor.text(PROPERTY_NAME)
+    property_state = editor.observe('property inspector after deleting all sets', lambda state:
+        state if state.get('selectionSetPropertyVisible') and state.get('property', {}).get('guid') == IFC_GUID and
+        state.get('property', {}).get('name') == PROPERTY_NAME else None)
+    assert property_state['property']['value'] == '120 min', property_state
+    result = {'created': created, 'afterMiddleDelete': middle, 'afterLastDelete': last,
+              'restored': restored, 'empty': empty, 'propertyAfterDelete': property_state['property']}
+    (work / 'selection-set-deletion.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+    print('Selection sets deleted through native controls; successor, predecessor, surviving Restore and empty state verified.',
+          flush=True)
+    return result
+
+
 def keyboard_review(editor, work, expected_revision=None):
     model, viewpoint = make_review_fixture(work)
     original_hash = hashlib.sha256(model.read_bytes()).hexdigest()
@@ -439,6 +593,7 @@ def keyboard_review(editor, work, expected_revision=None):
         expect_number(clipping_plane.findtext(f'Direction/{axis}'), normal)
     assert hashlib.sha256(model.read_bytes()).hexdigest() == original_hash, model
     editor.capture('section-review.png')
+    selection_sets = selection_set_deletion(editor, work)
     (work / 'proof-summary.json').write_text(json.dumps({
         'windows': platform.version(), 'nativeDpi': ready['nativeDpi'], 'editorScale': ready['styleScale'],
         'rendererBuild': loaded['build'],
@@ -449,6 +604,7 @@ def keyboard_review(editor, work, expected_revision=None):
         'rulerAfterUndoMeters': undone['measurement']['canonicalValue'],
         'csv': csv_path.name, 'csvStatus': row['status'], 'viewpoint': bcf_path.name,
         'sectionLocationBCF': [0.0, 0.0, 0.25], 'sectionNormalBCF': [0.0, 0.0, 1.0],
+        'selectionSetDeletion': selection_sets,
         'modelSha256': original_hash,
     }, indent=2) + '\n', encoding='utf-8')
     print('Restored and exported the sectioned viewpoint with the selected IFC GUID.', flush=True)
