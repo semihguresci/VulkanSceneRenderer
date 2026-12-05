@@ -62,11 +62,14 @@ AVRational rational(TimeBase base) noexcept { return {base.numerator, base.denom
 
 bool positive(AVRational rational) noexcept { return rational.num > 0 && rational.den > 0; }
 
-void requireResult(int result, std::string_view action) {
-  if (result >= 0) return;
+std::string ffmpegFailure(int result, std::string_view action) {
   std::array<char, AV_ERROR_MAX_STRING_SIZE> message{};
   av_strerror(result, message.data(), message.size());
-  throw std::runtime_error(std::string(action) + ": " + message.data() + ".");
+  return std::string(action) + ": " + message.data() + ".";
+}
+
+void requireResult(int result, std::string_view action) {
+  if (result < 0) throw std::runtime_error(ffmpegFailure(result, action));
 }
 
 int64_t rescaleExact(int64_t tick, AVRational from, AVRational to) {
@@ -526,6 +529,19 @@ struct VideoEncoder::Impl {
     return slot->get();
   }
 
+  [[nodiscard]] VideoEncodeFailure codecFailure(std::string_view message) const {
+    if (hardwareInfo.backend == VideoHardwareBackend::Software) return VideoEncodeFailure(std::string(message));
+    return VideoEncodeFailure(describeHardwareVideoFailure(hardwareInfo.backend, hardwareInfo.device, message));
+  }
+
+  void requireOutput(int result, std::string_view action) const {
+    const int error = io->error < 0 ? io->error : result;
+    if (error == AVERROR(EFBIG))
+      throw VideoEncodeFailure("The encoded video exceeds its configured byte limit of " +
+                               std::to_string(settings.maxOutputBytes) + " bytes.");
+    if (error < 0) throw VideoEncodeFailure(ffmpegFailure(error, action));
+  }
+
   // The supported encoders do not reorder frames. An unexpected or missing
   // packet is an export failure, even if the FFmpeg calls themselves succeeded.
   int receivePackets() {
@@ -541,7 +557,7 @@ struct VideoEncoder::Impl {
       packet->pts = packet->dts = mapped.pts;
       packet->duration = mapped.durationPts;
       packet->stream_index = stream->index;
-      requireResult(av_interleaved_write_frame(muxer.get(), packet.get()), "Could not write an encoded video packet");
+      requireOutput(av_interleaved_write_frame(muxer.get(), packet.get()), "Could not write an encoded video packet");
       pending.pop_front();
     }
   }
@@ -597,6 +613,7 @@ VideoEncoderTimestamp VideoEncoder::append(std::span<const uint8_t> rgba, int64_
   const auto mapped = state.mapTimestamp(original);
   (void)rescaleExact(pts + durationPts, state.inputBase, state.stream->time_base);
 
+  state.failed = true;
   try {
     const auto bufferedLimit = state.hardwareInfo.surfaceLimit ? state.hardwareInfo.surfaceLimit : kMaxBufferedFrames;
     if (state.pending.size() >= bufferedLimit)
@@ -611,18 +628,14 @@ VideoEncoderTimestamp VideoEncoder::append(std::span<const uint8_t> rgba, int64_
     state.pending.push_back(original);
     requireResult(avcodec_send_frame(state.codec.get(), state.frameToSubmit()), "Could not submit a video frame");
     if (state.receivePackets() != AVERROR(EAGAIN)) throw std::runtime_error("The video encoder stopped before finalization.");
-    state.nextPts = pts + durationPts;
-    ++state.frameCount;
+  } catch (const VideoEncodeFailure&) {
+    throw;
   } catch (const std::runtime_error& error) {
-    state.failed = true;
-    if (state.hardwareInfo.backend != VideoHardwareBackend::Software)
-      throw std::runtime_error(describeHardwareVideoFailure(state.hardwareInfo.backend,
-          state.hardwareInfo.device, error.what()));
-    throw;
-  } catch (...) {
-    state.failed = true;
-    throw;
+    throw state.codecFailure(error.what());
   }
+  state.nextPts = pts + durationPts;
+  ++state.frameCount;
+  state.failed = false;
   return mapped;
 }
 
@@ -630,25 +643,26 @@ void VideoEncoder::finish() {
   auto& state = *impl_;
   if (state.finished) return;
   if (state.failed || state.nextPts == 0) throw std::logic_error("The video encoder has no complete export to finalize.");
+  state.failed = true;
   try {
     requireResult(avcodec_send_frame(state.codec.get(), nullptr), "Could not drain the video encoder");
     if (state.receivePackets() != AVERROR_EOF || !state.pending.empty())
       throw std::runtime_error("The video encoder did not flush every submitted frame.");
-    requireResult(av_write_trailer(state.muxer.get()), "Could not finalize the video container");
-    avio_flush(state.io.get());
-    requireResult(state.io->error, "Could not flush the encoded video data");
-    state.output->commit();
-    state.finished = true;
+  } catch (const VideoEncodeFailure&) {
+    throw;
   } catch (const std::runtime_error& error) {
-    state.failed = true;
-    if (state.hardwareInfo.backend != VideoHardwareBackend::Software)
-      throw std::runtime_error(describeHardwareVideoFailure(state.hardwareInfo.backend,
-          state.hardwareInfo.device, error.what()));
-    throw;
-  } catch (...) {
-    state.failed = true;
-    throw;
+    throw state.codecFailure(error.what());
   }
+  state.requireOutput(av_write_trailer(state.muxer.get()), "Could not finalize the video container");
+  avio_flush(state.io.get());
+  state.requireOutput(0, "Could not flush the encoded video data");
+  try {
+    state.output->commit();
+  } catch (const std::runtime_error& error) {
+    throw VideoEncodeFailure(error.what());
+  }
+  state.finished = true;
+  state.failed = false;
 }
 
 bool VideoEncoder::backendAvailable() noexcept { return true; }

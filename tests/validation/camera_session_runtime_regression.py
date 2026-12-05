@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import re
 import struct
 import subprocess
@@ -703,17 +704,98 @@ def ros_odd_h264(args):
     return {"summary": summary, "archive": recording, "sample": evidence, "samplePng": str(png)}
 
 
+def ros_h264_byte_limit(args):
+    robot, camera, optical_frame = "byte-limit-robot", "detail-camera", "detail_optical"
+    identity = {"robotId": robot, "cameraId": camera}
+    width, height, cap, interval = 960, 540, 65_536, 50_000_000
+    snapshot, job, session = (args.output / name for name in ("camera.bin", "record-job.json", "session"))
+    write_json(args.output / "feeds.json", {"version": 1, "feeds": [{**identity, "source": "ros2",
+        "snapshot": snapshot.name, "opticalFrame": optical_frame, "staleMs": 1800}]})
+    write_json(job, {"version": 1, "cameraConfig": "feeds.json", "segmentBytes": cap, "segmentMs": 1000,
+        "tracks": [{**identity, "mode": "reencode", "encoding": "h264Mp4", "nominalDurationNs": interval,
+                    "clock": {"domain": "ros", "sourceAnchorNs": 42 * NANOSECONDS, "sessionAnchorNs": 0,
+                              "provenance": "fixtureCalibration"}}]})
+    calibration = {**CALIBRATION, "k": [600, 0, width / 2, 0, 600, height / 2, 0, 0, 1],
+        "p": [600, 0, width / 2, 0, 0, 600, height / 2, 0, 0, 0, 1, 0],
+        "roi": {**CALIBRATION["roi"], "width": width, "height": height}}
+    calibration_id = hashlib.sha256(encode_json({"opticalFrame": optical_frame, "width": width, "height": height,
+                                                "calibration": calibration})).hexdigest()
+    metadata = {**identity, "schema": "container.ros-camera-snapshot", "version": 1, "session": "01" * 16,
+        "width": width, "height": height, "encoding": "rgb8", "opticalFrame": optical_frame,
+        "calibrationId": calibration_id, "calibration": calibration, "droppedImages": 0}
+    env = dict(os.environ, CONTAINER_VIDEO_ENCODE="vulkan", CONTAINER_VIDEO_DECODE="software")
+    env.setdefault("CONTAINER_VIDEO_ENCODE_DEVICE", "0")
+    track = session / "track-000"
+    checkpoint = [track / f"segment-000001.{suffix}" for suffix in ("mp4", "json")]
+    track_status = track / "track.status.json"
+    log = args.output / "record-ros-h264-byte-limit.log"
+    color = (34, 162, 210)
+    flat = bytes(color) * width * height
+    noise = random.Random(463018)
+    first = checkpoint_hashes = None
+    with ExitStack() as stack:
+        recorder = start(stack, args.output, log.stem, [args.renderer, "--record-camera-session", job, "9", session], env=env)
+        wait_recording(recorder, (session / "session.json").is_file, "the ROS session manifest")
+        for sequence in range(1, 88):
+            if recorder.poll() is not None:
+                break
+            if first is None and track_status.is_file():
+                first = json.loads(track_status.read_bytes())
+                require(first["state"] == "recording" and first["segments"] == 1, f"No earlier checkpoint: {first}")
+                checkpoint_hashes = [hashlib.sha256(path.read_bytes()).hexdigest() for path in checkpoint]
+            require(first or sequence <= 42, f"No flat segment checkpoint. See {log}")
+            tick = (sequence - 1) * interval
+            publish_ros_snapshot(snapshot, {**metadata, "sequence": sequence,
+                "acquisitionStamp": {"seconds": 42 + tick // NANOSECONDS, "nanoseconds": tick % NANOSECONDS},
+                "receivedUnixNanoseconds": time.time_ns()}, noise.randbytes(len(flat)) if first else flat)
+            time.sleep(0.085)
+        require(recorder.wait(timeout=12) == 1, f"Expected a failed recording exit. See {log}")
+
+    summary = json.loads(log.read_bytes().splitlines()[-1])
+    final, = summary["tracks"]
+    recording = inspect_session(args, session)
+    write_json(args.output / "recording.json", recording)
+    archived = index_tracks(recording, ((robot, camera),))[(robot, camera)]
+    require(final["detail"] == f"The encoded video exceeds its configured byte limit of {cap} bytes.",
+            f"Wrong late failure: {final}")
+    require(summary["state"] == recording["state"] == final["state"] == "failed" and
+            final == archived["recordingStatus"] == json.loads(track_status.read_bytes()), "Failure status did not survive reopen")
+    segment, = archived["segments"]
+    hardware, failed = segment["encodeHardware"], final["failedEncodeHardware"]
+    require(hardware == final["encodeHardware"] == first["encodeHardware"] and
+            hardware["backend"] == failed["backend"] == "vulkan" and hardware["device"] == failed["device"] and
+            hardware["vulkanDeviceUuid"] and hardware["vulkanDeviceUuid"] == failed["vulkanDeviceUuid"], final)
+    require(final["writtenFrames"] == first["writtenFrames"] == segment["frameCount"] < final["observedFrames"] and
+            final["segments"] == 1 and segment["mediaBytes"] < cap and not recording["incompleteTail"] and
+            set(track.iterdir()) == {*checkpoint, track_status} and
+            checkpoint_hashes == [hashlib.sha256(path.read_bytes()).hexdigest() for path in checkpoint],
+            "The failed segment altered an earlier checkpoint or left unpublished files")
+    frame = segment["frames"][0]
+    png = args.output / "earlier-segment.png"
+    sample = json.loads(command([args.renderer, "--sample-camera-session", session, str(frame["sessionNs"]), robot, camera, png]))
+    sampled, = sample["tracks"]
+    require(sampled["status"] == "available" and sampled["frame"] == frame, "Could not reopen the committed frame")
+    with Image.open(png) as decoded:
+        pixel = decoded.convert("RGB").getpixel((width // 2, height // 2))
+        require(decoded.size == (width, height) and max(abs(a - b) for a, b in zip(pixel, color, strict=True)) <= 6,
+                f"The committed frame no longer decodes to the source color: {pixel}")
+    return {"summary": summary, "archive": recording, "sample": sample, "checkpointSha256": checkpoint_hashes}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     for name in ["mediamtx", "ffmpeg", "ffprobe"]:
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--renderer", type=Path, help="Omit to verify the synthetic RTSP fixture only")
-    parser.add_argument("--ros-odd-h264", action="store_true", help="Test ROS H.264 dimension rejection without RTSP or FFmpeg tools")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--ros-odd-h264", action="store_true", help="Test ROS H.264 dimension rejection without RTSP or FFmpeg tools")
+    modes.add_argument("--ros-h264-byte-limit", action="store_true", help="Test a late Vulkan H.264 segment byte-limit failure")
     args = parser.parse_args()
-    if args.ros_odd_h264:
+    ros_check = ros_odd_h264 if args.ros_odd_h264 else ros_h264_byte_limit if args.ros_h264_byte_limit else None
+    if ros_check:
         if args.renderer is None:
-            parser.error("--ros-odd-h264 requires --renderer")
+            parser.error("ROS camera checks require --renderer")
     elif any(getattr(args, name) is None for name in ("mediamtx", "ffmpeg", "ffprobe")):
         parser.error("the RTSP fixture requires --mediamtx, --ffmpeg and --ffprobe")
     args.output = args.output.resolve()
@@ -722,9 +804,9 @@ def main():
         if executable is not None:
             setattr(args, name, executable.resolve(strict=True))
     args.output.mkdir(parents=True, exist_ok=False)
-    if args.ros_odd_h264:
-        write_json(args.output / "result.json", ros_odd_h264(args))
-        print(f"ROS H.264 dimension regression passed. Evidence written to {args.output}")
+    if ros_check:
+        write_json(args.output / "result.json", ros_check(args))
+        print(f"ROS H.264 regression passed. Evidence written to {args.output}")
         return
     fixtures = make_fixtures(args)
     if args.renderer is not None:

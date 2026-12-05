@@ -6,6 +6,7 @@
 
 #include <optional>
 #include <span>
+#include <stdexcept>
 
 namespace container::video {
 
@@ -28,6 +29,12 @@ struct VideoEncoderSettings {
 
 struct VideoEncoderTimestamp {
   int64_t pts{}, durationPts{};
+};
+
+// Failure after encoder setup. The message describes the operation without including output paths.
+class VideoEncodeFailure : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
 };
 
 // Reuses one Vulkan device or a confirmed unsupported profile across segments
