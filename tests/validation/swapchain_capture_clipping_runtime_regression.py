@@ -137,20 +137,24 @@ def compare(controls, samples, mode, kind, force):
         midpoint = control.shape[1] // 2
         if mode == "covered":
             np.testing.assert_array_equal(sample[:, :midpoint], control[:, :midpoint])
-    # Frame 5 should overwrite bright EXR history with black at the same extent.
-    # Frame 7 shows missing lit PNG pixels on the replacement swapchain.
-    frame = 5 if kind == "radiance" else 7
-    start = controls[frame].shape[1] // 2 if mode == "covered" else 0
-    affected = samples[frame][:, start:] != controls[frame][:, start:]
-    changed_pixels = int(np.count_nonzero(np.any(affected, axis=-1)))
-    require(changed_pixels > 1000,
-            f"No pixel loss or stale radiance in forced {mode} {kind}, frame {frame}")
+    # Frame 7 exercises the replacement swapchain for every capture type.
+    # Frame 5 also exercises stale EXR history at the original extent.
+    witness_frames = (5, 7) if kind == "radiance" else (7,)
+    changed_pixels = {}
+    for frame in witness_frames:
+        start = controls[frame].shape[1] // 2 if mode == "covered" else 0
+        affected = samples[frame][:, start:] != controls[frame][:, start:]
+        changed_pixels[frame] = int(np.count_nonzero(np.any(affected, axis=-1)))
+        require(changed_pixels[frame] > 1000,
+                f"No pixel loss or stale radiance in forced {mode} {kind}, frame {frame}")
     if kind == "radiance":
         x, y = START[0] // 2 + 20, START[1] // 2
         np.testing.assert_allclose(controls[3][y, x], [4, 2, 1], atol=.008, rtol=0)
         np.testing.assert_allclose(controls[5][y, x], [0, 0, 0], atol=.008, rtol=0)
         np.testing.assert_array_equal(samples[5][y, x], controls[3][y, x])
-    return changed_pixels
+        x, y = REPLACEMENT[0] // 2 + 20, REPLACEMENT[1] // 2
+        np.testing.assert_allclose(controls[7][y, x], [4, 2, 1], atol=.008, rtol=0)
+    return changed_pixels[witness_frames[0]]
 
 
 def main():
