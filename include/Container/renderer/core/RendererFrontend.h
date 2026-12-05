@@ -980,6 +980,8 @@ private:
   std::shared_ptr<VideoExportState> videoExport_;
   struct LiveCamerasState;
   std::shared_ptr<LiveCamerasState> liveCameras_;
+  struct RetiredCameraWorkspaces;
+  std::shared_ptr<RetiredCameraWorkspaces> retiredCameraWorkspaces_;
   struct CameraPlacementState;
   std::shared_ptr<CameraPlacementState> cameraPlacement_;
   struct PhotoRegistrationState;
@@ -1524,7 +1526,9 @@ private:
   void restoreReviewSceneObjects(const util::ReviewSceneObjects&);
   void captureReviewSceneObjects(util::ReviewProject&, bool samplePlayingPosition) const;
   void captureReviewCameraLayout(util::ReviewProject&, bool requireReady) const;
+  void prepareReviewCameraWorkspaceSwitch();
   void restoreReviewCameraLayout(const util::ReviewProject&);
+  void shutdownLiveCameraWorkspaces();
   [[nodiscard]] bool hasReviewCameraLayout() const;
   [[nodiscard]] std::vector<ui::ReviewInspectionCameraCandidate> reviewInspectionCameraEvidenceCandidates() const;
   [[nodiscard]] ui::ReviewInspectionCameraEvidence queryReviewInspectionCameraEvidence(

@@ -8977,7 +8977,7 @@ void RendererFrontend::shutdown() {
   retireReviewSceneObjectResources();
   authoredScene_.reset();
   authoredBim_.reset();
-  liveCameras_.reset();
+  shutdownLiveCameraWorkspaces();
   videoReview_.reset();
   videoExport_.reset();
   if (subs_.guiManager) {

@@ -135,7 +135,7 @@ class Worker {
       setState(CameraFeedState::Unavailable, "Could not start this camera worker.");
     }
   }
-  void requestStop() { thread_.request_stop(); }
+  void requestStop() noexcept { thread_.request_stop(); }
 
   CameraFeedSnapshot snapshot() const {
     const std::lock_guard lock(mutex_);
@@ -467,7 +467,10 @@ Json cameraFeedTelemetry(const CameraFeedSnapshot& snapshot) {
 struct LiveCameraFeeds::Impl {
   std::vector<std::unique_ptr<Worker>> workers;
 
-  ~Impl() { for (const auto& worker : workers) worker->requestStop(); }
+  ~Impl() { requestStop(); }
+  void requestStop() noexcept {
+    for (const auto& worker : workers) worker->requestStop();
+  }
 };
 
 LiveCameraFeeds::LiveCameraFeeds(const CameraFeedConfiguration& configuration, std::shared_ptr<CameraFeedObserver> observer,
@@ -491,5 +494,6 @@ std::vector<CameraFeedSnapshot> LiveCameraFeeds::snapshots() const {
 void LiveCameraFeeds::acknowledge(std::size_t feed, std::uint64_t serial) { impl_->workers.at(feed)->acknowledge(serial); }
 void LiveCameraFeeds::setEnabled(std::size_t feed, bool enabled) { impl_->workers.at(feed)->setEnabled(enabled); }
 void LiveCameraFeeds::reconnect(std::size_t feed) { impl_->workers.at(feed)->reconnect(); }
+void LiveCameraFeeds::requestStop() noexcept { impl_->requestStop(); }
 
 } // namespace container::video
