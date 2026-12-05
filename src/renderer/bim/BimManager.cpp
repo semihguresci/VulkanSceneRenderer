@@ -2196,8 +2196,8 @@ void BimManager::clearSectionClipCapGeometry(const RetireOverlayReaders& retireR
   sectionClipCapDrawData_ = {};
   sectionClipCapVertices_.clear();
   sectionClipCapIndices_.clear();
-  sectionClipCapComponentVisibility_.reset();
-  sectionClipCapBuildOptionsValid_ = false;
+  sectionClipCapFilter_ = {};
+  sectionClipCapCacheValid_ = false;
 }
 
 void BimManager::clearCoordinationMarkerGeometry(const RetireOverlayReaders& retireReaders) {
@@ -2611,12 +2611,15 @@ bool BimManager::rebuildSectionPlaneVisualGeometry(glm::vec4 plane, float size,
 
 bool BimManager::rebuildSectionClipCapGeometry(
     const BimSectionCapBuildOptions &options, const RetireOverlayReaders &retireReaders,
-    const std::shared_ptr<const std::vector<uint8_t>> &componentVisibility) {
-  if (sectionClipCapBuildOptionsValid_ &&
+    const BimDrawFilter &filter) {
+  auto visibility = filter;
+  const bool budgetUsesSelection = filter.drawBudgetEnabled && filter.drawBudgetMaxObjects > 0u;
+  if (!filter.hideSelection && !filter.isolateSelection && !budgetUsesSelection)
+    visibility.selectedObjectIndex = std::numeric_limits<uint32_t>::max();
+  if (sectionClipCapCacheValid_ && sectionClipCapMetadataRevision_ == metadataRevision() &&
       sameSectionCapBuildOptions(sectionClipCapBuildOptions_, options) &&
-      sectionClipCapComponentVisibility_ == componentVisibility &&
-      sectionClipCapDrawData_.valid()) {
-    return true;
+      bimDrawFiltersEqual(sectionClipCapFilter_, visibility)) {
+    return sectionClipCapDrawData_.valid();
   }
   clearSectionClipCapGeometry(retireReaders);
   if (vertices_.empty() || indices_.empty() || objectData_.empty() ||
@@ -2754,14 +2757,15 @@ bool BimManager::rebuildSectionClipCapGeometry(
 
   BimSectionCapBuilder sectionCapBuilder;
   std::vector<BimSectionCapTriangle> triangles;
+  const auto filterInputs = drawFilterStateInputs();
   for (uint32_t objectIndex = 0u; objectIndex < elementMetadata_.size();
        ++objectIndex) {
     const BimElementMetadataView &metadata = elementMetadata_[objectIndex];
     if (metadata.geometryKind != BimGeometryKind::Mesh ||
-        !bimComponentVisible(componentVisibility, objectIndex) ||
         objectIndex >= objectData_.size() ||
         objectIndex >= objectDrawCommandOffsets_.size() ||
-        objectIndex >= objectDrawCommandCounts_.size()) {
+        objectIndex >= objectDrawCommandCounts_.size() ||
+        !drawFilterState_->objectMatchesFilter(objectIndex, visibility, filterInputs)) {
       continue;
     }
 
@@ -2817,8 +2821,12 @@ bool BimManager::rebuildSectionClipCapGeometry(
     }
   }
 
+  // An unchanged plane and filter can legitimately have no visible caps.
+  sectionClipCapBuildOptions_ = options;
+  sectionClipCapFilter_ = std::move(visibility);
+  sectionClipCapMetadataRevision_ = metadataRevision();
+  sectionClipCapCacheValid_ = true;
   if (sectionClipCapVertices_.empty() || sectionClipCapIndices_.empty()) {
-    clearSectionClipCapGeometry(retireReaders);
     return false;
   }
 
@@ -2835,10 +2843,7 @@ bool BimManager::rebuildSectionClipCapGeometry(
       sectionClipCapVertexBuffer_.buffer, 0, vertexBufferSize};
   sectionClipCapDrawData_.indexSlice = container::gpu::BufferSlice{
       sectionClipCapIndexBuffer_.buffer, 0, indexBufferSize};
-  sectionClipCapBuildOptions_ = options;
-  sectionClipCapComponentVisibility_ = componentVisibility;
-  sectionClipCapBuildOptionsValid_ = sectionClipCapDrawData_.valid();
-  return sectionClipCapBuildOptionsValid_;
+  return sectionClipCapDrawData_.valid();
 }
 
 std::optional<BimElementMetadataView>
@@ -7023,7 +7028,7 @@ bool BimManager::setObjectTransforms(
   if (!runtimeObjectTransforms_.apply(objectData_, elementMetadata_, updates,
                                       temporalRootTranslation_))
     return false;
-  sectionClipCapBuildOptionsValid_ = false;
+  sectionClipCapCacheValid_ = false;
   ++transformRevision_;
   ++objectDataRevision_;
   for (const auto index : changed) objectRowRevisions_[index] = objectDataRevision_;
@@ -7054,7 +7059,7 @@ void BimManager::setRootTranslation(glm::vec3 translation) {
     object.boundingSphere += glm::vec4(delta, 0);
   }
   temporalRootTranslation_ = translation;
-  sectionClipCapBuildOptionsValid_ = false;
+  sectionClipCapCacheValid_ = false;
   ++transformRevision_;
   fullObjectRevision_ = ++objectDataRevision_;
 }

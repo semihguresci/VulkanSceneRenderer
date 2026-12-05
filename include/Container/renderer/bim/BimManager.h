@@ -1050,7 +1050,7 @@ public:
       glm::vec4 sectionPlane, const gpu::SceneClipState &boxClip) const;
   bool rebuildSectionClipCapGeometry(
       const BimSectionCapBuildOptions &options, const RetireOverlayReaders &retireReaders,
-      const std::shared_ptr<const std::vector<uint8_t>> &componentVisibility = {});
+      const BimDrawFilter &filter);
   void clearSectionClipCapGeometry(const RetireOverlayReaders& retireReaders);
   [[nodiscard]] const BimSectionClipCapDrawData &
   sectionClipCapDrawData() const {
@@ -1370,8 +1370,9 @@ private:
   container::gpu::AllocatedBuffer sectionClipCapVertexBuffer_{};
   container::gpu::AllocatedBuffer sectionClipCapIndexBuffer_{};
   BimSectionCapBuildOptions sectionClipCapBuildOptions_{};
-  std::shared_ptr<const std::vector<uint8_t>> sectionClipCapComponentVisibility_;
-  bool sectionClipCapBuildOptionsValid_{false};
+  BimDrawFilter sectionClipCapFilter_{};
+  uint64_t sectionClipCapMetadataRevision_{};
+  bool sectionClipCapCacheValid_{false};
   std::vector<container::geometry::Vertex> coordinationMarkerVertices_{};
   std::vector<uint32_t> coordinationMarkerIndices_{};
   container::gpu::AllocatedBuffer coordinationMarkerVertexBuffer_{};
