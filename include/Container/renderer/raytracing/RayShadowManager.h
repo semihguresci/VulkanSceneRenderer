@@ -74,7 +74,8 @@ public:
   // Call before update. Surface consumers share the shadow AS, including when
   // shadow mode is Raster, without enabling shadow tracing/history images.
   void requestSurfaceScene(bool requested,
-                           uint64_t budgetBytes = 128ull * 1024 * 1024);
+                           uint64_t budgetBytes = 128ull * 1024 * 1024,
+                           bool adaptiveBudget = false);
   void update(uint32_t image, const container::gpu::CameraData &camera,
               const FrameResources &frame, VkDescriptorSet sceneSet,
               VkDescriptorSet lightSet,

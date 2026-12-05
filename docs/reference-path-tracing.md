@@ -16,13 +16,18 @@ be enabled. This compute implementation requires neither a ray-tracing pipeline
 nor floating-point image atomics. Unavailable ray queries select deferred raster;
 resource-allocation failure also selects the complete deferred graph with a reason.
 
-When a large scene exceeds the ray-surface metadata budget, edit **Ray surface
-budget (MiB)** in **Scene Controls** and press Enter. Both reference engines
-retry from the current view using this same limit. The setting is shared with
-DDGI and corresponds to `--ddgi-surface-memory-mb` for scripted runs. The
-default uses one sixteenth of the selected GPU's largest device-local heap,
-bounded by 1 GiB and the device's storage buffer range. The renderer allocates
-metadata as needed up to the cap. [Belval district example](belval-district-map.md)
+**Adaptive ray surface budget** in **Scene Controls** admits new ray metadata
+uploads against available Vulkan memory. When the driver exposes live heap
+budgets, the renderer checks the heap for each new metadata buffer and reserves
+half its remaining space for other allocations. Already-admitted geometry stays
+active while its draw and transform data are unchanged. The adaptive ceiling is
+one eighth of the GPU's largest device-local heap, up to 2 GiB.
+
+On devices without live budgets, automatic mode uses the GPU-sized startup
+cap. To select a fixed cap, edit **Ray surface budget (MiB)** and press Enter,
+or launch with `--ddgi-surface-memory-mb`. Presets also load a fixed cap.
+Both reference engines and DDGI share this setting. Each buffer still has to
+fit the device's storage-buffer limit. [Belval district example](belval-district-map.md)
 
 For deterministic captures, use `--render-technique path-tracing --path-spp 4
 --path-samples 512 --path-bounces 8 --path-seed 1`. Samples per frame are bounded

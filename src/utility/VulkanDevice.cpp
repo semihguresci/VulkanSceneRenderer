@@ -509,6 +509,9 @@ void VulkanDevice::createLogicalDevice() {
     addEnabledExtension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
   if (opacityMicromapsEnabled_)
     addEnabledExtension(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
+  memoryBudgetEnabled_ = hasExtension(availableExtensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+  if (memoryBudgetEnabled_)
+    addEnabledExtension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 
   bool enablePerformanceQuery = false;
   for (const char* optionalExtension : createInfo_.optionalExtensions) {

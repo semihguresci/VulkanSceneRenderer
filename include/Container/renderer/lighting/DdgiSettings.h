@@ -17,6 +17,9 @@ inline constexpr uint64_t kFallbackRaySurfaceBudgetBytes = 128ull * 1024 * 1024;
 // A zero input means that the corresponding device property is unavailable.
 [[nodiscard]] uint64_t defaultRaySurfaceBudgetBytes(uint64_t deviceLocalHeapBytes,
                                                     uint64_t maxStorageBufferRange);
+[[nodiscard]] uint64_t adaptiveRaySurfaceCeilingBytes(uint64_t deviceLocalHeapBytes);
+[[nodiscard]] uint64_t raySurfaceUploadHeadroomBytes(uint64_t heapBudget,
+                                                     uint64_t heapUsage);
 
 enum class DdgiDebugView : uint32_t {
   Off = 0,
@@ -66,6 +69,9 @@ struct DdgiSettings {
   // allocations. The surface budget covers ray-query hit-surface geometry.
   uint64_t payloadBudgetBytes = 64ull * 1024 * 1024;
   uint64_t surfaceBudgetBytes = kFallbackRaySurfaceBudgetBytes;
+  // Persisted presets and explicit numbers use a fixed cap. The application
+  // opts into adaptation when choosing a GPU-sized default.
+  bool adaptiveSurfaceBudget = false;
   bool operator==(const DdgiSettings &) const = default;
 };
 

@@ -269,4 +269,19 @@ TEST(DdgiSettingsTests, ZeroMemoryBudgetsAreInvalidEvenWhenDisabled) {
                           "surfaceBudgetBytes");
 }
 
+TEST(DdgiSettingsTests, AdaptiveRaySurfaceLimitCanGrowAboveStartupDefault) {
+  constexpr uint64_t heap = 7987 * kMiB;
+  EXPECT_EQ(defaultRaySurfaceBudgetBytes(heap, 4 * kGiB - 1), 499 * kMiB);
+  EXPECT_EQ(adaptiveRaySurfaceCeilingBytes(heap), heap / 8);
+  EXPECT_EQ(adaptiveRaySurfaceCeilingBytes(32 * kGiB), 2 * kGiB);
+  EXPECT_EQ(adaptiveRaySurfaceCeilingBytes(0), 0u);
+}
+
+TEST(DdgiSettingsTests, AdaptiveRaySurfaceHeadroomLeavesSpaceAndSaturates) {
+  EXPECT_EQ(raySurfaceUploadHeadroomBytes(8 * kGiB, 4 * kGiB), 2 * kGiB);
+  EXPECT_EQ(raySurfaceUploadHeadroomBytes(8 * kGiB, 8000 * kMiB), 96 * kMiB);
+  EXPECT_EQ(raySurfaceUploadHeadroomBytes(8 * kGiB, 8 * kGiB), 0u);
+  EXPECT_EQ(raySurfaceUploadHeadroomBytes(8 * kGiB, 9000 * kMiB), 0u);
+}
+
 } // namespace

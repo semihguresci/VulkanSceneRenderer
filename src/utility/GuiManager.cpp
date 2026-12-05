@@ -11338,6 +11338,13 @@ void GuiManager::drawSceneControls(
 
   if (container::renderer::isReferenceRayTechnique(activeRenderEngine_)) {
     if (!referencePathStatus_.empty()) ImGui::TextWrapped("%s", referencePathStatus_.c_str());
+    bool adaptiveBudget = ddgiSettings_.adaptiveSurfaceBudget;
+    if (ImGui::Checkbox("Adaptive ray surface budget", &adaptiveBudget)) {
+      auto candidate = ddgiSettings_;
+      candidate.adaptiveSurfaceBudget = adaptiveBudget;
+      trySetDdgiSettings(candidate);
+    }
+    ShowItemTooltip("Size new ray surface uploads from scene demand and available memory. Uses the GPU-sized startup cap if live heap budgets are unavailable.");
     constexpr uint64_t bytesPerMiB = 1024ull * 1024;
     ImS64 raySurfaceBudgetMiB = static_cast<ImS64>(ddgiSettings_.surfaceBudgetBytes / bytesPerMiB);
     if (ImGui::InputScalar("Ray surface budget (MiB)", ImGuiDataType_S64, &raySurfaceBudgetMiB,
@@ -11347,9 +11354,10 @@ void GuiManager::drawSceneControls(
         static_cast<uint64_t>(raySurfaceBudgetMiB) <= std::numeric_limits<uint64_t>::max() / bytesPerMiB) {
       auto candidate = ddgiSettings_;
       candidate.surfaceBudgetBytes = static_cast<uint64_t>(raySurfaceBudgetMiB) * bytesPerMiB;
+      candidate.adaptiveSurfaceBudget = false;
       trySetDdgiSettings(candidate);
     }
-    ShowItemTooltip("Press Enter to apply a positive budget. Ray rendering and DDGI share this memory limit.");
+    ShowItemTooltip("Press Enter to use a fixed cap shared by ray rendering and DDGI.");
     drawReferenceDisplaySelector("Reference display");
     if (activeRenderEngine_ == renderer::RenderTechniqueId::PathTracing) {
       int mode = static_cast<int>(referenceRestirMode_);

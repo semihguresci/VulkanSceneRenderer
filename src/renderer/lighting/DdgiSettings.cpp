@@ -34,6 +34,17 @@ uint64_t defaultRaySurfaceBudgetBytes(uint64_t deviceLocalHeapBytes,
   return budget >= bytesPerMiB ? budget / bytesPerMiB * bytesPerMiB : budget;
 }
 
+uint64_t adaptiveRaySurfaceCeilingBytes(uint64_t deviceLocalHeapBytes) {
+  constexpr uint64_t maxAdaptiveBudget = 2ull * 1024 * 1024 * 1024;
+  return std::min(deviceLocalHeapBytes / 8, maxAdaptiveBudget);
+}
+
+uint64_t raySurfaceUploadHeadroomBytes(uint64_t heapBudget, uint64_t heapUsage) {
+  // Keep the other half available for allocator padding, acceleration
+  // structures, and render resources submitted alongside these buffers.
+  return heapBudget > heapUsage ? (heapBudget - heapUsage) / 2 : 0;
+}
+
 void validateDdgiSettings(const DdgiSettings &settings) {
   const DdgiVolumeSet volumes(settings);
   if (settings.resources.updates.raysPerProbe == 0 ||

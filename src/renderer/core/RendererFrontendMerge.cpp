@@ -493,7 +493,8 @@ bool RendererFrontend::publishSceneMerge(SceneMergeHistory& state,
     const bool giCompatible=pushConstants_.bindless.semanticColorMode==0;
     const bool gi=subs_.ddgiManager && subs_.ddgiManager->wantsScene() && giCompatible &&
         (!graph.renderableNodes().empty() || (subs_.bimManager && subs_.bimManager->hasScene()));
-    ray->requestSurfaceScene(gi,subs_.ddgiManager?subs_.ddgiManager->settings().surfaceBudgetBytes:svc_.config.ddgi.surfaceBudgetBytes);
+    const auto &rayBudget = subs_.ddgiManager ? subs_.ddgiManager->settings() : svc_.config.ddgi;
+    ray->requestSurfaceScene(gi, rayBudget.surfaceBudgetBytes, rayBudget.adaptiveSurfaceBudget);
     std::vector<DrawCommand> meshDraws(controller.opaqueDrawCommands().begin(),controller.opaqueDrawCommands().end());
     if(gi) meshDraws.insert(meshDraws.end(),controller.transparentDrawCommands().begin(),controller.transparentDrawCommands().end());
     std::vector<RaySceneProviderSource> sources;

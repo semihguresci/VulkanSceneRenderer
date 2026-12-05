@@ -13942,10 +13942,10 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
     // transport through transparent geometry request those draws separately.
     const bool includeTransparentRayDraws = giScene || referencePathActive();
     const bool surfaceScene = includeTransparentRayDraws || reflectionScene;
-    subs_.rayShadowManager->requestSurfaceScene(
-        surfaceScene, subs_.ddgiManager
-                     ? subs_.ddgiManager->settings().surfaceBudgetBytes
-                     : svc_.config.ddgi.surfaceBudgetBytes);
+    const auto &rayBudget = subs_.ddgiManager ? subs_.ddgiManager->settings()
+                                              : svc_.config.ddgi;
+    subs_.rayShadowManager->requestSurfaceScene(surfaceScene, rayBudget.surfaceBudgetBytes,
+                                                rayBudget.adaptiveSurfaceBudget);
     if (subs_.guiManager)
       subs_.rayShadowManager->settings() =
           subs_.guiManager->rayShadowSettings();

@@ -830,7 +830,8 @@ bool RendererFrontend::publishMaterialTransaction(MaterialPublication& publicati
     ray=subs_.rayShadowManager->createDetachedGeneration();
     const bool gi=subs_.ddgiManager && subs_.ddgiManager->wantsScene() && pushConstants_.bindless.semanticColorMode==0 &&
         (!sceneGraph_.renderableNodes().empty() || (subs_.bimManager && subs_.bimManager->hasScene()));
-    ray->requestSurfaceScene(gi,subs_.ddgiManager?subs_.ddgiManager->settings().surfaceBudgetBytes:svc_.config.ddgi.surfaceBudgetBytes);
+    const auto &rayBudget = subs_.ddgiManager ? subs_.ddgiManager->settings() : svc_.config.ddgi;
+    ray->requestSurfaceScene(gi, rayBudget.surfaceBudgetBytes, rayBudget.adaptiveSurfaceBudget);
     const bool wants=ray->supported() && (gi || ray->settings().mode!=RayShadowMode::Raster);
     std::vector<DrawCommand> meshDraws(opaque.begin(),opaque.end());if(gi) meshDraws.insert(meshDraws.end(),transparent.begin(),transparent.end());
     std::vector<RaySceneProviderSource> sources;
