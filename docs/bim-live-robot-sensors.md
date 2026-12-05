@@ -438,6 +438,10 @@ published SHA-256 is `a10520afb9358a049ced472f598f4bbefbdf57ae38e0c49e6474518375
 [FFmpeg source revision](https://github.com/FFmpeg/FFmpeg/tree/918444b930d1a89176b21e131d013d26c53748c9) ·
 [Package the matching runtime and sources](build-and-test.md#package-optional-ffmpeg-video-support)
 
+When an export is cancelled, the renderer drains pending Vulkan encoder
+packets and discards them. Retrieving the packets releases FFmpeg's queued
+bitstream buffers before the device closes.
+
 Use the directory containing the Khronos validation manifest as `$layer`.
 Point `$vkLoader` to the Vulkan loader that the build stages beside the renderer.
 
@@ -453,10 +457,11 @@ python -B tests/validation/camera_session_video_hardware_regression.py `
 ```
 
 The export check independently decodes three completed H.264 exports and
-cancels a fourth while the Vulkan encoder is active. The recorder check decodes
-the published segments and checks that one Vulkan encode device per track
-serves successive checkpoints. Both checks require Vulkan encoding and reject
-validation errors, including errors during device shutdown.
+cancels a fourth while the Vulkan encoder is active, verifying that neither
+the movie nor its receipt is published. The recorder check decodes the published
+segments and checks that one Vulkan encode device per track serves successive
+checkpoints after the first RTP timestamp. Both checks require Vulkan encoding
+and reject validation errors, including errors during device shutdown.
 
 #### Four-track Windows results
 

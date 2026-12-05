@@ -341,11 +341,14 @@ def verify_active_vulkan_cancellation(args, renderer, work):
         validation.update(allNativeMessages=log.read_text(encoding="utf-8", errors="replace"),
                           validationClean=validation["passed"])
         report["vulkanValidation"] = validation
-        assert code == 130, f"Active offline encode did not report cancellation130: {code}, {log}"
+        assert code == 130, f"Active offline encode did not report cancellation (exit 130): {code}, {log}"
         assert not movie.exists() and not Path(f"{movie}.video.json").exists(), movie
         assert not list(work.glob(".container-video-*")), "Cancelled encode retained staging artifacts"
         assert hashes(pngs) == original, "Cancelled encoding changed the source charts"
-        assert validation["passed"] and not validation_log_error(validation["allNativeMessages"]), validation
+        assert validation["passed"] and not validation["uniqueVuids"] and not validation_log_error(
+            validation["allNativeMessages"]), (
+                "Vulkan encode cancellation validation failed; see retained native log",
+                validation["uniqueVuids"], log)
         report.update(passed=True, outputPublished=False, receiptPublished=False, stagingRemoved=True)
         return report
     except BaseException as error:
@@ -365,7 +368,10 @@ def verify_vulkan_teardown_validation(args, renderer, ffmpeg, ffprobe, work):
         for index in range(3):
             directory = work / f"completed-{index + 1}"
             directory.mkdir()
-            report["completedExports"].append(verify_vulkan_profile_validation(args, renderer, ffmpeg, ffprobe, directory))
+            encoding = verify_vulkan_profile_validation(args, renderer, ffmpeg, ffprobe, directory)
+            report["completedExports"].append(encoding)
+            assert encoding["vulkanValidation"]["validationClean"] and not encoding["vulkanValidation"]["uniqueVuids"], (
+                "Vulkan encode completion validation failed; see retained native log", directory)
         report["activeCancellation"] = verify_active_vulkan_cancellation(args, renderer, work / "active-cancellation")
         report["passed"] = True
         return report

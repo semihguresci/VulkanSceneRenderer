@@ -573,10 +573,19 @@ def main():
         if args.strict_vulkan_checkpoints:
             policy = result["policies"]["vulkan"]
             trace = policy["checkpointDeviceTrace"]
-            require(trace["expectedDecodeDeviceOpens"] == 0 and trace["actualDeviceOpens"] == len(TRACKS)
-                    and all(track["closures"] == ["checkpoint"] * track["ordinaryCheckpoints"] + ["stop"]
-                            for track in trace["tracks"].values()),
-                    f"Expected one retained Vulkan encoder device per continuously recorded track: {trace}")
+            require(trace["expectedDecodeDeviceOpens"] == 0, "Strict recording must isolate Vulkan encode devices")
+            for camera, track in trace["tracks"].items():
+                closures = track["closures"]
+                frames = policy["tracks"][camera]["segments"]
+                # The RTSP reader can deliver untimestamped frames before its clock is established.
+                if closures[0] == "clockDiscontinuity":
+                    require(all(frame["sourcePts"] is None for frame in frames[0]["frames"])
+                            and frames[1]["frames"][0]["sourcePts"] is not None,
+                            f"{camera} changed its clock after timestamped capture began: {track}")
+                    closures = closures[1:]
+                require(track["ordinaryCheckpoints"] >= 2
+                        and closures == ["checkpoint"] * track["ordinaryCheckpoints"] + ["stop"],
+                        f"{camera} did not retain one encoder device across successive checkpoints: {track}")
             uuids = {segment["encodeHardware"]["vulkanDeviceUuid"] for track in policy["tracks"].values()
                      for segment in track["segments"]}
             require(len(uuids) == 1 and UUID(next(iter(uuids))).int != 0,
