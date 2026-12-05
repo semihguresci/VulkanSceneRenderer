@@ -59,23 +59,8 @@ fs::path environmentPath(const char* name) {
   return {};
 }
 
-fs::path runningExecutable() {
-#ifdef _WIN32
-  std::wstring name(32768, L'\0');
-  const auto length = GetModuleFileNameW(nullptr, name.data(), static_cast<DWORD>(name.size()));
-  if (length == 0 || length >= name.size()) return {};
-  name.resize(length);
-  return fs::path(name);
-#else
-  std::error_code error;
-  const auto executable = fs::canonical("/proc/self/exe", error);
-  if (error) return {};
-  return executable;
-#endif
-}
-
 fs::path peerRenderer() {
-  const auto executable = runningExecutable();
+  const auto executable = util::executablePath();
   if (executable.empty()) return {};
 #ifdef _WIN32
   return executable.parent_path() / "VulkanSceneRenderer.exe";
@@ -418,7 +403,7 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
                                                              {"configuration", build.configuration}};
   bool captureChecksPassed = false;
   try {
-    const auto executable = runningExecutable();
+    const auto executable = util::executablePath();
     const auto hash = util::FingerprintFileContent(executable);
     captureApp["build"] = {{"sha256", hash.digest}, {"byteSize", hash.byteSize}};
     if (const auto packageDocument = readPackageBuildDocument(executable, captureApp)) {
@@ -536,8 +521,11 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
     checkRenderer();
   } catch (const RendererStartupError& error) {
     renderer["status"] = "startup-failed";
+    const auto* action = error.exitStatus == detail::windowsPathTooLongExitStatus
+        ? "Move the runtime to a shorter Windows path."
+        : "Restore the complete matching Windows x64 package. Check the Microsoft Visual C++ x64 Redistributable and the Vulkan 1.4 loader prerequisites.";
     renderer["error"] = {{"stage", "renderer-startup"}, {"message", error.what()}, {"exitStatus", error.exitStatus},
-        {"action", "Restore the complete matching Windows x64 package. Check the Microsoft Visual C++ x64 Redistributable and the Vulkan 1.4 loader prerequisites."}};
+        {"action", action}};
   } catch (const std::exception& error) {
     renderer["error"] = {{"message", safeDiagnostic(error.what())},
                          {"action", "Use the matching VulkanSceneRenderer from the complete dataset capture package."}};

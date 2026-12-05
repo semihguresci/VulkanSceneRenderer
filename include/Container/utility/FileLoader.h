@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Container/utility/NativeFilePath.h"
+
 #include <expected>
 #include <cstddef>
 #include <filesystem>
@@ -20,7 +22,7 @@ namespace container::util {
  * @throws std::runtime_error on failure
  */
 [[nodiscard]] inline std::vector<char> readFile(const std::filesystem::path& path) {
-  std::ifstream file(path, std::ios::ate | std::ios::binary);
+  std::ifstream file(nativeFilePath(path), std::ios::ate | std::ios::binary);
 
   if (!file.is_open()) {
     throw std::runtime_error("Failed to open file: " + path.string());
@@ -52,7 +54,7 @@ namespace container::util {
  */
 [[nodiscard]] inline std::expected<std::vector<char>, std::string> tryReadFile(
     const std::filesystem::path& path) {
-  std::ifstream file(path, std::ios::ate | std::ios::binary);
+  std::ifstream file(nativeFilePath(path), std::ios::ate | std::ios::binary);
 
   if (!file.is_open()) {
     return std::unexpected("Failed to open file: " + path.string());

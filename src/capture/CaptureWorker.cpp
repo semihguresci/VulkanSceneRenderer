@@ -4,6 +4,7 @@
 #include "Container/capture/LocalCapture.h"
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/ContentFingerprint.h"
+#include "Container/utility/NativeFilePath.h"
 #include "Container/utility/Platform.h"
 
 #include <algorithm>
@@ -46,8 +47,9 @@ Json fingerprint(const fs::path& path) {
 }
 
 Json readObject(const fs::path& path) {
-  std::ifstream input(path, std::ios::binary);
-  if (!input || fs::file_size(path) > (64u << 20))
+  const auto filePath = util::nativeFilePath(path);
+  std::ifstream input(filePath, std::ios::binary);
+  if (!input || fs::file_size(filePath) > (64u << 20))
     invalid("cannot read capture metadata " + util::pathToUtf8(path));
   try {
     auto result = Json::parse(input);
@@ -163,6 +165,8 @@ std::wstring quoteArgument(const std::wstring& argument) {
 const char* rendererStartupMessage(uint32_t status) noexcept {
   // CreateProcess can succeed before Windows resolves the renderer's DLL imports.
   switch (status) {
+    case windowsPathTooLongExitStatus:
+      return "Windows could not start the renderer because a startup path was too long.";
     case 0xC0000135u: // STATUS_DLL_NOT_FOUND
       return "Windows could not start the renderer because a required DLL was missing.";
     case 0xC0000138u: // STATUS_ORDINAL_NOT_FOUND
@@ -185,7 +189,8 @@ uint32_t runProcess(const std::vector<fs::path>& arguments, const fs::path& log,
     command += quoteArgument(arg.native());
   }
   SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-  const Handle stream(CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit, CREATE_ALWAYS,
+  const auto nativeLog = util::nativeFilePath(log);
+  const Handle stream(CreateFileW(nativeLog.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit, CREATE_ALWAYS,
                                  FILE_ATTRIBUTE_NORMAL, nullptr));
   if (stream.value == INVALID_HANDLE_VALUE) winProcessError("open renderer diagnostic log");
   const Handle nullInput(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit,
@@ -211,9 +216,14 @@ uint32_t runProcess(const std::vector<fs::path>& arguments, const fs::path& log,
   startup.StartupInfo.hStdInput = nullInput.value;
   startup.lpAttributeList = attributes;
   PROCESS_INFORMATION process{};
+  auto workingDirectory = executable.parent_path();
+  // CreateProcessW still limits the child working directory. Renderer assets
+  // are discovered beside the executable and the capture arguments are absolute.
+  while (workingDirectory.native().size() >= MAX_PATH - 1 && workingDirectory.has_relative_path())
+    workingDirectory = workingDirectory.parent_path();
   if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
                       CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
-                      executable.parent_path().c_str(), &startup.StartupInfo, &process))
+                      workingDirectory.c_str(), &startup.StartupInfo, &process))
     winProcessError("start VulkanSceneRenderer");
   const Handle child(process.hProcess), thread(process.hThread);
   const DWORD wait = WaitForSingleObject(child.value, timeout ? static_cast<DWORD>(timeout->count()) : INFINITE);
@@ -294,7 +304,7 @@ std::string lowercase(std::string value) {
 }
 
 std::string validationFailure(const fs::path& log) {
-  std::ifstream input(log, std::ios::binary);
+  std::ifstream input(util::nativeFilePath(log), std::ios::binary);
   std::array<char, 8192> block{};
   std::string tail;
   while (input.read(block.data(), block.size()) || input.gcount()) {
@@ -310,7 +320,7 @@ std::string validationFailure(const fs::path& log) {
 }
 
 std::string logTail(const fs::path& log, std::streamoff limit) {
-  std::ifstream input(log, std::ios::binary | std::ios::ate);
+  std::ifstream input(util::nativeFilePath(log), std::ios::binary | std::ios::ate);
   std::string tail;
   if (input) {
     const auto end = static_cast<std::streamoff>(input.tellg());
@@ -333,6 +343,11 @@ void capture(const std::vector<fs::path>& args, const fs::path& log, bool valida
     }
     return;
   }
+#ifdef _WIN32
+  if (exitStatus == windowsPathTooLongExitStatus)
+    throw CaptureError(ErrorCode::UnavailableRuntime, std::string(rendererStartupMessage(exitStatus)) +
+                       " Move the runtime to a shorter Windows path.");
+#endif
   const auto tail = logTail(log, 4096);
   const auto lower = lowercase(tail);
   const auto code = lower.contains("no vulkan device") || lower.contains("no compatible vulkan device") ||
@@ -373,7 +388,7 @@ Json probeDatasetRuntime(const fs::path& renderer, const fs::path& staging) {
 
 Json rendererIdentity(const fs::path& renderer) {
   Json shaders = Json::array();
-  const auto directory = renderer.parent_path() / "spv_shaders";
+  const auto directory = util::nativeFilePath(renderer.parent_path() / "spv_shaders");
   if (fs::exists(directory)) {
     std::vector<fs::path> paths;
     for (const auto& entry : fs::directory_iterator(directory)) {

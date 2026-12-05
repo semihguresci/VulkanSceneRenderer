@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Container/utility/NativeFilePath.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -72,19 +74,7 @@ enum class AtomicFilePublication { ReplaceExisting, CreateNew };
 
 #ifdef _WIN32
 inline std::filesystem::path atomicFileNativePath(const std::filesystem::path &path) {
-  auto preferred = path;
-  preferred.make_preferred();
-  if (preferred.native().starts_with(L"\\\\?\\") || preferred.native().starts_with(L"\\\\.\\"))
-    return preferred;
-  auto absolute = std::filesystem::absolute(preferred).lexically_normal();
-  absolute.make_preferred();
-  const auto& text = absolute.native();
-  if (text.size() < MAX_PATH)
-    return preferred;
-  // Extended-length paths must be absolute, with backslashes and no dot segments.
-  if (text.starts_with(L"\\\\"))
-    return std::filesystem::path(L"\\\\?\\UNC\\" + text.substr(2));
-  return std::filesystem::path(L"\\\\?\\" + text);
+  return nativeFilePath(path);
 }
 #endif
 

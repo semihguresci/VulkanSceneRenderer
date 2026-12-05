@@ -12,6 +12,8 @@ namespace container::capture::detail {
 
 struct SamplePlan;
 
+inline constexpr std::uint32_t windowsPathTooLongExitStatus = 0xC0000106u; // STATUS_NAME_TOO_LONG
+
 class RendererStartupError : public std::runtime_error {
  public:
   RendererStartupError(std::uint32_t status, const char* message)

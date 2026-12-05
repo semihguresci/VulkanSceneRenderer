@@ -119,6 +119,11 @@ if(CMAKE_CONFIGURATION_TYPES)
 endif()
 
 include(cmake/LocalCapture.cmake)
+if(WIN32 AND MSVC)
+    # CMake merges manifest sources with the linker-generated UAC manifest.
+    target_sources(${PROJECT_NAME} PRIVATE cmake/WindowsLongPathAware.manifest)
+    target_sources(ContainerCapture PRIVATE cmake/WindowsLongPathAware.manifest)
+endif()
 add_dependencies(ContainerCapture container_renderer_build_revision)
 target_include_directories(ContainerCapture PRIVATE "${CMAKE_BINARY_DIR}/src")
 target_compile_definitions(ContainerCapture PRIVATE CONTAINER_BUILD_CONFIG="$<CONFIG>")

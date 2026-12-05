@@ -346,6 +346,12 @@ To also test an installed ICD for an incompatible adapter, supply
 Windows x64 Vulkan 1.3 loader with `--old-vulkan-loader PATH`. The harness
 uses the supplied DLL only in a scratch copy of the renderer.
 
+On Windows with Win32 long paths enabled, add `--deep-runtime-path` to the ZIP
+check to run the packaged CLI and editor with shader file paths longer than
+260 UTF-16 code units. The test starts both programs from a separate working
+directory and exercises capture and dataset review. Keep the executable paths
+within the Windows loader's launch limit.
+
 ```powershell
 python -B tests/validation/windows_dataset_package_smoke.py `
   --archive out/packages/0.1.0-preview.1/VulkanSceneRenderer-0.1.0-preview.1-windows-x64.zip `
