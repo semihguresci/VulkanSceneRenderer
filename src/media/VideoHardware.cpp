@@ -391,11 +391,36 @@ std::string configureVulkanDecodeImageFlags(AVHWFramesContext& frames) {
   // mutable-format defaults to a profile that may not support those flags.
   constexpr VkImageCreateFlags configurable = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
       VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | VK_IMAGE_CREATE_ALIAS_BIT;
+  VkImageUsageFlags requiredUsage = usage;
+  const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties2>(
+      device->get_proc_addr(device->inst, "vkGetPhysicalDeviceFormatProperties2"));
+  if (properties) {
+    VkFormatProperties3 flags{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+    VkFormatProperties2 supported{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &flags};
+    properties(device->phys_dev, output->format[0], &supported);
+    const bool linear = output->tiling == VK_IMAGE_TILING_LINEAR;
+    const VkFormatFeatureFlags2 features =
+        linear ? (flags.linearTilingFeatures | supported.formatProperties.linearTilingFeatures)
+               : (flags.optimalTilingFeatures | supported.formatProperties.optimalTilingFeatures);
+    // libavutil can add host transfer and other format usages when it
+    // initializes the pool. Without EXTENDED_USAGE, those must also fit
+    // the profile-specific format's usage mask.
+    constexpr std::array optionalImageUsage{
+        std::pair{VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT},
+        std::pair{VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT},
+        std::pair{VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT, VK_IMAGE_USAGE_SAMPLED_BIT},
+        std::pair{VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT, VK_IMAGE_USAGE_STORAGE_BIT},
+        std::pair{VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT, VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT},
+    };
+    for (const auto& [feature, bit] : optionalImageUsage) {
+      if (features & feature) requiredUsage |= bit;
+    }
+  }
   for (const auto& entry : std::span(available).first(count)) {
     const VkImageCreateFlags flags = entry.imageCreateFlags & configurable;
     if (flags && entry.format == output->format[0] && entry.imageType == VK_IMAGE_TYPE_2D &&
         entry.imageTiling == output->tiling &&
-        ((flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) || (entry.imageUsageFlags & usage) == usage)) {
+        ((flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) || (entry.imageUsageFlags & requiredUsage) == requiredUsage)) {
       output->img_flags = flags;
       return {};
     }
