@@ -13265,10 +13265,11 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
     }
   }
   applyPrimaryGeometryLods(p, lodView, rasterLodError);
+  BimDrawFilter bimFilter;
   if (subs_.bimManager && subs_.bimManager->hasScene()) {
     const bool placementDepthFrame = cameraPlacementPreview_.requested &&
         cameraPlacementPreview_.modelOnlyFilter && !screenshot_.pending;
-    const BimDrawFilter bimFilter = placementDepthFrame
+    bimFilter = placementDepthFrame
         ? *cameraPlacementPreview_.modelOnlyFilter : currentBimDrawFilter();
     BimMeshletResidencySettings residencySettings{};
     residencySettings.drawBudgetEnabled = bimFilter.drawBudgetEnabled;
@@ -13717,8 +13718,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
           });
         }
       }
-      if (subs_.bimManager->rebuildSectionClipCapGeometry(capOptions, retireBimOverlayReaders,
-                                                          currentBimDrawFilter().componentVisibility)) {
+      if (subs_.bimManager->rebuildSectionClipCapGeometry(capOptions, retireBimOverlayReaders, bimFilter)) {
         const auto &capData = subs_.bimManager->sectionClipCapDrawData();
         p.bim.sectionClipCapGeometry.scene.vertexSlice = capData.vertexSlice;
         p.bim.sectionClipCapGeometry.scene.indexSlice = capData.indexSlice;
