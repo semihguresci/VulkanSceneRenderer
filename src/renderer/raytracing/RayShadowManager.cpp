@@ -296,22 +296,23 @@ struct RayShadowManager::Impl {
     const auto &geometry = *candidate.geometry;
     const bool reuseGeometry = current && current->geometry.lock() == candidate.geometry;
     const bool reuseSurface = reuseGeometry && current->hasSurfaceData;
-    const std::array<VkDeviceSize, 4> newBuffers{
-        reuseGeometry ? 0 : geometry.triangles.size() * sizeof(RayTriangleData),
-        candidate.instances.instanceData.size() * sizeof(RayInstanceData),
-        reuseSurface ? 0 : geometry.surfaceTriangles.size() * sizeof(RaySurfaceTriangleData),
-        candidate.instances.surfaceInstanceData.size() * sizeof(RaySurfaceInstanceData),
+    struct NewBuffer {
+      VkDeviceSize bytes;
+      bool hostUpload;
     };
+    const std::array<NewBuffer, 4> newBuffers{{
+        {reuseGeometry ? 0 : geometry.triangles.size() * sizeof(RayTriangleData), true},
+        {candidate.instances.instanceData.size() * sizeof(RayInstanceData), true},
+        {reuseSurface ? 0 : geometry.surfaceTriangles.size() * sizeof(RaySurfaceTriangleData), true},
+        {candidate.instances.surfaceInstanceData.size() * sizeof(RaySurfaceInstanceData),
+         !gpuTransforms.producer},
+    }};
     const auto sharing = device->asyncComputeSharingFamilies();
     VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     buffer.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     buffer.sharingMode = sharing.empty() ? VK_SHARING_MODE_EXCLUSIVE : VK_SHARING_MODE_CONCURRENT;
     buffer.queueFamilyIndexCount = static_cast<uint32_t>(sharing.size());
     buffer.pQueueFamilyIndices = sharing.data();
-    VmaAllocationCreateInfo allocation{};
-    allocation.flags = uploadAllocationFlags;
-    allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
-
     VkPhysicalDeviceMemoryBudgetPropertiesEXT budgets{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
     VkPhysicalDeviceMemoryProperties2 memoryProperties{
@@ -319,10 +320,14 @@ struct RayShadowManager::Impl {
     vkGetPhysicalDeviceMemoryProperties2(device->physicalDevice(), &memoryProperties);
     const auto &heaps = memoryProperties.memoryProperties;
     std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> required{};
-    for (const auto bytes : newBuffers) {
+    for (const auto [bytes, hostUpload] : newBuffers) {
       if (!bytes)
         continue;
       buffer.size = std::max<VkDeviceSize>(bytes, 16);
+      VmaAllocationCreateInfo allocation{};
+      allocation.flags = hostUpload ? uploadAllocationFlags : 0;
+      allocation.usage = hostUpload ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
+                                   : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
       uint32_t type{};
       if (vmaFindMemoryTypeIndexForBufferInfo(memory.allocator(), &buffer, &allocation, &type) != VK_SUCCESS ||
           type >= heaps.memoryTypeCount)
