@@ -34,7 +34,10 @@ an upgrade, Setup removes previously packaged DLLs and compiled shaders that
 the new version omits when the installed bytes still match the old package.
 When upgrading from the robotics preview to the ordinary package, Setup
 also removes omitted preview tools, the preview guide, and the example IFC
-when their installed bytes match the previous package inventory.
+when their installed bytes match the previous package inventory. Edited
+preview files that remain in the application folder survive uninstalling the
+ordinary package. If the uninstaller cannot restore a file to its original
+path, it reports the folder where the file was preserved.
 During a robotics preview upgrade, Setup stops if an incoming preview file
 would replace a file whose contents do not match the previous package inventory.
 The error names the file. Move it to your project folder before trying again.

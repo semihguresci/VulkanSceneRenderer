@@ -65,6 +65,8 @@ const
   DirectoryAttribute = $10;
   ReparsePointAttribute = $400;
   InvalidFileAttributes = $FFFFFFFF;
+  FileNotFound = 2;
+  PathNotFound = 3;
   MaxManifestBytes = 1024 * 1024;
   ShaderDirectory = 'spv_shaders/';
   RendererName = 'vulkanscenerenderer.exe';
@@ -82,6 +84,8 @@ type
 var
   UpgradeDirectory: String;
   PreviousRuntime: TRuntimeHashes;
+  PreservedPreviewDirectory: String;
+  PreservedPreviewFiles: TArrayOfString;
 
 function ReadPathAttributes(const Path: String): Cardinal;
   external 'GetFileAttributesW@kernel32.dll stdcall';
@@ -445,4 +449,120 @@ begin
       Log('Could not retire obsolete runtime files. ' + GetExceptionMessage);
     end;
   end;
+end;
+
+function CreatePlainDirectoryTree(const Path: String): Boolean;
+var
+  Parent: String;
+begin
+  Result := PlainDirectoryTree(Path);
+  if Result or (ReadPathAttributes(Path) <> InvalidFileAttributes) then Exit;
+  Parent := ExtractFileDir(Path);
+  if (Parent = '') or (Parent = Path) then Exit;
+  if not CreatePlainDirectoryTree(Parent) then Exit;
+  CreateDir(Path);
+  Result := PlainDirectoryTree(Path);
+end;
+
+function CreatePreviewPreservationDirectory(const Target: String): String;
+var
+  Base: String;
+  Number: Integer;
+begin
+  Base := AddBackslash(Target) + 'Preserved robotics preview files';
+  Result := Base;
+  Number := 1;
+  while ReadPathAttributes(Result) <> InvalidFileAttributes do
+  begin
+    Number := Number + 1;
+    Result := Base + ' (' + IntToStr(Number) + ')';
+  end;
+  if not PlainDirectoryTree(Target) or not CreateDir(Result) or not PlainDirectoryTree(Result) then
+    RaiseException('Could not create the robotics preview preservation folder: ' + Result);
+end;
+
+procedure PreserveOmittedPreviewFiles;
+var
+  Names: TArrayOfString;
+  Target, Name, Path, Backup: String;
+  I, PathError: Integer;
+begin
+  Target := RemoveBackslashUnlessRoot(ExpandFileName(ExpandConstant('{app}')));
+  Names := StringSplit(PreviewPaths, ['|'], stExcludeEmpty);
+  SetArrayLength(PreservedPreviewFiles, GetArrayLength(Names));
+  for I := 0 to GetArrayLength(Names) - 1 do
+  begin
+    Name := Names[I];
+    if Pos('|' + Name + '|', '|' + IncomingPreviewPaths) > 0 then Continue;
+    Path := Name;
+    StringChangeEx(Path, '/', '\', True);
+    Path := AddBackslash(Target) + Path;
+    if ReadPathAttributes(Path) = InvalidFileAttributes then
+    begin
+      PathError := DLLGetLastError;
+      if (PathError = FileNotFound) or (PathError = PathNotFound) then Continue;
+      RaiseException('Could not access the retained robotics preview path: ' + Path);
+    end;
+    if not PlainDirectoryTree(ExtractFileDir(Path)) or not PlainFile(Path) then
+      RaiseException('Could not protect the retained robotics preview file: ' + Path);
+    if PreservedPreviewDirectory = '' then
+      PreservedPreviewDirectory := CreatePreviewPreservationDirectory(Target);
+    Backup := AddBackslash(PreservedPreviewDirectory) + ExtractFileName(Path);
+    if not PlainDirectoryTree(PreservedPreviewDirectory) or not RenameFile(Path, Backup) then
+      RaiseException('Could not protect the retained robotics preview file: ' + Path);
+    PreservedPreviewFiles[I] := Path;
+    Log('Temporarily preserved omitted robotics preview file: ' + Path + ' in ' + PreservedPreviewDirectory);
+  end;
+end;
+
+procedure RestoreOmittedPreviewFiles;
+var
+  I: Integer;
+  Path, Backup: String;
+  RestoreFailed: Boolean;
+begin
+  if PreservedPreviewDirectory = '' then Exit;
+  RestoreFailed := False;
+  for I := 0 to GetArrayLength(PreservedPreviewFiles) - 1 do
+  begin
+    Path := PreservedPreviewFiles[I];
+    if Path = '' then Continue;
+    Backup := AddBackslash(PreservedPreviewDirectory) + ExtractFileName(Path);
+    if PlainDirectoryTree(PreservedPreviewDirectory) and PlainFile(Backup) and
+        CreatePlainDirectoryTree(ExtractFileDir(Path)) and RenameFile(Backup, Path) then
+      Log('Restored retained robotics preview file: ' + Path)
+    else
+    begin
+      RestoreFailed := True;
+      Log('Could not restore retained robotics preview file: ' + Path + '. Preserved path: ' + Backup);
+    end;
+  end;
+  if RestoreFailed then
+    SuppressibleMsgBox('Uninstall left preserved robotics preview files in: ' + PreservedPreviewDirectory,
+        mbInformation, MB_OK, IDOK)
+  else if PlainDirectoryTree(PreservedPreviewDirectory) then
+    RemoveDir(PreservedPreviewDirectory);
+  PreservedPreviewDirectory := '';
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ErrorText: String;
+begin
+  if CurUninstallStep <> usUninstall then Exit;
+  // The shared AppId can still have deletion entries for these omitted paths.
+  try
+    PreserveOmittedPreviewFiles;
+  except
+    ErrorText := GetExceptionMessage;
+    RestoreOmittedPreviewFiles;
+    Log(ErrorText);
+    SuppressibleMsgBox(ErrorText, mbError, MB_OK, IDOK);
+    Abort;
+  end;
+end;
+
+procedure DeinitializeUninstall;
+begin
+  RestoreOmittedPreviewFiles;
 end;

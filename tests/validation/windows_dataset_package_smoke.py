@@ -47,6 +47,11 @@ ROBOTICS_PREVIEW_LOCAL_LINKS = {
     "Project notices": "THIRD_PARTY_NOTICES.md",
 }
 PREVIEW_COLLISION_PATH = "tools/robotics_preview_dataset.py"
+PREVIEW_LOCK_PATH = "tests/fixtures/robotics/doorway.ifc"
+PREVIEW_LOCAL_EDITS = {
+    PREVIEW_COLLISION_PATH: b"\n# Local robotics preview customization.\n",
+    PREVIEW_LOCK_PATH: b"\n/* Local robotics doorway fixture notes. */\n",
+}
 PREVIEW_COLLISION_DIAGNOSTIC = "Setup would replace a file it cannot verify as part of the current robotics preview: "
 LOADER_COLLISION_DIAGNOSTIC = "Setup cannot verify the app-local vulkan-1.dll for this system-loader upgrade."
 # The staged guides use same-line links and images with a bare or angle-wrapped
@@ -237,8 +242,9 @@ class Runner:
                                 timeout=self.timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         (self.directory / f"{name}.stdout").write_bytes(result.stdout)
         (self.directory / f"{name}.stderr").write_bytes(result.stderr)
-        require(result.returncode == expected,
-                f"{name} exited with {result.returncode}, expected {expected}. See {self.directory / (name + '.stderr')}")
+        if expected is not None:
+            require(result.returncode == expected,
+                    f"{name} exited with {result.returncode}, expected {expected}. See {self.directory / (name + '.stderr')}")
         return result
 
 
@@ -1076,8 +1082,75 @@ def installer_lock():
         kernel.CloseHandle(handle)
 
 
+@contextmanager
+def deny_preview_delete_sharing(path):
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                  wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    generic_read = 0x80000000
+    share_read_and_write = 0x01 | 0x02
+    open_existing = 3
+    file_attribute_normal = 0x80
+    handle = kernel.CreateFileW(str(path), generic_read, share_read_and_write, None, open_existing,
+                                file_attribute_normal, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def verify_locked_preview_preservation(run, install, app_id, other_app_id, groups, modified_preview, record_preview_edits):
+    registrations = registry_rows(app_id)
+    executable = owned_uninstaller(registrations, install)
+    unrelated = registry_rows(other_app_id)
+    script = install / safe_relative(PREVIEW_COLLISION_PATH)
+    locked = install / safe_relative(PREVIEW_LOCK_PATH)
+    require(locked.resolve(strict=True) == locked, f"Refusing to lock a linked preview file: {locked}")
+    installed = file_snapshot(install)
+    paths = sorted(entry.relative_to(install).as_posix() for entry in install.rglob("*"))
+    shortcuts = [(os.path.lexists(group), file_snapshot(group)) for group in groups]
+    log = run.directory / "locked-preview-uninstall.log"
+    with deny_preview_delete_sharing(locked):
+        rejected = run.run("reject-locked-preview-uninstall", executable, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+                           f"/LOG={log}", expected=None)
+        record_preview_edits("afterBlockedUninstall")
+        text = log.read_text(encoding="utf-8-sig", errors="replace").casefold()
+        staged = text.find(f"Temporarily preserved omitted robotics preview file: {script} in ".casefold())
+        restored = text.find(f"Restored retained robotics preview file: {script}".casefold())
+        result = {
+            "lockedFile": PREVIEW_LOCK_PATH,
+            "exitCode": rejected.returncode,
+            "uninstallLog": str(log),
+            "scriptStagedAndRestored": 0 <= staged < restored,
+            "lockedFileDiagnostic": f"Could not protect the retained robotics preview file: {locked}".casefold() in text,
+            "applicationUnchanged": (file_snapshot(install) == installed
+                                     and sorted(entry.relative_to(install).as_posix() for entry in install.rglob("*")) == paths),
+            "registrationsUnchanged": registry_rows(app_id) == registrations and registry_rows(other_app_id) == unrelated,
+            "shortcutsUnchanged": [(os.path.lexists(group), file_snapshot(group)) for group in groups] == shortcuts,
+            "editedFilesUnchanged": all(snapshots["afterBlockedUninstall"] == snapshots["beforeUninstall"]
+                                        for snapshots in modified_preview.values()),
+        }
+        evidence = run.directory / "locked-preview-preservation.json"
+        write_json(evidence, result)
+        require(rejected.returncode != 0 and result["scriptStagedAndRestored"] and result["lockedFileDiagnostic"],
+                f"The locked preview file did not abort uninstall and restore the already staged script. See {evidence}")
+        require(all(result[name] for name in ("applicationUnchanged", "registrationsUnchanged", "shortcutsUnchanged",
+                                              "editedFilesUnchanged")),
+                f"The blocked uninstall changed application files, registration, shortcuts, or preview edits. See {evidence}")
+    return result
+
+
 def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, expect_vulkan_loader_retirement=False,
-                        expect_unowned_preview_collision=False, expect_modified_vulkan_loader_collision=False):
+                        expect_unowned_preview_collision=False, expect_modified_vulkan_loader_collision=False,
+                        expect_modified_preview_preservation=False, expect_locked_preview_preservation=False):
     first, first_version = installer_descriptor(v1, app_id=app_id)
     second, second_version = installer_descriptor(v2, app_id=app_id)
     require(first_version < second_version, "The second installer must carry a newer version")
@@ -1086,6 +1159,8 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
     first_preview = first["portableZip"].endswith("-robotics-preview.zip")
     second_preview = second["portableZip"].endswith("-robotics-preview.zip")
     preview_upgrade = first_preview and not second_preview
+    if expect_modified_preview_preservation:
+        require(preview_upgrade, "Modified preview preservation requires a preview installer followed by an ordinary installer")
     if expect_unowned_preview_collision:
         require(app_id == SMOKE_APP_ID and not first_preview and second_preview and not expect_vulkan_loader_retirement,
                 "Preview collision smoke requires an ordinary smoke installer followed by a newer robotics preview smoke installer")
@@ -1111,7 +1186,7 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         groups = release_program_groups()
         require(not any(os.path.lexists(group) for group in groups),
                 "A VulkanSceneRenderer Start menu group already exists. Refusing to replace it.")
-    elif expect_unowned_preview_collision or expect_modified_vulkan_loader_collision:
+    elif expect_unowned_preview_collision or expect_modified_vulkan_loader_collision or expect_modified_preview_preservation:
         groups = tuple(group.with_name("VulkanSceneRenderer Installer Smoke Test") for group in release_program_groups())
         require(not any(os.path.lexists(group) for group in groups),
                 "A VulkanSceneRenderer smoke Start menu group already exists. Refusing to replace it.")
@@ -1147,6 +1222,16 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
     if preview_upgrade:
         preservation_paths.append(user_script)
     expected_after_uninstall = set(preservation_paths)
+    modified_preview = {}
+    preservation_witness = work / "modified-preview-preservation.json"
+
+    def record_preview_edits(phase):
+        if not modified_preview:
+            return
+        for name, result in modified_preview.items():
+            path = install / safe_relative(name)
+            result[phase] = fingerprint(path) if path.is_file() and path.resolve(strict=True) == path else None
+        write_json(preservation_witness, {"installDirectory": str(install), "files": modified_preview})
 
     def uninstall_complete():
         remaining = {path for path in install.rglob("*") if path.is_file() or path.is_symlink()}
@@ -1174,6 +1259,18 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
             installed_preview = {name: fingerprint(install / safe_relative(name)) for name in preview_obsolete}
             require({name: value["sha256"] for name, value in installed_preview.items()} == preview_obsolete,
                     "Obsolete preview file did not match the initial manifest before upgrade")
+            if expect_modified_preview_preservation:
+                require(PREVIEW_LOCAL_EDITS.keys() <= preview_obsolete.keys(),
+                        "The ordinary package must omit both preview files selected for editing")
+                for name, change in PREVIEW_LOCAL_EDITS.items():
+                    path = install / safe_relative(name)
+                    require(path.resolve(strict=True) == path, f"Refusing to edit a linked preview file: {path}")
+                    with path.open("ab") as stream:
+                        stream.write(change)
+                    application_files[path] = fingerprint(path)
+                    expected_after_uninstall.add(path)
+                    modified_preview[name] = {"packaged": installed_preview[name]}
+                record_preview_edits("beforeUpgrade")
         if expect_vulkan_loader_retirement:
             app_loader = install / loader_name
             require(initial_manifest["portable_vulkan_loader"] is True and app_loader.is_file(),
@@ -1275,10 +1372,12 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
                                  "registrationsAndShortcutsUnchanged": True,
                                  "preservedUserFile": {"file": str(backup), **collision_fingerprint}}
         run.run("upgrade", upgrade_setup, *args, f"/DIR={install}", f"/LOG={work / 'upgrade.log'}")
+        record_preview_edits("afterUpgrade")
         if expect_vulkan_loader_retirement:
             require(not os.path.lexists(app_loader), f"The upgrade left the app-local Vulkan loader in place: {app_loader}")
         if preview_upgrade:
-            remaining_preview = [name for name in installed_preview if os.path.lexists(install / safe_relative(name))]
+            remaining_preview = [name for name in sorted(installed_preview.keys() - modified_preview.keys())
+                                 if os.path.lexists(install / safe_relative(name))]
             require(not remaining_preview, f"The upgrade left obsolete preview files in place: {remaining_preview}")
         installed_manifest = installed_identity(install, second["packageVersion"], second["sourceCommit"], app_id=app_id)
         upgraded_payload_count = verify_installed_payload(install, upgrade_runtime, installed_manifest)
@@ -1308,6 +1407,22 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
                                                          installed_manifest["source_commit"], label="equipment-upgraded")
             preserved = {**original, **{f"{equipment_output.name}/{name}": digest
                                        for name, digest in file_snapshot(equipment_output).items()}}
+        if modified_preview:
+            script = install / safe_relative(PREVIEW_COLLISION_PATH)
+            require(script.resolve(strict=True) == script, f"Refusing to edit a linked preview script: {script}")
+            with script.open("ab") as stream:
+                stream.write(b"\n# Additional customization after the ordinary upgrade.\n")
+            record_preview_edits("beforeUninstall")
+            latest_script = modified_preview[PREVIEW_COLLISION_PATH]["beforeUninstall"]
+            require(latest_script is not None and latest_script != application_files[script],
+                    "The post-upgrade edit did not change the preview script")
+            application_files[script] = latest_script
+            for name, snapshots in modified_preview.items():
+                require(snapshots["beforeUninstall"] == application_files[install / safe_relative(name)],
+                        f"Unexpected preview file contents before uninstall: {name}")
+        if expect_locked_preview_preservation:
+            locked_preview = verify_locked_preview_preservation(run, install, app_id, other_app_id, groups, modified_preview,
+                                                               record_preview_edits)
     finally:
         registrations = registry_rows(app_id)
         if registrations:
@@ -1317,6 +1432,7 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and not uninstall_complete():
                 time.sleep(0.1)
+        record_preview_edits("afterUninstall")
     require(uninstall_complete(), "Uninstall left application files, a registration, or an ordinary Start menu group")
     require(registry_rows(other_app_id) == other_before, "The lifecycle changed the unrelated installation registration")
     require(file_snapshot(project) == preserved, "Uninstall changed user-owned project files")
@@ -1329,6 +1445,9 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         receipt["initialEquipmentReview"] = initial_equipment
     if upgraded_equipment is not None:
         receipt["upgradedEquipmentReview"] = upgraded_equipment
+    for name, snapshots in modified_preview.items():
+        require(snapshots["afterUninstall"] == snapshots["beforeUninstall"],
+                f"Uninstall did not preserve the latest edited preview file: {name}. See {preservation_witness}")
     for path, digest in application_files.items():
         require(path.is_file() and fingerprint(path) == digest, f"Uninstall changed or removed the user-owned file: {path}")
     if preserve_note:
@@ -1350,13 +1469,21 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         receipt["modifiedVulkanLoaderCollision"] = {**loader_collision, "upgradeAfterRestoringPackagedLoader": True}
     if preview_upgrade:
         receipt["roboticsPreviewRetirement"] = {
-            "installedBeforeUpgrade": installed_preview, "absentAfterUpgrade": True,
+            "installedBeforeUpgrade": installed_preview,
             "userProjectCaptureRuntime": str(upgrade_runtime),
             "preservedUnrelatedFile": {"file": user_script.relative_to(install).as_posix(), **application_files[user_script]},
         }
+        if modified_preview:
+            receipt["roboticsPreviewRetirement"]["retiredUnchangedFiles"] = sorted(
+                installed_preview.keys() - modified_preview.keys())
+            receipt["modifiedPreviewPreservation"] = {"evidence": str(preservation_witness), "files": modified_preview}
+        else:
+            receipt["roboticsPreviewRetirement"]["absentAfterUpgrade"] = True
     if expect_unowned_preview_collision:
         require(fingerprint(backup) == collision_fingerprint, "Retry or uninstall changed the preserved user-owned script")
         receipt["unownedPreviewCollision"] = collision_receipt
+    if expect_locked_preview_preservation:
+        receipt["lockedPreviewPreservation"] = locked_preview
     return receipt
 
 
@@ -1376,6 +1503,10 @@ def main(argv=None):
                         help="Verify a smoke installer preserves a modified app-local Vulkan loader and rejects the upgrade")
     parser.add_argument("--expect-unowned-preview-collision", action="store_true",
                         help="Run the installer lifecycle for an unowned robotics preview script collision")
+    parser.add_argument("--expect-modified-preview-preservation", action="store_true",
+                        help="Verify edited preview files survive an ordinary upgrade and uninstall")
+    parser.add_argument("--expect-locked-preview-preservation", action="store_true",
+                        help="Verify uninstall safely aborts when an edited preview file cannot be moved")
     parser.add_argument("--unsupported-icd", type=Path, help="Optional installed ICD for an adapter below the renderer's Vulkan requirements")
     parser.add_argument("--old-vulkan-loader", type=Path, help="Optional Windows x64 Vulkan loader DLL below Vulkan 1.4")
     parser.add_argument("--verify-system-loader-layout", action="store_true",
@@ -1395,6 +1526,10 @@ def main(argv=None):
     if args.expect_unowned_preview_collision and (not (args.archive and args.installer_v1 and args.installer_v2)
                                                   or args.release_installers or args.expect_vulkan_loader_retirement):
         parser.error("--expect-unowned-preview-collision requires the preview ZIP and both smoke installers")
+    if args.expect_modified_preview_preservation and not (args.archive and args.installer_v1 and args.installer_v2):
+        parser.error("--expect-modified-preview-preservation requires the ordinary ZIP and both installers")
+    if args.expect_locked_preview_preservation and not args.expect_modified_preview_preservation:
+        parser.error("--expect-locked-preview-preservation requires --expect-modified-preview-preservation")
     if args.verify_system_loader_layout and not args.archive:
         parser.error("--verify-system-loader-layout requires an archive")
     if args.timeout <= 0:
@@ -1422,8 +1557,9 @@ def main(argv=None):
             recipe, exporter = ROOT / "examples/dataset/capture.json", ROOT / "tools/export_sensor_annotations.py"
         report["workingDirectory"] = str(run.cwd)
         # Collision lanes capture and reopen their datasets within the installed lifecycle.
-        collision = args.expect_unowned_preview_collision or args.expect_modified_vulkan_loader_collision
-        if not collision or unsupported_icd or old_loader:
+        focused_installer = (args.expect_unowned_preview_collision or args.expect_modified_vulkan_loader_collision
+                             or args.expect_modified_preview_preservation)
+        if not focused_installer or unsupported_icd or old_loader:
             userdata = work / "user output"
             userdata.mkdir()
             report["dataset"] = exercise(run, runtime, recipe, exporter, userdata, negative_case=True,
@@ -1439,7 +1575,9 @@ def main(argv=None):
                     app_id=RELEASE_APP_ID if args.release_installers else SMOKE_APP_ID,
                     expect_vulkan_loader_retirement=args.expect_vulkan_loader_retirement,
                     expect_unowned_preview_collision=args.expect_unowned_preview_collision,
-                    expect_modified_vulkan_loader_collision=args.expect_modified_vulkan_loader_collision)
+                    expect_modified_vulkan_loader_collision=args.expect_modified_vulkan_loader_collision,
+                    expect_modified_preview_preservation=args.expect_modified_preview_preservation,
+                    expect_locked_preview_preservation=args.expect_locked_preview_preservation)
         report["passed"] = True
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, AssertionError,
             subprocess.SubprocessError, zipfile.BadZipFile) as error:
