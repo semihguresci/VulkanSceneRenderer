@@ -73,8 +73,10 @@ callbacks run on the calling thread after the checkpoint is written. Copy any
 fields you need after the callback returns. Request a stop through a
 `std::stop_source`, or call `cancelBatch` from another process. Cancellation
 finishes the active sample and returns 130. The next `resume` verifies
-committed outputs before continuing. Errors throw `CaptureError` with a
-category and diagnostic text. Renderer logs are stored beside the batch.
+committed outputs before continuing. A cancellation accepted while recovering
+an interrupted batch takes effect after verification, before the next render.
+Errors throw `CaptureError` with a category and diagnostic text. Renderer logs
+are stored beside the batch.
 
 ## Call from Python
 

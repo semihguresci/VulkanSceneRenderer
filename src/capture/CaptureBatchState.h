@@ -43,6 +43,7 @@ class BatchState {
   [[nodiscard]] bool cancelRequested() const;
 
  private:
+  void startWithControlLock();
   void advance(const nlohmann::json& changes);
   [[nodiscard]] std::size_t publishedCount() const;
   [[nodiscard]] const nlohmann::json& receiptBuild(const nlohmann::json& receipt) const;

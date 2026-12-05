@@ -263,6 +263,32 @@ def verify_final_sample_cancel(work, clients, renderer):
     assert json.loads(reopened.stdout) == receipt, output
     assert published == {entry: (entry.stat().st_mtime_ns, fingerprint(entry)) for entry in sample.iterdir()}, output
 
+    # Simulate the durable state after a process died between publishing the
+    # final sample and recording that publication in its checkpoint.
+    interrupted = shutil.copytree(output, work / "interrupted final sample")
+    predecessor = "1" * 32
+    write_json(interrupted / "progress.json", {
+        **completed, "state": "running", "completed": 0, "current": sample_id,
+        "rendererBuild": None, "runToken": predecessor,
+    })
+    (interrupted / f".cancel-{predecessor}").touch(exist_ok=False)
+    dead = invoke(work, "interrupted-final-sample", (*cli, "inspect", interrupted, "--samples"))
+    assert json.loads(dead.stdout)["progress"]["state"] == "interrupted", interrupted
+    expect_error(work, "cancel-abandoned-final-sample", cli, ("cancel", interrupted), "conflict", "batch is not running")
+    run_capture(work, "cancel-recovered-final-sample", sdk, "resume", recipe, interrupted, (),
+                status=130, extra=("--cancel-after", "1"), sample_count=1)
+    checkpoint(work, "recovered-final-sample-cancelled", cli, interrupted, ("complete",), "cancelled", 1,
+               samples=PACKAGED_SAMPLES)
+    run_capture(work, "resume-recovered-final-sample", cli, "resume", recipe, interrupted, (), sample_count=1)
+    checkpoint(work, "recovered-final-sample-complete", cli, interrupted, ("complete",), "complete", 1,
+               samples=PACKAGED_SAMPLES)
+    recovered = interrupted / sample_relative(sample_id)
+    assert {sample / entry.name: (entry.stat().st_mtime_ns, fingerprint(entry)) for entry in recovered.iterdir()} == published
+    control = interrupted / ".capture-control.lock"
+    control.unlink()
+    run_capture(work, "verify-completed-legacy-batch", cli, "resume", recipe, interrupted, (), sample_count=1)
+    assert not control.exists(), interrupted
+
 
 def verify_gpu(work, clients, renderer, recipe, manifest):
     verify_final_sample_cancel(work, clients, renderer)

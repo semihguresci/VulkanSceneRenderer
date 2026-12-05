@@ -159,6 +159,22 @@ def worker_main(mode, gate, args):
     import run_sensor_capture_batch as batch
     import run_sensor_capture_recipe as recipe_runner
 
+    if mode == "resume-reconcile-gate":
+        from sensor_capture_batch_state import BatchState
+        reconcile = BatchState.reconcile
+        render = fake_renderer(None)
+
+        def record_render(*arguments, **options):
+            gate.with_suffix(".rendered").touch()
+            return render(*arguments, **options)
+
+        def delayed_reconcile(owner, recipe):
+            hold_writer(gate, owner.root / "progress.json")
+            return reconcile(owner, recipe)
+
+        with patch.object(recipe_runner.subprocess, "run", side_effect=record_render), \
+                patch.object(BatchState, "reconcile", new=delayed_reconcile):
+            return batch.main(args)
     if mode == "must-not-render":
         with patch.object(recipe_runner.subprocess, "run", side_effect=AssertionError("Resume rendered a committed sample")):
             return batch.main(args)
@@ -384,6 +400,10 @@ def verify_final_cancellation(work, renderer, original_recipe):
         checkpoint = (output / "progress.json").read_bytes()
         invoke(work, f"{mode}-complete-late-cancel", "cancel", output, code=1, error="not running")
         assert (output / "progress.json").read_bytes() == checkpoint
+        (output / ".capture-control.lock").unlink()
+        invoke(work, f"{mode}-complete-resume", *batch_args("resume", recipe, renderer, output), worker="must-not-render")
+        assert not (output / ".capture-control.lock").exists(), output
+        assert (output / "progress.json").read_bytes() == checkpoint
     verify_cancel_control_race(work / "final-marker", recipe, renderer)
 
 
@@ -436,7 +456,69 @@ def verify_cancel_control_race(output, recipe_path, renderer):
                 batch.finish("complete")
 
 
-def verify_cpu(work):
+def verify_successor_cancellation(work, recipe, renderer):
+    output = work / "successor-cancel"
+    invoke(work, "abandoned-run", *batch_args("run", recipe, renderer, output), worker="crash", code=73)
+    abandoned = read_json(output / "progress.json")
+    assert (abandoned["state"], abandoned["completed"], abandoned["current"]) == ("running", 1, "part:0"), abandoned
+    damaged = shutil.copytree(output, work / "successor-invalid-prefix")
+    frame = damaged / sample_relative("adjacent:0") / FRAME
+    frame.write_bytes(frame.read_bytes() + b"Damaged published prefix")
+    old_marker = output / f".cancel-{abandoned['runToken']}"
+    old_marker.touch()
+    prefix = {str(path.relative_to(output)): fingerprint(path)
+              for path in (output / "samples").rglob("*") if path.is_file()}
+    with launch_gated(work, "successor-reconcile", "resume-reconcile-gate",
+                      *batch_args("resume", recipe, renderer, output)) as (successor, gate):
+        observed = read_json(output / "progress.json")
+        assert observed["runToken"] != abandoned["runToken"] and not old_marker.exists(), observed
+        assert (observed["state"], observed["completed"], observed["current"], observed["rendererBuild"]) == (
+            "running", abandoned["completed"], None, abandoned["rendererBuild"]), observed
+        cancellation = json.loads(invoke(work, "successor-cancel-request", "cancel", output))
+        assert cancellation == {"cancelRequested": True}, cancellation
+        marker = output / f".cancel-{observed['runToken']}"
+        assert marker.is_file() and successor.poll() is None, (marker, successor.returncode)
+        assert list(output.glob(".cancel-*")) == [marker], output
+        pending = inspect(work, "successor-cancel-pending", output)
+        assert pending["cancelRequested"], pending
+    final = read_json(output / "progress.json")
+    evidence = {"abandonedProgress": abandoned, "reconcileProgress": observed,
+                "acknowledgedAgainstAbandonedToken": observed["runToken"] == abandoned["runToken"],
+                "cancelResponse": cancellation, "pending": pending, "acknowledgedMarker": str(marker),
+                "successorExitCode": successor.returncode, "finalProgress": final,
+                "markerRemoved": not marker.exists(), "preservedPrefix": prefix,
+                "renderedAfterClaim": gate.with_suffix(".rendered").exists(),
+                "publishedSamples": sorted(str(path.relative_to(output))
+                                           for path in (output / "samples").glob("*/*/sample.json"))}
+    write_json(work / "successor-cancel-evidence.json", evidence)
+    assert all(fingerprint(output / relative) == expected for relative, expected in prefix.items()), evidence
+    assert successor.returncode == 130 and final["state"] == "cancelled", evidence
+    assert final["completed"] == 2 and not list(output.glob(".cancel-*")), evidence
+    assert not evidence["renderedAfterClaim"], evidence
+    verify_result(output, ("adjacent:0", "part:0"), renderer)
+
+    # Verification failure takes precedence over an acknowledged cancellation,
+    # and a failed checkpoint can be inspected/retried without losing diagnostics.
+    with launch_gated(work, "successor-failure-reconcile", "resume-reconcile-gate",
+                      *batch_args("resume", recipe, renderer, damaged)) as (successor, gate):
+        claimed = read_json(damaged / "progress.json")
+        assert claimed["runToken"] != abandoned["runToken"], claimed
+        invoke(work, "successor-failure-cancel", "cancel", damaged)
+        assert (damaged / f".cancel-{claimed['runToken']}").is_file(), claimed
+    failed = read_json(damaged / "progress.json")
+    write_json(work / "successor-failure-evidence.json", {"claimedProgress": claimed, "finalProgress": failed,
+                                                       "exitCode": successor.returncode})
+    assert successor.returncode == 1 and failed["state"] == "failed", failed
+    assert failed["completed"] == 1 and failed["current"] is None and "runToken" not in failed, failed
+    assert FRAME in failed["diagnostic"]["message"] and failed["diagnostic"]["sampleId"] is None, failed
+    assert not list(damaged.glob(".cancel-*")) and not gate.with_suffix(".rendered").exists(), damaged
+    checkpoint = (damaged / "progress.json").read_bytes()
+    invoke(work, "successor-failure-retry", *batch_args("resume", recipe, renderer, damaged),
+           worker="must-not-render", code=1, error=FRAME)
+    assert (damaged / "progress.json").read_bytes() == checkpoint, damaged
+
+
+def verify_cpu(work, successor_only=False):
     recipe, sample_recipe = stage_recipe(work / "recipe", multiple_sources=True)
     renderer = work / "renderer" / "fixture.exe"
     shader = renderer.parent / "spv_shaders" / "fixture.spv"
@@ -448,6 +530,9 @@ def verify_cpu(work):
     assert manifest["sampleCount"] == 4, manifest
     assert manifest["renderer"] == {"executable": fingerprint(renderer),
                                     "shaderFiles": [{"path": "spv_shaders/fixture.spv", **fingerprint(shader)}]}, manifest
+    if successor_only:
+        verify_successor_cancellation(work, recipe, renderer)
+        return
     invalid = recipe.with_name("invalid.json")
     sample_recipe["camera"]["intrinsics"]["width"] = 0
     write_json(invalid, sample_recipe)
@@ -458,6 +543,7 @@ def verify_cpu(work):
     baseline = verify_cancel_and_resume(work, recipe, renderer, ordered_ids)
     verify_disk_and_crash(work, recipe, renderer, ordered_ids, baseline)
     verify_final_cancellation(work, renderer, recipe)
+    verify_successor_cancellation(work, recipe, renderer)
 
 
 def verify_gpu(work, renderer):
@@ -475,7 +561,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--successor-cancel-only", action="store_true",
+                        help="Check accepted cancellation while a crashed run's successor reconciles its prefix")
     args = parser.parse_args()
+    if args.renderer and args.successor_cancel_only:
+        parser.error("--successor-cancel-only uses the deterministic CPU renderer")
     if args.renderer and os.environ.get("CONTAINER_RUN_GPU_SENSOR_CAMERA") != "1":
         print("SKIP: set CONTAINER_RUN_GPU_SENSOR_CAMERA=1 to run native batch capture")
         return 77
@@ -486,7 +576,7 @@ def main():
     if args.renderer:
         verify_gpu(work, args.renderer.resolve())
     else:
-        verify_cpu(work)
+        verify_cpu(work, args.successor_cancel_only)
     return 0
 
 

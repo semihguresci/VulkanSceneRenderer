@@ -1,6 +1,6 @@
 """Persist a bounded sensor capture batch and its verified sample prefix."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import errno
 import json
 import os
@@ -318,10 +318,14 @@ class BatchState:
 
     def start(self):
         with _control_lock(self.root):
-            previous = self.progress.get("runToken")
-            self._advance(state="running", current=None, diagnostic=None, runToken=uuid.uuid4().hex)
-            if previous is not None:
-                (self.root / f".cancel-{previous}").unlink(missing_ok=True)
+            self._start_locked()
+
+    def _start_locked(self):
+        # The caller holds the control lock as well as this batch's writer lease.
+        previous = self.progress.get("runToken")
+        self._advance(state="running", current=None, diagnostic=None, runToken=uuid.uuid4().hex)
+        if previous is not None:
+            (self.root / f".cancel-{previous}").unlink(missing_ok=True)
 
     def start_sample(self, sample_id):
         if self.progress["state"] != "running" or self.progress["current"] is not None:
@@ -441,18 +445,37 @@ def open_batch(output, manifest, *, create=False):
     if create:
         root.mkdir()
     _plain_path(root, directory=True)
-    with _writer_lock(root, create=create):
-        ranges = _source_ranges(manifest)
-        if create:
-            progress = _initial_progress()
-            _write_json(root / "progress.json", progress)
-            _write_json(root / "batch.json", manifest)
-            _sync_directory(root.parent)
-        else:
-            recorded = _read_manifest(root)
-            if recorded.get("captureTarget", "window") != manifest.get("captureTarget", "window"):
-                raise ValueError("batch capture target differs from the recorded batch; use the same --headless setting")
-            if recorded != manifest:
-                raise ValueError("batch recipe, input fingerprints, or renderer build differ from the recorded batch")
-            progress = _read_progress(root, manifest, ranges)
-        yield BatchState(root, manifest, progress)
+    complete = False
+    if not create and os.path.lexists(root / "progress.json"):
+        complete = _read_json(root / "progress.json").get("state") == "complete"
+    # Complete is terminal in the public API; inspecting a completed resume must
+    # not require creating a control lock in an otherwise read-only job.
+    control = nullcontext() if create or complete else _control_lock(root)
+    with ExitStack() as lease:
+        with control:
+            try:
+                lease.enter_context(_writer_lock(root, create=create))
+                ranges = _source_ranges(manifest)
+                if create:
+                    progress = _initial_progress()
+                    _write_json(root / "progress.json", progress)
+                    _write_json(root / "batch.json", manifest)
+                    _sync_directory(root.parent)
+                else:
+                    recorded = _read_manifest(root)
+                    if recorded.get("captureTarget", "window") != manifest.get("captureTarget", "window"):
+                        raise ValueError("batch capture target differs from the recorded batch; use the same --headless setting")
+                    if recorded != manifest:
+                        raise ValueError("batch recipe, input fingerprints, or renderer build differ from the recorded batch")
+                    progress = _read_progress(root, manifest, ranges)
+                batch = BatchState(root, manifest, progress)
+                if not create and progress["state"] == "running":
+                    if complete:
+                        raise ValueError("batch state changed from complete to running during resume")
+                    # Publish ownership before releasing control or verifying the
+                    # prefix, so cancellation can only acknowledge this writer.
+                    batch._start_locked()
+            except BaseException:
+                lease.close()
+                raise
+        yield batch
