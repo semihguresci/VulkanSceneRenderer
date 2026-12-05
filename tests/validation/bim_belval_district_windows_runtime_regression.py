@@ -355,8 +355,7 @@ def run(probe, work, district, photomesh, revision, path_trace, recover_surface_
         district_flags.remove('--no-ray-query')
         district_flags += ['--path-spp', '2', '--path-samples', str(DISTRICT_PATH_SAMPLES),
                            '--path-bounces', '2', '--path-seed', '23']
-        if not recover_surface_budget:
-            district_flags += ['--ddgi-surface-memory-mb', '512']
+        district_flags += ['--ddgi-surface-memory-mb', '128' if recover_surface_budget else '512']
     session = budget_editor if recover_surface_budget else federation.running_editor
     budget_recovery = None
     with session(probe, work / 'editor-district', (env, district_flags), revision) as editor:

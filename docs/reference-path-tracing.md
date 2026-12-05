@@ -20,7 +20,9 @@ When a large scene exceeds the ray-surface metadata budget, edit **Ray surface
 budget (MiB)** in **Scene Controls** and press Enter. Both reference engines
 retry from the current view using this same limit. The setting is shared with
 DDGI and corresponds to `--ddgi-surface-memory-mb` for scripted runs. The
-physical device limits still apply. [Belval district example](belval-district-map.md)
+default uses one sixteenth of the selected GPU's largest device-local heap,
+bounded by 1 GiB and the device's storage buffer range. The renderer allocates
+metadata as needed up to the cap. [Belval district example](belval-district-map.md)
 
 For deterministic captures, use `--render-technique path-tracing --path-spp 4
 --path-samples 512 --path-bounces 8 --path-seed 1`. Samples per frame are bounded

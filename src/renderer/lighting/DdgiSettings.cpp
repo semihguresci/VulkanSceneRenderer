@@ -1,6 +1,7 @@
 #include "Container/renderer/lighting/DdgiSettings.h"
 #include "Container/renderer/lighting/DdgiVolumeSet.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -17,6 +18,21 @@ void finiteRange(float value, float minimum, float maximum, const char *name) {
 }
 
 } // namespace
+
+uint64_t defaultRaySurfaceBudgetBytes(uint64_t deviceLocalHeapBytes,
+                                      uint64_t maxStorageBufferRange) {
+  constexpr uint64_t bytesPerMiB = 1024 * 1024;
+  constexpr uint64_t maxAutomaticBudget = 1024 * bytesPerMiB;
+  // Leave most of the heap available for the raster scene, acceleration
+  // structures, and old generations retained while frames are in flight.
+  uint64_t budget = deviceLocalHeapBytes
+                        ? std::max(deviceLocalHeapBytes / 16, uint64_t{1})
+                        : kFallbackRaySurfaceBudgetBytes;
+  budget = std::min(budget, maxAutomaticBudget);
+  if (maxStorageBufferRange != 0)
+    budget = std::min(budget, maxStorageBufferRange);
+  return budget >= bytesPerMiB ? budget / bytesPerMiB * bytesPerMiB : budget;
+}
 
 void validateDdgiSettings(const DdgiSettings &settings) {
   const DdgiVolumeSet volumes(settings);

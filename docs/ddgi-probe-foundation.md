@@ -557,8 +557,11 @@ checked too; a resource/device limit failure selects initialized raster fallback
 resources. Planning excludes descriptor/driver metadata and shared AS/material
 allocations.
 
-`--ddgi-surface-memory-mb` defaults to 128 MiB per compact optional surface
-payload: 192 bytes/triangle plus 112 bytes/instance, beyond the existing
+The startup surface payload cap uses one sixteenth of the selected GPU's
+largest device-local heap, limited to 1 GiB and the device's storage buffer
+range. An 8 GiB GPU with sufficient buffer range defaults to 512 MiB. Use
+`--ddgi-surface-memory-mb` to set a specific cap. The optional surface payload
+uses 192 bytes/triangle plus 112 bytes/instance, beyond the existing
 64-byte UV/vertex-alpha triangle and 16-byte shadow instance metadata. Limits are checked
 before extracting/uploading optional surfaces. A rejected GI payload preserves
 compact shadow metadata. Invalid optional attributes or an unrepresentable

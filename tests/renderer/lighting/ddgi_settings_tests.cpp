@@ -4,12 +4,15 @@
 
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
 
 namespace {
 using namespace container::renderer;
+constexpr uint64_t kMiB = 1024ull * 1024;
+constexpr uint64_t kGiB = 1024 * kMiB;
 
 template <typename Function>
 void expectInvalidContaining(Function function, const char *message) {
@@ -43,6 +46,27 @@ TEST(DdgiSettingsTests, DefaultIsOptionalBoundedAndIncludesLocalFloor) {
   const auto plan = planDdgiResources(volume, settings.resources);
   EXPECT_LE(plan.payloadBytes, settings.payloadBudgetBytes);
   EXPECT_EQ(settings.surfaceBudgetBytes, 128ull * 1024 * 1024);
+}
+
+TEST(DdgiSettingsTests, AutomaticRaySurfaceBudgetScalesAndCapsAtOneGiB) {
+  constexpr uint64_t storageRange = 4 * kGiB - 1;
+  EXPECT_EQ(defaultRaySurfaceBudgetBytes(2 * kGiB, storageRange), 128 * kMiB);
+  EXPECT_EQ(defaultRaySurfaceBudgetBytes(4 * kGiB, storageRange), 256 * kMiB);
+  EXPECT_EQ(defaultRaySurfaceBudgetBytes(8 * kGiB, storageRange), 512 * kMiB);
+  EXPECT_EQ(defaultRaySurfaceBudgetBytes(24 * kGiB, storageRange), kGiB);
+}
+
+TEST(DdgiSettingsTests, AutomaticRaySurfaceBudgetHandlesUnknownDeviceLimits) {
+  EXPECT_EQ(defaultRaySurfaceBudgetBytes(8 * kGiB, 0), 512 * kMiB);
+  EXPECT_EQ(defaultRaySurfaceBudgetBytes(0, 0), 128 * kMiB);
+  EXPECT_EQ(defaultRaySurfaceBudgetBytes(0, 4 * kGiB - 1), 128 * kMiB);
+  EXPECT_EQ(defaultRaySurfaceBudgetBytes(0, 80 * kMiB), 80 * kMiB);
+}
+
+TEST(DdgiSettingsTests, AutomaticRaySurfaceBudgetRoundsDownWithinStorageRange) {
+  EXPECT_EQ(defaultRaySurfaceBudgetBytes(4 * kGiB + 15 * kMiB, 0), 256 * kMiB);
+  EXPECT_EQ(defaultRaySurfaceBudgetBytes(8 * kGiB, 256 * kMiB - 1), 255 * kMiB);
+  EXPECT_EQ(defaultRaySurfaceBudgetBytes(8 * kGiB, kMiB - 1), kMiB - 1);
 }
 
 TEST(DdgiSettingsTests, PauseRetainsTheConfiguredResourceCapacity) {
