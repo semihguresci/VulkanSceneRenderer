@@ -406,14 +406,19 @@ def verify_follow(exe, work, model, bindings, prefix, full, *, lock_recovery=Fal
 
 def verify_same_metadata_follow(exe, work, model, bindings, prefix, full, occurrence, revision):
     watched = work / 'same-metadata-telemetry.json'
+    outage_pending = work / 'same-metadata-outage.tmp'
     pending = watched.with_suffix('.tmp')
     outage_bytes, recovery_bytes = prefix.read_bytes(), full.read_bytes()
     size = max(len(outage_bytes), len(recovery_bytes))
     # Trailing JSON whitespace keeps both recordings valid at the same byte size.
-    watched.write_bytes(outage_bytes.ljust(size))
+    outage_pending.write_bytes(outage_bytes.ljust(size))
     pending.write_bytes(recovery_bytes.ljust(size))
-    original, replacement = fingerprint(watched), fingerprint(pending)
+    original, replacement = fingerprint(outage_pending), fingerprint(pending)
     assert original['byteSize'] == replacement['byteSize'] and original['sha256'] != replacement['sha256']
+    initial = json.loads(outage_bytes)
+    initial['events'] = [event for event in initial['events'] if event['timestampNanoseconds'] <= INITIAL]
+    watched.write_text(json.dumps(initial), encoding='utf-8')
+    assert watched.stat().st_size != size
 
     def matches(state, timestamp, expected):
         readings = {row['channel']: row for row in state['readings']}
@@ -431,8 +436,11 @@ def verify_same_metadata_follow(exe, work, model, bindings, prefix, full, occurr
         assert equipment(editor, revision) == occurrence
         open_bindings(editor, bindings)
         open_recording(editor, watched, follow=True)
+        # Observe an update through the watcher before publishing the replacement under test.
+        outage_pending.replace(watched)
         outage_readings = {PRESSURE: ('missing', None), CONTACT: ('good', 'open')}
         outage = editor.state('accepted outage snapshot', lambda state: matches(state, MISSING, outage_readings))
+        assert fingerprint(watched) == original
         before = watched.stat()
         os.utime(pending, ns=(before.st_atime_ns, before.st_mtime_ns))
         pending.replace(watched)
