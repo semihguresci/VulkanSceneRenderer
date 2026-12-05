@@ -33,21 +33,32 @@ namespace container::util {
 #endif
 }
 
-// Returns the directory containing the running executable.
-// Falls back to the current working directory on error.
-[[nodiscard]] inline std::filesystem::path executableDirectory() {
+[[nodiscard]] inline std::filesystem::path executablePath() {
 #ifdef _WIN32
-  wchar_t buf[MAX_PATH]{};
-  const DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-  if (len > 0 && len < MAX_PATH) {
-    return std::filesystem::path(buf).parent_path();
+  constexpr DWORD maxBufferSize = 32768;
+  std::wstring name;
+  for (DWORD capacity = 256; capacity <= maxBufferSize; capacity *= 2) {
+    name.resize(capacity);
+    const DWORD length = GetModuleFileNameW(nullptr, name.data(), capacity);
+    if (length == 0) break;
+    if (length < capacity) {
+      name.resize(length);
+      return std::filesystem::path(name);
+    }
   }
 #else
   std::error_code ec;
   auto p = std::filesystem::canonical("/proc/self/exe", ec);
-  if (!ec) return p.parent_path();
+  if (!ec) return p;
 #endif
-  return std::filesystem::current_path();
+  return {};
+}
+
+// Returns the directory containing the running executable.
+// Falls back to the current working directory on error.
+[[nodiscard]] inline std::filesystem::path executableDirectory() {
+  const auto executable = executablePath();
+  return executable.empty() ? std::filesystem::current_path() : executable.parent_path();
 }
 
 }  // namespace container::util

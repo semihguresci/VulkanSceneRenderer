@@ -1,4 +1,5 @@
 #include "Container/utility/ContentFingerprint.h"
+#include "Container/utility/NativeFilePath.h"
 #include "Container/utility/ModelImportCancellation.h"
 
 #include <algorithm>
@@ -166,11 +167,12 @@ ContentFingerprint FingerprintContent(std::span<const unsigned char> bytes, std:
 
 ContentFingerprint FingerprintFileContent(const std::filesystem::path& path, std::stop_token stop) {
   checkModelImportCancellation(stop);
+  const auto filePath = nativeFilePath(path);
   std::error_code error;
-  if (!std::filesystem::is_regular_file(path, error)) {
+  if (!std::filesystem::is_regular_file(filePath, error)) {
     throw std::invalid_argument("Source is not a readable file");
   }
-  std::ifstream file(path, std::ios::binary);
+  std::ifstream file(filePath, std::ios::binary);
   if (!file) {
     throw std::invalid_argument("Source file could not be opened");
   }
@@ -194,10 +196,11 @@ ContentFingerprint FingerprintFileWhileReading(const std::filesystem::path& path
                                                 const std::function<void(std::istream&)>& consume,
                                                 std::stop_token stop) {
   checkModelImportCancellation(stop);
+  const auto filePath = nativeFilePath(path);
   std::error_code error;
-  if (!std::filesystem::is_regular_file(path, error))
+  if (!std::filesystem::is_regular_file(filePath, error))
     throw std::invalid_argument("Source is not a readable file");
-  std::ifstream file(path, std::ios::binary);
+  std::ifstream file(filePath, std::ios::binary);
   if (!file) throw std::invalid_argument("Source file could not be opened");
   FingerprintedInput buffer(file, stop);
   std::istream input(&buffer);

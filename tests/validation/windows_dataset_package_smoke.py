@@ -66,6 +66,7 @@ HELP_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 HELP_INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
 SMOKE_APP_ID = "VulkanSceneRenderer.Windows.x64.Smoke"
 RELEASE_APP_ID = "VulkanSceneRenderer.Windows.x64"
+WINDOWS_MAX_PATH = 260
 SAMPLE = "assembly:0"
 SIZE = (128, 96)
 FRAME = "frame-00000000"
@@ -197,7 +198,11 @@ def verify_manifest(runtime, installed=False, *, require_preview_local_links=Tru
     return info
 
 
-def extract_archive(archive, work, *, require_preview_local_links=True):
+def windows_path_units(path):
+    return len(str(path).encode("utf-16-le")) // 2
+
+
+def extract_archive(archive, work, *, require_preview_local_links=True, deep_runtime_path=False):
     digest = verify_archive_checksum(archive)
     extracted = work / "zip extraction"
     extracted.mkdir()
@@ -212,6 +217,14 @@ def extract_archive(archive, work, *, require_preview_local_links=True):
         require(bool(names), f"Empty ZIP package: {archive}")
         package.extractall(extracted)
     runtime = work / "relocated ZIP runtime"
+    if deep_runtime_path:
+        nested = work
+        while windows_path_units(runtime) < WINDOWS_MAX_PATH + 20:
+            nested /= "nested Windows runtime destination"
+            runtime = nested / runtime.name
+        require(runtime.is_absolute() and not str(runtime).startswith(("\\\\?\\", "\\\\.\\")),
+                f"Expected an ordinary absolute Windows runtime path: {runtime}")
+        runtime.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + 5
     while True:
         try:
@@ -226,6 +239,12 @@ def extract_archive(archive, work, *, require_preview_local_links=True):
     receipt = {"zip": str(archive), "sha256": digest, "relocatedRuntime": str(runtime),
                "version": info["version"], "sourceCommit": info["source_commit"],
                "verifiedPayloadFiles": len(info["runtime_sha256"])}
+    if deep_runtime_path:
+        receipt["windowsPathUtf16Units"] = {
+            "runtimeDirectory": windows_path_units(runtime),
+            "captureExecutable": windows_path_units(runtime / "ContainerCapture.exe"),
+            "rendererExecutable": windows_path_units(runtime / "VulkanSceneRenderer.exe"),
+        }
     if "offline_help" in info:
         receipt["verifiedOfflineHelpPages"] = len(info["offline_help"])
     return runtime, receipt
@@ -240,7 +259,10 @@ class Runner:
 
     def run(self, name, *command, expected=0):
         args = [str(arg) for arg in command]
-        result = subprocess.run(args, cwd=self.cwd, env=self.env, stdin=subprocess.DEVNULL, capture_output=True,
+        # On Windows, CreateProcessW limits the module token to MAX_PATH when lpApplicationName is null.
+        executable = args[0] if os.name == "nt" and windows_path_units(args[0]) >= WINDOWS_MAX_PATH else None
+        result = subprocess.run(args, executable=executable, cwd=self.cwd, env=self.env,
+                                stdin=subprocess.DEVNULL, capture_output=True,
                                 timeout=self.timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         (self.directory / f"{name}.stdout").write_bytes(result.stdout)
         (self.directory / f"{name}.stderr").write_bytes(result.stderr)
@@ -1580,6 +1602,8 @@ def main(argv=None):
     parser.add_argument("--installer-v2", type=Path, help="Newer installer with the same AppId")
     parser.add_argument("--release-installers", action="store_true",
                         help="Exercise the ordinary installer identity on a clean host instead of the smoke identity")
+    parser.add_argument("--deep-runtime-path", action="store_true",
+                        help="Relocate the ZIP runtime beyond MAX_PATH and run the dataset and editor smoke")
     parser.add_argument("--expect-vulkan-loader-retirement", action="store_true",
                         help="Verify an installer upgrade from a bundled Vulkan loader to the installed system loader")
     parser.add_argument("--expect-modified-vulkan-loader-collision", action="store_true",
@@ -1606,6 +1630,8 @@ def main(argv=None):
         parser.error("Provide both installer versions and an archive to exercise the installer lifecycle")
     if args.release_installers and not (args.archive and args.installer_v1 and args.installer_v2):
         parser.error("--release-installers requires the release ZIP and both ordinary installers")
+    if args.deep_runtime_path and (not args.archive or args.installer_v1):
+        parser.error("--deep-runtime-path requires a ZIP-only smoke without installers")
     if args.expect_vulkan_loader_retirement and not (args.archive and args.installer_v1 and args.installer_v2):
         parser.error("--expect-vulkan-loader-retirement requires the upgrade archive and both installers")
     if args.expect_modified_vulkan_loader_collision and (args.release_installers or not args.expect_vulkan_loader_retirement):
@@ -1639,7 +1665,8 @@ def main(argv=None):
     try:
         run = runner(work / "runtime verification", args.timeout)
         if args.archive:
-            runtime, report["archive"] = extract_archive(args.archive.resolve(strict=True), work)
+            runtime, report["archive"] = extract_archive(args.archive.resolve(strict=True), work,
+                                                         deep_runtime_path=args.deep_runtime_path)
             recipe, exporter = runtime / "examples/dataset/capture.json", runtime / "tools/export_sensor_annotations.py"
             if args.verify_system_loader_layout:
                 report["systemLoaderLayout"] = system_loader_layout_failure_check(run, runtime, recipe)

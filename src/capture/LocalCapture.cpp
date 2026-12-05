@@ -59,23 +59,8 @@ fs::path environmentPath(const char* name) {
   return {};
 }
 
-fs::path runningExecutable() {
-#ifdef _WIN32
-  std::wstring name(32768, L'\0');
-  const auto length = GetModuleFileNameW(nullptr, name.data(), static_cast<DWORD>(name.size()));
-  if (length == 0 || length >= name.size()) return {};
-  name.resize(length);
-  return fs::path(name);
-#else
-  std::error_code error;
-  const auto executable = fs::canonical("/proc/self/exe", error);
-  if (error) return {};
-  return executable;
-#endif
-}
-
 fs::path peerRenderer() {
-  const auto executable = runningExecutable();
+  const auto executable = util::executablePath();
   if (executable.empty()) return {};
 #ifdef _WIN32
   return executable.parent_path() / "VulkanSceneRenderer.exe";
@@ -418,7 +403,7 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
                                                              {"configuration", build.configuration}};
   bool captureChecksPassed = false;
   try {
-    const auto executable = runningExecutable();
+    const auto executable = util::executablePath();
     const auto hash = util::FingerprintFileContent(executable);
     captureApp["build"] = {{"sha256", hash.digest}, {"byteSize", hash.byteSize}};
     if (const auto packageDocument = readPackageBuildDocument(executable, captureApp)) {
