@@ -1430,8 +1430,11 @@ void DdgiManager::recordTrace(VkCommandBuffer cmd, uint32_t image) {
   if (p.asyncEnabled && !p.settings.paused && p.asyncHistory.pending())
     p.status = p.historyValid ? "DDGI active: asynchronous update in flight"
                              : "DDGI waiting: asynchronous update in flight";
-  else if (!p.asyncEnabled && p.settings.asyncCompute)
-    p.status += "; serialized fallback: no compatible second queue or timeline";
+  else if (!p.asyncEnabled && p.settings.asyncCompute) {
+    const auto reason = p.device->asyncComputeQueueUnavailableReason();
+    p.status += ". ";
+    p.status += reason.empty() ? "Asynchronous compute resources are unavailable." : reason;
+  }
   if (!p.scrollError.empty()) p.status += "; " + p.scrollError;
   if (!p.batch.probeCount)
     return;

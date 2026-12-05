@@ -301,6 +301,19 @@ VulkanDevice::~VulkanDevice() {
   }
 }
 
+std::string_view VulkanDevice::asyncComputeQueueUnavailableReason() const noexcept {
+  if (asyncComputeQueue_) return {};
+  if (createInfo_.asyncComputeQueuePreference == AsyncComputeQueuePreference::Disabled)
+    return "The serialized queue preference disables asynchronous compute.";
+  if (!rayQueriesEnabled_)
+    return "Ray queries are disabled on the logical device.";
+  if (enabledVulkan12Features_.timelineSemaphore == VK_FALSE)
+    return "Timeline semaphores are disabled on the logical device.";
+  if (createInfo_.asyncComputeQueuePreference == AsyncComputeQueuePreference::SameFamilyOnly)
+    return "The graphics queue family has no second compute-capable queue.";
+  return "The device has no compatible independent compute queue.";
+}
+
 void VulkanDevice::pickPhysicalDevice() {
   uint32_t deviceCount = 0;
   VkResult res = vkEnumeratePhysicalDevices(instance_, &deviceCount, nullptr);
