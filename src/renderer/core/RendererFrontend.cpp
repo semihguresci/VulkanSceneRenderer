@@ -12193,6 +12193,7 @@ void RendererFrontend::presentSceneControls() {
     bimInspection.elementStoreyRanges = std::span<const BimStoreyRange>(
         elementStoreyRanges.data(), elementStoreyRanges.size());
     bimInspection.relationshipGraph = &subs_.bimManager->relationshipGraph();
+    bimInspection.spatialHierarchy = &subs_.bimManager->spatialHierarchy();
     if (const auto metadata =
             subs_.bimManager->metadataForObject(selectedBimObjectIndex_)) {
       bimInspection.hasSelection = true;

@@ -83,6 +83,7 @@ container_stage_runtime_dlls(ASLHandKinematicsProcessor)
 add_library(VulkanSceneRenderer_bim_ui_support
     renderer/bim/BimMeasurementSnapping.cpp
     renderer/bim/BimModelCompare.cpp
+    renderer/bim/BimSpatialHierarchy.cpp
     renderer/bim/BimSunHours.cpp
     renderer/bim/MeasurementPlanarArea.cpp
     renderer/bim/MeasurementRegionBoxGizmo.cpp

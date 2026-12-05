@@ -310,7 +310,9 @@ with **File → Project Recovery…**.
 
 ## Select and edit objects
 
-Open **Go to → Scene hierarchy**. Select a row to inspect it. The hierarchy's visibility, selectability and hoverability controls have different meanings; parent state can affect a child.
+Open **Go to → Scene hierarchy**. For IFC, expand **BIM Hierarchy** to browse the project's authored spatial structure and products. Select a product to inspect it, use **Focus** to frame it, or use **Reveal selected** to locate the viewport selection in the tree. Search by name, IFC type or source ID to show matching rows and their parents. Products without drawable geometry remain in the tree.
+
+For glTF, select a row in **Scene Hierarchy** to inspect it. The visibility, selectability and hoverability controls have different meanings; parent state can affect a child.
 
 Choose **Isolate selection** in the hierarchy or use the row's context menu to
 inspect one glTF occurrence and its descendants. The hierarchy names the active

@@ -3919,6 +3919,119 @@ std::string_view GuiManager::ifcSourceLabel(std::string_view scopedSourceId) con
              ? std::string_view(source->name) : identity->sourceKey;
 }
 
+void GuiManager::drawBimSpatialHierarchy(const BimInspectionState &inspection,
+                                         bool openRequested) {
+  using renderer::BimSpatialHierarchy;
+  using renderer::BimSpatialHierarchyRows;
+  const auto *hierarchy = inspection.spatialHierarchy;
+  if (!hierarchy || hierarchy->nodes().empty()) {
+    bimSpatialHierarchyRows_.refresh(nullptr, 0, {});
+    bimSpatialHierarchySearch_.clear();
+    return;
+  }
+  if (openRequested) ImGui::SetNextItemOpen(true);
+  if (!ImGui::TreeNode("BIM Hierarchy")) return;
+
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  ImGui::InputTextWithHint("##BimHierarchySearch", "Find by name, IFC type or source ID",
+                           &bimSpatialHierarchySearch_);
+  bimSpatialHierarchyRows_.refresh(hierarchy, inspection.metadataRevision,
+                                  bimSpatialHierarchySearch_);
+  const auto selected = inspection.hasSelection
+      ? hierarchy->nodeForObject(inspection.selectedObjectIndex)
+      : BimSpatialHierarchy::kInvalid;
+  ImGui::BeginDisabled(selected == BimSpatialHierarchy::kInvalid);
+  const bool reveal = ImGui::SmallButton("Reveal selected");
+  ImGui::EndDisabled();
+  if (reveal && selected != BimSpatialHierarchy::kInvalid) {
+    bimSpatialHierarchySearch_.clear();
+    bimSpatialHierarchyRows_.reveal(selected);
+    bimSpatialHierarchyRows_.refresh(hierarchy, inspection.metadataRevision, {});
+  }
+
+  const auto rows = bimSpatialHierarchyRows_.rows();
+  const auto nodes = hierarchy->nodes();
+  if (rows.empty()) {
+    ImGui::TextDisabled("No matching elements");
+  } else if (ImGui::BeginTable(
+                 "BimHierarchyTable", 3,
+                 ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
+                     ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV,
+                 ImVec2(0, 340))) {
+    ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+    ImGui::TableSetupColumn("IFC type", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn("Focus", ImGuiTableColumnFlags_WidthFixed);
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableHeadersRow();
+
+    const auto rowCount = static_cast<int>(std::min<size_t>(
+        rows.size(), static_cast<size_t>(std::numeric_limits<int>::max())));
+    const float rowHeight = ImGui::GetFrameHeight() + 2.0f * ImGui::GetStyle().CellPadding.y;
+    ImGuiListClipper clipper;
+    clipper.Begin(rowCount, rowHeight);
+    int revealRow = -1;
+    if (reveal) {
+      const auto target = std::ranges::find(rows, selected, &BimSpatialHierarchyRows::Row::nodeIndex);
+      if (target != rows.end() && target - rows.begin() < rowCount) {
+        revealRow = static_cast<int>(target - rows.begin());
+        clipper.IncludeItemByIndex(revealRow);
+      }
+    }
+    ImGui::PushID("BimHierarchyRows");
+    ImGui::PushID(static_cast<int>(inspection.metadataRevision));
+    ImGui::PushID(static_cast<int>(inspection.metadataRevision >> 32));
+    while (clipper.Step()) {
+      for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+        const auto &row = rows[static_cast<size_t>(i)];
+        const auto &node = nodes[row.nodeIndex];
+        const auto sourceLabel = node.sourceGroup ? ifcSourceLabel(node.sourceId) : std::string_view{};
+        const auto label = SingleLineDisplayText(sourceLabel.empty() ? node.label : sourceLabel);
+        const bool selectable = inspection.selectObject && node.objectIndex != BimSpatialHierarchy::kInvalid;
+        ImGui::PushID(static_cast<int>(row.nodeIndex));
+        ImGui::TableNextRow(ImGuiTableRowFlags_None, rowHeight);
+        ImGui::TableNextColumn();
+        const auto indent = static_cast<float>(std::min(row.depth, 12u)) * ImGui::GetStyle().IndentSpacing;
+        if (indent > 0) ImGui::Indent(indent);
+
+        ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow |
+                                   ImGuiTreeNodeFlags_NoTreePushOnOpen |
+                                   ImGuiTreeNodeFlags_SpanAvailWidth |
+                                   ImGuiTreeNodeFlags_FramePadding;
+        if (!row.hasChildren) flags |= ImGuiTreeNodeFlags_Leaf;
+        if (row.nodeIndex == selected) flags |= ImGuiTreeNodeFlags_Selected;
+        ImGui::SetNextItemOpen(row.expanded, ImGuiCond_Always);
+        const bool open = ImGui::TreeNodeEx("##BimHierarchyNode", flags, "%s", label.c_str());
+        if (row.hasChildren && open != row.expanded && bimSpatialHierarchySearch_.empty())
+          bimSpatialHierarchyRows_.setExpanded(row.nodeIndex, open);
+        if (selectable && ImGui::IsItemClicked(ImGuiMouseButton_Left) && !ImGui::IsItemToggledOpen())
+          inspection.selectObject(node.objectIndex);
+        if (i == revealRow) ImGui::SetScrollHereY(0.5f);
+        if (ImGui::BeginItemTooltip()) {
+          ImGui::TextUnformatted(label.c_str());
+          if (!node.sourceId.empty() && !node.sourceGroup)
+            DrawSingleLineBimText(BimDisplayedSourceId(node.sourceId));
+          if (!node.type.empty() && node.objectIndex == BimSpatialHierarchy::kInvalid)
+            ImGui::TextDisabled("No drawable geometry");
+          ImGui::EndTooltip();
+        }
+        if (indent > 0) ImGui::Unindent(indent);
+        ImGui::TableNextColumn();
+        DrawSingleLineBimText(node.type);
+        ImGui::TableNextColumn();
+        if (inspection.focusObject && node.objectIndex != BimSpatialHierarchy::kInvalid &&
+            ImGui::SmallButton("Focus"))
+          inspection.focusObject(node.objectIndex);
+        ImGui::PopID();
+      }
+    }
+    ImGui::PopID();
+    ImGui::PopID();
+    ImGui::PopID();
+    ImGui::EndTable();
+  }
+  ImGui::TreePop();
+}
+
 void GuiManager::drawBimElementBrowser(const BimInspectionState &inspection,
                                        bool focusSearch) {
   const void *source = BimElementMetadataSource(inspection);
@@ -5765,6 +5878,8 @@ void GuiManager::resetModelInspectionState() {
   activeStandaloneBcfViewpoint_ = nullptr;
   sceneHierarchyParentCandidateCache_ = {};
   sceneHierarchyCache_.clear();
+  bimSpatialHierarchyRows_ = {};
+  bimSpatialHierarchySearch_.clear();
   sceneHierarchySubmittedRows_ = 0u;
   bimMeasurementModelPath_.clear();
   bimMeasurementEffectiveImportScale_ = 1.0f;
@@ -11543,12 +11658,14 @@ void GuiManager::drawSceneControls(
   ImGui::Text("Renderable primitives: %zu",
               sceneGraph.renderableNodes().size());
 
-  if (sectionAnchor(ControlsSection::Hierarchy) && sceneGraph.nodeCount() != 0)
+  const bool openHierarchy = sectionAnchor(ControlsSection::Hierarchy);
+  if (openHierarchy && sceneGraph.nodeCount() != 0)
     ImGui::SetNextItemOpen(true);
   drawSceneHierarchy(sceneGraph, rootSceneNode, selectedMeshNode, selectMeshNode,
                      focusSceneNode, setSceneNodeVisible, reparentSceneNode,
                      setSceneNodeSelectable, setSceneNodeHoverable,
                      setSceneIsolation);
+  drawBimSpatialHierarchy(bimInspection, openHierarchy);
 
   if (!bimInspection.hasScene) {
     bimMeasurementModelPath_.clear();
