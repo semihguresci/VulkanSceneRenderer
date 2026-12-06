@@ -287,6 +287,7 @@ public:
 
   // Handle window resize / suboptimal swapchain.
   void handleResize(std::optional<VkFormat> requestedFormat = std::nullopt);
+  void resizeOffscreen(VkExtent2D extent);
 
   // Process keyboard / camera input for this tick.
   void processInput(float deltaTime, bool useViewportInput = true);
@@ -1466,7 +1467,8 @@ private:
   void applyVolumetricFogSettings(const VolumetricFogSettings&);
   [[nodiscard]] VkExtent2D sceneRenderExtent() const;
   [[nodiscard]] UpscaleResourceRequest currentUpscaleResourceRequest() const;
-  void recreateSwapchain(std::optional<VkFormat> requestedFormat, bool rebuildSceneResources);
+  void recreateRenderTargets(std::optional<VkFormat> requestedFormat, bool rebuildSceneResources,
+                             std::optional<VkExtent2D> offscreenExtent = std::nullopt);
   void recoverFsrFrame(uint32_t imageIndex, std::string_view reason);
   void reconcileUpscaleResources();
   void ensureCameraBuffers();

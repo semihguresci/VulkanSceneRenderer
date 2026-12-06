@@ -32,6 +32,7 @@ VulkanContextResult VulkanContextInitializer::initialize(
     GLFWwindow* nativeWindow) const {
   VulkanContextResult result{};
   const bool windowed = nativeWindow != nullptr;
+  const bool sceneDisplay = windowed || !config_.screenshotCapturePath.empty();
   if (!windowed && !requiredWindowExtensions.empty()) {
     throw std::invalid_argument("Offscreen Vulkan capture requires an empty window extension list");
   }
@@ -48,8 +49,8 @@ VulkanContextResult VulkanContextInitializer::initialize(
     ci.enableValidationLayers  = config_.enableValidationLayers;
     ci.validationLayers       = config_.validationLayers;
     ci.requiredExtensions     = requiredWindowExtensions;
-    ci.enableDlssUpscaling     = windowed && DlssUpscaler::builtWithSdk();
-    ci.enableDlssRayReconstruction = windowed && ReferenceDlssReconstructor::builtWithSdk();
+    ci.enableDlssUpscaling     = sceneDisplay && DlssUpscaler::builtWithSdk();
+    ci.enableDlssRayReconstruction = sceneDisplay && ReferenceDlssReconstructor::builtWithSdk();
     ci.enableSurfaceMaintenance1 = enableMaintenance1;
     if (config_.gfxrecon.enabled())
       ci.additionalLayers.push_back(container::capture::kLayerName);
@@ -126,9 +127,9 @@ VulkanContextResult VulkanContextInitializer::initialize(
     ci.enableRayQueries = config_.enableRayQueries;
     // Allow the native technique to be selected at runtime without rebuilding
     // the logical device. --no-ray-query affects only inline query features.
-    ci.enableRayTracingPipeline = windowed;
+    ci.enableRayTracingPipeline = sceneDisplay;
     ci.enableOpacityMicromaps = config_.experimentalOpacityMicromaps;
-    ci.enableFsrUpscaling = windowed && FsrUpscaler::builtWithSdk();
+    ci.enableFsrUpscaling = sceneDisplay && FsrUpscaler::builtWithSdk();
     ci.enableSwapchainMaintenance1 = enableMaintenance1;
     if (const char* route = std::getenv("CONTAINER_DDGI_ASYNC_QUEUE")) {
       const auto preference = container::gpu::parseAsyncComputeQueuePreference(route);
@@ -137,7 +138,7 @@ VulkanContextResult VulkanContextInitializer::initialize(
       ci.asyncComputeQueuePreference = *preference;
     }
 #if CONTAINER_HAS_VK_OIDN
-    ci.enableReferenceOidn = windowed && config_.enableRayQueries;
+    ci.enableReferenceOidn = sceneDisplay && config_.enableRayQueries;
 #endif
     ci.enabledFeatures.fragmentStoresAndAtomics = VK_TRUE;
     ci.enabledFeatures.geometryShader          = VK_TRUE;
@@ -220,12 +221,12 @@ VulkanContextResult VulkanContextInitializer::initialize(
     container::log::ContainerLogger::instance().renderer()->info(
         "Vulkan ray tracing pipeline: {}",
         result.deviceWrapper->rayTracingPipelineSupported() ? "enabled" : "unavailable");
-    if (windowed && DlssUpscaler::builtWithSdk()) {
+    if (sceneDisplay && DlssUpscaler::builtWithSdk()) {
       container::log::ContainerLogger::instance().renderer()->info(
           "DLSS Vulkan extensions: {}", result.deviceWrapper->dlssUpscalingEnabled()
               ? "enabled" : result.deviceWrapper->dlssUpscalingStatus());
     }
-    if (windowed && ReferenceDlssReconstructor::builtWithSdk()) {
+    if (sceneDisplay && ReferenceDlssReconstructor::builtWithSdk()) {
       container::log::ContainerLogger::instance().renderer()->info(
           "DLSS Ray Reconstruction Vulkan extensions: {}", result.deviceWrapper->dlssRayReconstructionEnabled()
               ? "enabled" : result.deviceWrapper->dlssRayReconstructionStatus());
