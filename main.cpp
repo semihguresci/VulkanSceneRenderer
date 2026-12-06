@@ -494,6 +494,7 @@ void printCommandLineHelp() {
   --bloom / --no-bloom            Enable/disable bloom
   --screenshot PATH             Capture window PNG or scene-linear EXR
   --screenshot-viewport         Omit editor overlays from PNG capture
+  --screenshot-offscreen        Capture PNG or EXR without creating a window
   --capture-data                Add depth, normals and object IDs to a glTF Scene EXR capture
   --sensor-camera FILE          Capture a calibrated BIM or glTF camera dataset from a JSON spec
   --sensor-headless             Run sensor capture or glTF label export without a window or swapchain
@@ -577,6 +578,8 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
   bool explicitDdgiFitBudget = false;
   bool explicitDdgiDetailBudget = false;
   bool explicitFrameCapture = false;
+  bool screenshotOffscreen = false;
+  bool sensorHeadless = false;
   bool explicitPathSampleLimit = false;
   bool disableNativeRayCache = false;
   UpscaleMode handoffDlss = UpscaleMode::Native;
@@ -1141,7 +1144,11 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       continue;
     }
     if (arg == "--sensor-headless") {
-      config.sensorHeadless = true;
+      sensorHeadless = true;
+      continue;
+    }
+    if (arg == "--screenshot-offscreen") {
+      screenshotOffscreen = true;
       continue;
     }
     if (arg == "--sensor-gltf-labels") {
@@ -1801,8 +1808,24 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
         config.bimTwinFollowPath = std::move(bimTwinReplayPath);
     }
   }
-  if (config.sensorHeadless && sensorCameraSpec.empty() && config.sensorGltfLabelTemplate.empty())
+  if (sensorHeadless && sensorCameraSpec.empty() && config.sensorGltfLabelTemplate.empty())
     throw std::invalid_argument("--sensor-headless requires --sensor-camera or --write-sensor-gltf-labels");
+  config.offscreenCapture = sensorHeadless || screenshotOffscreen;
+  if (screenshotOffscreen) {
+    const auto extension = lowerAscii(container::util::pathToUtf8(
+        container::util::pathFromUtf8(config.screenshotCapturePath).extension()));
+    if (extension != ".png" && extension != ".exr")
+      throw std::invalid_argument("--screenshot-offscreen requires --screenshot FILE.png or FILE.exr");
+    if (config.gfxrecon.enabled())
+      throw std::invalid_argument("--screenshot-offscreen cannot be combined with live GPU recording");
+    if (!displayGradeOutput.empty() || !skyPresetOutput.empty())
+      throw std::invalid_argument("--screenshot-offscreen cannot be combined with preset export");
+    config.screenshotViewportOnly = true;
+    config.windowVisible = false;
+    config.enableGui = false;
+    if (config.displayModeOverride.empty())
+      config.displayModeOverride = "lit";
+  }
   if (!config.sensorGltfLabelTemplate.empty()) {
     const auto model = container::util::pathFromUtf8(config.modelPath);
     const auto extension = lowerAscii(container::util::pathToUtf8(model.extension()));
