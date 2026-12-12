@@ -4,6 +4,13 @@
 #include "Container/media/VideoHardwareTelemetry.h"
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/Platform.h"
+#include "Container/utility/StagedPublication.h"
+
+#ifndef _WIN32
+#include "VideoExportRollback.h"
+#include <cerrno>
+#include <sys/stat.h>
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -14,14 +21,17 @@
 #include <cmath>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 
 namespace container::video {
 namespace {
 
 namespace fs = std::filesystem;
+namespace pub = util::publication;
 using Json = nlohmann::json;
 constexpr std::int64_t maxPts = (std::numeric_limits<std::int64_t>::max)();
 
@@ -122,9 +132,9 @@ class StagedExport {
     static std::atomic<std::uint64_t> serial{};
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     for (int attempt = 0; attempt < 64; ++attempt) {
-      const auto directory = parent / (".container-video-" + std::to_string(stamp) + "-" +
-                                      std::to_string(serial.fetch_add(1)));
-      if (fs::create_directory(directory)) {
+      const auto directory = util::nativeFilePath(parent / (".container-video-" + std::to_string(stamp) + "-" +
+                                                            std::to_string(serial.fetch_add(1))));
+      if (createStage(directory)) {
         directory_ = directory;
         movie = directory / "movie";
         movie += output.extension();
@@ -137,47 +147,66 @@ class StagedExport {
 
   ~StagedExport() {
     std::error_code ignored;
-    fs::remove(movie, ignored);
-    fs::remove(receipt, ignored);
+    if (!movie.empty()) fs::remove(movie, ignored);
+    if (!receipt.empty()) fs::remove(receipt, ignored);
+    // A replacement retained for recovery must survive cleanup.
     fs::remove(directory_, ignored);
   }
 
   fs::path movie, receipt;
 
  private:
+  static bool createStage(const fs::path& directory) {
+#ifdef _WIN32
+    return fs::create_directory(directory);
+#else
+    if (::mkdir(directory.c_str(), 0700) == 0) return true;
+    if (errno == EEXIST) return false;
+    throw fs::filesystem_error("creating the video stage", directory, {errno, std::generic_category()});
+#endif
+  }
+
   fs::path directory_;
 };
 
-void publishNewFile(const fs::path& source, const fs::path& destination) {
-#ifdef _WIN32
-  if (!MoveFileExW(util::atomicFileNativePath(source).c_str(), util::atomicFileNativePath(destination).c_str(),
-                  MOVEFILE_WRITE_THROUGH))
-    util::atomicFileError("publishing video export", GetLastError());
-#else
-  // The staged file stays available for cleanup and identity checks.
-  fs::create_hard_link(source, destination);
-#endif
+pub::Result publishNewFile(fs::path& source, const fs::path& destination, pub::Staging ownership) {
+  const auto result = pub::publish(source, destination, pub::Kind::File, pub::Mode::CreateNew,
+                                   ownership, pub::Durability::Visible);
+  if (!result.staged) source.clear();
+  return result;
 }
 
-void publishExport(const StagedExport& stage, const fs::path& movie, const fs::path& receipt) {
+void publishExport(StagedExport& stage, const fs::path& movie, const fs::path& receipt) {
 #ifdef _WIN32
   // Keep the staged movie's identity across the rename so a failed receipt
   // publication can retire it without ever deleting a replacement by name.
-  const auto handle = CreateFileW(util::atomicFileNativePath(stage.movie).c_str(), DELETE,
+  const auto handle = CreateFileW(util::nativeFilePath(stage.movie).c_str(), DELETE,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (handle == INVALID_HANDLE_VALUE) util::atomicFileError("opening the completed movie", GetLastError());
   const std::unique_ptr<void, decltype(&CloseHandle)> ownership(handle, &CloseHandle);
+  constexpr auto movieStaging = pub::Staging::Consume;
+#else
+  const detail::VideoExportRollback ownership(stage.movie);
+  constexpr auto movieStaging = pub::Staging::Retain;
 #endif
-  publishNewFile(stage.movie, movie);
+  const auto installed = publishNewFile(stage.movie, movie, movieStaging);
+  if (installed.status != pub::Status::Published)
+    throw fs::filesystem_error("publishing exported movie", movie, installed.error);
+  bool committed = false;
   try {
-    publishNewFile(stage.receipt, receipt);
+    const auto completion = publishNewFile(stage.receipt, receipt, pub::Staging::Consume);
+    committed = completion.published();
+    if (completion.status != pub::Status::Published)
+      throw fs::filesystem_error("publishing video receipt", receipt, completion.error);
   } catch (...) {
+    // A cleanup error after receipt publication must leave the pair intact.
+    if (committed) throw;
 #ifdef _WIN32
     FILE_DISPOSITION_INFO disposition{TRUE};
-    (void)SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof(disposition));
+    if (!SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof(disposition)))
+      util::atomicFileError("rolling back video export", GetLastError());
 #else
-    std::error_code ignored;
-    if (fs::equivalent(stage.movie, movie, ignored)) fs::remove(movie, ignored);
+    ownership.rollback(movie);
 #endif
     throw;
   }

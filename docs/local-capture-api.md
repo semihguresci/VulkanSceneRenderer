@@ -57,6 +57,11 @@ Captures use the offscreen target by default. `--windowed` selects the
 legacy hidden-window route for an existing windowed batch. Run and resume
 must use the batch's recorded target and input fingerprints.
 
+Each sample directory is [published exclusively](staged-publication.md).
+An existing destination, including an empty directory, blocks publication.
+After an interruption, resume verifies the published sample before it
+advances the checkpoint.
+
 ## Call from an external C++ project
 
 Use the install prefix on `CMAKE_PREFIX_PATH` with the included
