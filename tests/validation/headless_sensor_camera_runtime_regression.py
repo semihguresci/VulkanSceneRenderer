@@ -11,10 +11,11 @@ import tempfile
 import time
 
 from bim_sensor_camera_runtime_regression import INTRINSICS, read_exr, write_json
-from display_capture_test_support import validation_log_error
+from display_capture_test_support import capture_environment, require_validation
 from gltf_sensor_camera_runtime_regression import (
     BASE_POSES, CHANNELS, NORMAL_CHANNELS, PANELS, verify_dataset, write_fixture, write_sidecar,
 )
+from sensor_capture_batch_regression import sample_log
 from sensor_capture_recipe_regression import stage_recipe
 
 
@@ -28,7 +29,7 @@ READBACK_CHANNELS = CHANNELS | dict.fromkeys(NORMAL_CHANNELS, 2)
 
 
 def child_environment(work, headless):
-    environment = dict(os.environ, VK_LAYER_SETTINGS_PATH=str(work), VK_LOADER_DEBUG="layer")
+    environment = capture_environment(work)
     if headless:
         for name in DISPLAY_ENV:
             environment.pop(name, None)
@@ -40,15 +41,13 @@ def run_renderer(renderer, log_path, arguments, environment, *, failure=False):
         result = subprocess.run([str(renderer), *arguments], cwd=renderer.parent, env=environment,
                                 stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=180)
-    log = log_path.read_text(encoding="utf-8", errors="replace")
-    assert not validation_log_error(log), f"Vulkan validation errors in {log_path}"
+    if not failure and result.returncode:
+        raise RuntimeError(f"Renderer exited with status {result.returncode}, see {log_path}")
+    require_validation(log_path, require_layers=not failure)
     if failure:
-        assert result.returncode != 0, f"Expected renderer failure in {log_path}"
-    else:
-        assert result.returncode == 0, f"Renderer exited {result.returncode}; see {log_path}"
-        assert 'Insert instance layer "VK_LAYER_KHRONOS_validation"' in log, log_path
-        assert 'Inserted device layer "VK_LAYER_KHRONOS_validation"' in log, log_path
-    return log
+        if not result.returncode:
+            raise RuntimeError(f"Expected renderer failure in {log_path}")
+        return log_path.read_text(encoding="utf-8", errors="replace")
 
 
 def camera_spec(intrinsics, count=1):
@@ -159,6 +158,7 @@ def interrupt_capture(renderer, work, model, sidecar):
                 process.kill()
             process.wait(timeout=30)
     assert process.returncode != 0 and not (output / "dataset.json").exists(), log
+    require_validation(log)
 
 
 def verify_batch(renderer, work):
@@ -173,7 +173,8 @@ def verify_batch(renderer, work):
             result = subprocess.run([sys.executable, "-B", str(runner), command, *arguments],
                                     cwd=work, env=child_environment(work, True), stdin=subprocess.DEVNULL,
                                     stdout=stream, stderr=subprocess.STDOUT, timeout=180)
-        assert result.returncode == 0, f"Headless batch {command} exited {result.returncode}; see {log_path}"
+        if result.returncode:
+            raise RuntimeError(f"Headless batch {command} exited {result.returncode}, see {log_path}")
         manifest, progress = (json.loads((output / name).read_bytes()) for name in ("batch.json", "progress.json"))
         assert manifest["captureTarget"] == "offscreen" and manifest["sampleCount"] == 2, manifest
         assert (progress["state"], progress["completed"]) == ("complete", 2), progress
@@ -186,6 +187,7 @@ def verify_batch(renderer, work):
             assert receipt["sampleId"] == f"part:{index}", receipt
             assert receipt["captureTarget"] == dataset["captureTarget"] == "offscreen", (receipt, dataset)
             if command == "run":
+                require_validation(sample_log(output, receipt["sampleId"]))
                 receipts[path] = payload
             else:
                 assert payload == receipts[path], f"Resume changed completed receipt {path}"

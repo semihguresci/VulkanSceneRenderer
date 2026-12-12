@@ -9,8 +9,9 @@ import subprocess
 import sys
 import tempfile
 
-from render_queue import renderer_process_options, validation_failure
+from render_queue import renderer_process_options
 from sensor_capture_recipe import fingerprint, load_recipe
+from vulkan_diagnostics import validation_environment, validation_failure
 
 
 DATASET_FILES = ("labels.json", "frame-00000000.json", "frame-00000000.exr", "dataset.json")
@@ -140,13 +141,39 @@ def verify_published_sample(path, sample, executable, headless=False):
 
 
 def run_renderer(arguments, renderer, validation, log=None):
-    with (log.open("wb") if log is not None else nullcontext()) as stream:
-        result = subprocess.run(arguments, cwd=renderer.parent, stdout=stream,
-                                stderr=subprocess.STDOUT if stream is not None else None,
-                                check=False, **renderer_process_options())
+    # Batch jobs already own a log. A validated single sample needs one too,
+    # even when its caller inherits the renderer's console output.
+    relay = validation and log is None
+    if relay:
+        destination = tempfile.NamedTemporaryFile(prefix="sensor-capture-", suffix=".log", delete=False)
+        log = Path(destination.name)
+    else:
+        destination = log.open("wb") if log is not None else nullcontext()
+    try:
+        with destination as stream:
+            result = subprocess.run(arguments, cwd=renderer.parent, stdout=stream,
+                                    stderr=subprocess.STDOUT if stream is not None else None,
+                                    env=validation_environment() if validation else None,
+                                    check=False, **renderer_process_options())
+    except OSError:
+        if relay:
+            log.unlink(missing_ok=True)
+        raise
     error = f"renderer exited with status {result.returncode}" if result.returncode else None
-    if error is None and log is not None and validation:
-        error = validation_failure(log)
+    if validation:
+        failure = validation_failure(log, require_layers=True)
+        if failure:
+            error = f"{error}\n{failure}" if error else failure
+    if relay:
+        if hasattr(sys.stdout, "buffer"):
+            with log.open("rb") as records:
+                shutil.copyfileobj(records, sys.stdout.buffer)
+        else:
+            with log.open(encoding="utf-8", errors="replace") as records:
+                shutil.copyfileobj(records, sys.stdout)
+        if error is not None:
+            raise ValueError(f"{error}\nRenderer log: {log}")
+        log.unlink()
     if error is None:
         return
     if log is not None:

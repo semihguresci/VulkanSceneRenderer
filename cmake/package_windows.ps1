@@ -509,7 +509,8 @@ $datasetFiles = @(
     'examples/dataset/capture.json', 'examples/dataset/classes.json',
     'examples/dataset/assembly.gltf', 'examples/dataset/assembly.labels.json',
     'tools/export_sensor_annotations.py', 'tools/sensor_annotation_formats.py',
-    'tools/sensor_annotation_source.py', 'tools/bim_robotics_camera_exr.py'
+    'tools/sensor_annotation_source.py', 'tools/bim_robotics_camera_exr.py',
+    'tools/render_queue.py', 'tools/vulkan_diagnostics.py'
 )
 $equipmentSourceFiles = @(
     'tests/fixtures/robotics/doorway.ifc',

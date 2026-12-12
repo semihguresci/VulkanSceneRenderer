@@ -11,6 +11,11 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME render_queue_tests COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_SOURCE_DIR}/tests/python/test_render_queue.py")
     set_tests_properties(render_queue_tests PROPERTIES LABELS "cpu;python" TIMEOUT 60)
+    foreach(_validation_suite IN ITEMS vulkan_diagnostics vulkan_validation_runners vulkan_baselines sensor_capture_validation)
+        add_test(NAME ${_validation_suite}_tests COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/tests/python/test_${_validation_suite}.py")
+        set_tests_properties(${_validation_suite}_tests PROPERTIES LABELS "cpu;python" TIMEOUT 60)
+    endforeach()
     add_test(NAME openvdb_python_bridge_tests COMMAND ${CMAKE_COMMAND} -E env
         "CONTAINER_OPENVDB_TOOL=$<TARGET_FILE:OpenVdbTool>" "${Python3_EXECUTABLE}"
         "${CMAKE_SOURCE_DIR}/tests/python/test_openvdb_bridge.py")

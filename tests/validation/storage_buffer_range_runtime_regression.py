@@ -14,7 +14,7 @@ import tempfile
 from display_capture_test_support import Asset, validation_log_error
 from frame_resource_initialization_runtime_regression import TECHNIQUES, require
 from msaa_attachment_capabilities_runtime_regression import (
-    PROFILES, VALIDATION, layer_environment, layer_files, sha, verify_layers,
+    PROFILES, VALIDATION, baseline_vuid_count, layer_environment, layer_files, sha, verify_layers,
 )
 
 
@@ -142,6 +142,20 @@ def read_capture(path, phase, technique, *, baseline):
             "pngSha256": sha(path), **policy}
 
 
+def check_descriptor_writes(raw, log, extent, *, baseline):
+    observed = Counter(map(int, re.findall(r"\.range \((\d+)\) is greater than maxStorageBufferRange \(134217728\)", raw)))
+    if not baseline:
+        require(not validation_log_error(raw), f"Vulkan validation diagnostics: {log}")
+        return observed
+    count = baseline_vuid_count(raw, log, RANGE_VUID)
+    expected = {cluster_sizes(extent)[1], 2 * extent[0] * extent[1] * NODE_BYTES}
+    require(set(observed) == expected, f"Expected prior oversized cluster and OIT writes: {observed}: {log}")
+    # Descriptor writes can repeat. Each reported oversized write must have one matching diagnostic.
+    require(count == sum(observed.values()),
+            f"Expected one {RANGE_VUID} per oversized write, found {count} for {observed}: {log}")
+    return observed
+
+
 def capture(renderer, output, technique, phases, env, libraries, *, baseline):
     output.mkdir()
     stress = phases[0][0] == "before-growth"
@@ -162,21 +176,14 @@ def capture(renderer, output, technique, phases, env, libraries, *, baseline):
     with log.open("w", encoding="utf-8") as stream:
         run = subprocess.run(command, cwd=renderer.parent, env=env, stdout=stream, stderr=subprocess.STDOUT,
                              timeout=360, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    raw = log.read_text(encoding="utf-8", errors="replace")
+    raw = log.read_text(encoding="utf-8", errors="surrogateescape")
     require(run.returncode == 0, f"Renderer exited {run.returncode}: {log}")
     verify_layers(raw, *libraries, profile_name=PROFILE)
-    observed = Counter(map(int, re.findall(r"\.range \((\d+)\) is greater than maxStorageBufferRange \(134217728\)", raw)))
     captures = []
     for phase in phases:
         path = image if phase == phases[-1] else output / f"capture.frame-{phase[1]:04d}.png"
         captures.append(read_capture(path, phase, technique, baseline=baseline))
-    if baseline:
-        extent = captures[0]["extent"]
-        expected = {cluster_sizes(extent)[1], 2 * extent[0] * extent[1] * NODE_BYTES}
-        require(set(re.findall(r"\bVUID-[\w-]+", raw)) == {RANGE_VUID} and "SYNC-HAZARD" not in raw and
-                set(observed) == expected, f"Expected prior oversized cluster and OIT writes: {observed}: {log}")
-    else:
-        require(not validation_log_error(raw), f"Vulkan validation diagnostics: {log}")
+    observed = check_descriptor_writes(raw, log, captures[0]["extent"], baseline=baseline)
     if stress:
         before, _, grown, stable = [entry["oit"] for entry in captures]
         require(before["nodeCapacity"] == 2 * STRESS[0] * STRESS[1] and before["growCount"] == 0 and

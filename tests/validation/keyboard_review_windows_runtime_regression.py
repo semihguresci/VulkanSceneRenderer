@@ -20,6 +20,8 @@ import subprocess
 import time
 from xml.etree import ElementTree
 
+from display_capture_test_support import capture_environment, require_validation
+
 
 REPO = Path(__file__).resolve().parents[2]
 PROBE_HEADER = Path(__file__).with_name('windows_keyboard_review_probe.h')
@@ -251,8 +253,7 @@ class Editor:
         self.sequence = 0
         self.log = work / 'editor.log'
         (work / 'vk_layer_settings.txt').write_text('khronos_validation.validate_sync = true\n', encoding='ascii')
-        environment = {**os.environ, 'VK_LAYER_SETTINGS_PATH': str(work),
-                       'VK_LOADER_DEBUG': 'layer', 'VK_LOADER_LAYERS_DISABLE': '~implicit~'}
+        environment = {**capture_environment(work), 'VK_LOADER_LAYERS_DISABLE': '~implicit~'}
         args = [str(exe), '--hidden', '--validation', '--width', '1280', '--height', '900',
                 '--msaa', '1', '--no-taa', '--no-ddgi', '--no-ray-query', '--no-native-ray-cache',
                 '--render-technique', 'deferred-raster', '--sky', 'plain',
@@ -324,10 +325,10 @@ class Editor:
 
     def close(self):
         self.command('close')
-        assert self.process.wait(60) == 0, self.log
-        report = self.log.read_bytes().decode('utf-8', errors='replace')
-        assert 'Inserted device layer "VK_LAYER_KHRONOS_validation"' in report, self.log
-        assert not re.search(r'VUID-|SYNC-HAZARD|Validation Error|\bhazard detected\b', report, re.I), self.log
+        status = self.process.wait(60)
+        if status:
+            raise RuntimeError(f'Editor exited with status {status}, see {self.log}')
+        require_validation(self.log)
 
 
 def make_review_fixture(work):

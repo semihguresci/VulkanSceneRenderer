@@ -452,14 +452,21 @@ vertical offset from the target, in scene units with +Y up.
 }
 ```
 
-From the repository root, use Python 3.10 or newer and a built renderer.
-The capture runner needs a desktop session and Vulkan. Add `--validation`
-to enable the Vulkan validation layer.
+Run the queue with Python 3.10 or newer from the repository root or the
+extracted Windows package. Keep `tools/vulkan_diagnostics.py` beside
+`tools/render_queue.py` if you move the scripts. Rendering needs a desktop
+session and Vulkan.
 
 ```powershell
 python tools/render_queue.py validate jobs.json
 python tools/render_queue.py run --renderer out/build/windows-release/VulkanSceneRenderer.exe jobs.json
 ```
+
+Add `--validation` to `run` to require Khronos validation on both the Vulkan
+instance and the device. Missing layer activation or a validation error
+prevents the affected frame from being published. The queue prints the
+diagnostic category, line and byte column and saves the original renderer
+log in `render-validation-*/renderer.log` beside the planned output.
 
 Use `validate --save-as another-folder/jobs.json` to save a copy with paths
 that still point to the original scenes and destinations. Keep the source

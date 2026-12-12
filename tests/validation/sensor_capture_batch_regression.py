@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from bim_sensor_camera_runtime_regression import read_exr, write_json
-from display_capture_test_support import validation_log_error
+from display_capture_test_support import capture_environment, require_validation
 from gltf_sensor_camera_runtime_regression import CAP_CLASS, CASE_CLASS, CHANNELS, NORMAL_CHANNELS, fingerprint
 from sensor_capture_recipe_regression import stage_recipe
 
@@ -49,18 +49,15 @@ def command(args, worker=None, gate=None):
     return [sys.executable, "-B", *map(str, (*entry, *args))]
 
 
-def environment(work):
-    return dict(os.environ, VK_LAYER_SETTINGS_PATH=str(work), VK_LOADER_DEBUG="layer")
-
-
 def invoke(work, name, *args, worker=None, code=0, error=None):
-    result = subprocess.run(command(args, worker), cwd=work, env=environment(work),
+    result = subprocess.run(command(args, worker), cwd=work, env=capture_environment(work),
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
                             errors="replace", timeout=TIMEOUT, creationflags=CREATE_NO_WINDOW)
     stdout, stderr = work / f"{name}.stdout", work / f"{name}.stderr"
     stdout.write_text(result.stdout, encoding="utf-8")
     stderr.write_text(result.stderr, encoding="utf-8")
-    assert result.returncode == code, (result.returncode, stdout, stderr, result.stdout, result.stderr)
+    if result.returncode != code:
+        raise RuntimeError(f"Expected batch exit {code}, got {result.returncode}, see {stdout} and {stderr}")
     if error:
         assert error.casefold() in (result.stdout + result.stderr).casefold(), (error, stdout, stderr)
     return result.stdout
@@ -70,7 +67,7 @@ def invoke(work, name, *args, worker=None, code=0, error=None):
 def launch_gated(work, name, worker, *args):
     gate = work / name
     with (work / f"{name}.stdout").open("wb") as stdout, (work / f"{name}.stderr").open("wb") as stderr:
-        process = subprocess.Popen(command(args, worker, gate), cwd=work, env=environment(work),
+        process = subprocess.Popen(command(args, worker, gate), cwd=work, env=capture_environment(work),
                                    stdout=stdout, stderr=stderr, creationflags=CREATE_NO_WINDOW)
         try:
             end = time.monotonic() + TIMEOUT
@@ -299,10 +296,8 @@ def verify_cancel_and_resume(work, recipe, renderer, ordered_ids, native=False):
             pixels = read_exr(sample / FRAME, expected_channels={**CHANNELS, **dict.fromkeys(NORMAL_CHANNELS, 2)})
             classes = {value for row in pixels["ClassID"] for value in row}
             assert 0 in classes and classes & {CAP_CLASS, CASE_CLASS}, (sample_id, classes)
-            log = sample_log(interrupted, sample_id).read_text(encoding="utf-8", errors="replace")
-            assert 'Insert instance layer "VK_LAYER_KHRONOS_validation"' in log, sample_id
-            assert 'Inserted device layer "VK_LAYER_KHRONOS_validation"' in log, sample_id
-            assert not validation_log_error(log), sample_id
+            require_validation(sample_log(interrupted, sample_id))
+            require_validation(sample_log(baseline, sample_id))
     return baseline
 
 

@@ -2,15 +2,17 @@
 
 import base64
 import json
-import re
+from pathlib import Path
 import struct
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+
+from vulkan_diagnostics import require_validation, validation_environment, validation_log_error
 
 
-def validation_log_error(text):
-    return bool(re.search(
-        r"VUID-|SYNC-HAZARD|Validation Error|\bhazard detected\b|"
-        r"\b(?:READ|WRITE)_AFTER_(?:READ|WRITE)\b[^\r\n]*\bhazard\b",
-        text, re.I))
+def capture_environment(work):
+    return dict(validation_environment(), VK_LAYER_SETTINGS_PATH=str(work))
 
 
 class Asset:
