@@ -4,15 +4,19 @@
 #include <vector>
 #include <memory>
 #include <vulkan/vulkan_raii.hpp>
+#include "Container/ContainerCore.h"
 #include "Container/common/CommonVulkan.h"
 
 namespace container::gpu {
 
+inline constexpr uint32_t kVulkanProductVersion =
+    VK_MAKE_VERSION(kLibraryVersion.major, kLibraryVersion.minor, kLibraryVersion.patch);
+
 struct InstanceCreateInfo {
   std::string applicationName{"VulkanApplication"};
-  uint32_t applicationVersion{VK_MAKE_VERSION(1, 0, 0)};
+  uint32_t applicationVersion{kVulkanProductVersion};
   std::string engineName{"VulkanEngine"};
-  uint32_t engineVersion{VK_MAKE_VERSION(1, 0, 0)};
+  uint32_t engineVersion{kVulkanProductVersion};
   uint32_t apiVersion{VK_API_VERSION_1_4};
 
   bool enableValidationLayers{false};

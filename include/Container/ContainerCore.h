@@ -7,6 +7,8 @@ struct Version {
   int patch;
 };
 
+inline constexpr Version kLibraryVersion{1, 0, 0};
+
 class ContainerCore {
  public:
   ContainerCore() = default;
@@ -16,7 +18,7 @@ class ContainerCore {
   ContainerCore(ContainerCore&&) = delete;
   ContainerCore& operator=(ContainerCore&&) = delete;
 
-  constexpr auto version() const noexcept -> Version;
+  constexpr auto version() const noexcept -> Version { return kLibraryVersion; }
 };
 }  // namespace container
 

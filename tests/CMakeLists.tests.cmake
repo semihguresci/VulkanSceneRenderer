@@ -1,4 +1,11 @@
 enable_testing()
+
+add_executable(container_version_consumer tests/core/version_consumer.cpp)
+target_include_directories(container_version_consumer PRIVATE "${CMAKE_SOURCE_DIR}/include")
+target_compile_features(container_version_consumer PRIVATE cxx_std_23)
+add_test(NAME container_version_consumer COMMAND container_version_consumer)
+set_tests_properties(container_version_consumer PROPERTIES LABELS "cpu;core")
+
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(NAME render_queue_tests COMMAND "${Python3_EXECUTABLE}" -B
