@@ -199,6 +199,57 @@ def capture_files(output):
     return files
 
 
+def verify_progress_limits(work, cli, recipe, manifest):
+    output = work / "checkpoint limits"
+    output.mkdir()
+    write_json(output / "batch.json", manifest)
+    checkpoint_path = output / "progress.json"
+
+    def encode(metadata):
+        # Extra renderer metadata exercises parser limits without changing the progress schema.
+        progress = {"schema": "container.sensor-capture-batch-progress", "version": 1,
+                    "state": "cancelled", "completed": 1, "current": None, "diagnostic": None,
+                    "rendererBuild": {"revision": "test", "configuration": "Release",
+                                      "compiler": "test", "metadata": metadata}}
+        return json.dumps(progress, separators=(",", ":")).encode("utf-8")
+
+    def snapshot():
+        return capture_files(output), {p.name: p.stat().st_mtime_ns for p in output.iterdir()}
+
+    # Equal keys in sibling objects are valid. Only the duplicate inside one object must fail.
+    siblings = encode([{"id": 1}, {"id": 2}])
+    padded = siblings.ljust(64 * 1024)
+    # Two objects and one array (six delimiters), eleven keys and nine scalar values.
+    values = [0] * (4096 - 26)
+    nested = 0
+    for _ in range(64 - 2):  # The root and rendererBuild already enclose metadata.
+        nested = [nested]
+    for case, payload in (("bytes", padded), ("events", encode(values)), ("depth", encode(nested))):
+        checkpoint_path.write_bytes(payload)
+        before = snapshot()
+        result = invoke(work, f"cli-inspect-limit-{case}", (*cli, "inspect", output))
+        assert json.loads(result.stdout)["progress"] == json.loads(payload), case
+        assert snapshot() == before, case
+
+    invalid = (
+        ("bytes", padded + b" "),
+        ("events", encode(values + [0])),
+        ("depth", encode([nested])),
+        ("duplicate", siblings.replace(b'"id":2', b'"id":1,"id":2')),
+        ("nul", siblings + b"\0{}"),
+        ("trailing", siblings + b"{}"),
+    )
+    # Resume must reject the first progress read before creating a control lock.
+    # Omit the writer lock so a regression cannot launch a capture on this CPU-only path.
+    for case, payload in invalid:
+        checkpoint_path.write_bytes(payload)
+        before = snapshot()
+        for command in (("inspect", output), ("resume", recipe, "--output", output)):
+            name = f"cli-{command[0]}-invalid-progress-{case}"
+            expect_error(work, name, cli, command, "invalid-result", "progress.json")
+            assert snapshot() == before, name
+
+
 def verify_completed(work, name, client, output, manifest, renderer):
     progress = checkpoint(work, f"{name}-complete", client, output, ("complete", "complete"), "complete", len(SAMPLES))
     assert progress["diagnostic"] is None, progress
@@ -361,6 +412,7 @@ def main():
         return 0
     recipe, contents = stage_recipe(work / "fixture recipe")
     manifest = verify_validation(work, clients, renderer, recipe, contents)
+    verify_progress_limits(work, clients["cli"], recipe, manifest)
     if not args.cpu_only and (args.gpu or enabled):
         verify_gpu(work, clients, renderer, recipe, manifest)
     else:

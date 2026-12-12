@@ -197,6 +197,8 @@ before and after validation.
 
 Limits apply per project unless a smaller scope is indicated. Text limits
 count UTF-8 bytes. The entire serialized document must fit within 32 MiB.
+See [native JSON input limits](bounded-json.md) for parser event counting
+and the separate limits on referenced camera archives.
 
 | Data | Limit |
 | --- | --- |

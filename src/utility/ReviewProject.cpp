@@ -4,6 +4,7 @@
 #include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/ReviewScenePlacement.h"
+#include "BoundedJson.h"
 #include "ReviewProjectLocalInspection.h"
 
 #include <nlohmann/json.hpp>
@@ -11,7 +12,6 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
-#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -1616,33 +1616,20 @@ ContentFingerprint FingerprintBytes(std::string_view bytes) {
 }
 
 Json ReadDocument(const fs::path &path, ContentFingerprint *fingerprint, ProjectLocation location) {
-  std::ifstream file(path, std::ios::binary | std::ios::ate);
-  if (!file) Invalid("the file could not be opened");
-  const auto size = file.tellg();
-  if (size < 0) Invalid("the file size could not be read");
-  if (size > static_cast<std::streamoff>(kMaxProjectBytes)) {
+  // JSON events cannot outnumber bytes. Preserve the existing byte, callback
+  // depth, decoded key length and per-object field limits.
+  constexpr bounded_json::Limits limits{kMaxProjectBytes, 10, kMaxProjectBytes, 64, 17};
+  try {
+    const auto bytes = bounded_json::readFile(path, limits);
     location.start(ReviewProjectValidationStage::Structure);
-    Invalid("the file exceeds the 32 MiB size limit");
+    auto root = bounded_json::parse(bytes, limits);
+    if (fingerprint) *fingerprint = FingerprintBytes(bytes);
+    return root;
+  } catch (const bounded_json::Error &error) {
+    if (error.reason != bounded_json::Failure::Io) location.start(ReviewProjectValidationStage::Structure);
+    Invalid(pathToUtf8(path) + ": " + (error.reason == bounded_json::Failure::Size
+        ? "the file exceeds the 32 MiB size limit" : error.what()));
   }
-  std::string bytes(static_cast<size_t>(size), '\0');
-  file.seekg(0);
-  if (!file.read(bytes.data(), static_cast<std::streamsize>(bytes.size())) || file.peek() != std::char_traits<char>::eof())
-    Invalid("the file could not be read completely");
-  if (fingerprint) *fingerprint = FingerprintBytes(bytes);
-  location.start(ReviewProjectValidationStage::Structure);
-  if (bytes.find('\0') != std::string::npos) Invalid("unexpected NUL byte in project JSON");
-  std::array<std::unordered_set<std::string>, 12> keys;
-  return Json::parse(bytes, [&](int depth, Json::parse_event_t event, Json &value) {
-    if (depth < 0 || static_cast<size_t>(depth + 1) >= keys.size()) Invalid("unexpected project nesting");
-    if (event == Json::parse_event_t::object_start) keys[depth + 1].clear();
-    if (event == Json::parse_event_t::key) {
-      const auto &key = value.get_ref<const std::string &>();
-      if (key.size() > 64) Invalid("project field name exceeds 64 bytes");
-      if (!keys[depth].insert(key).second) Invalid("duplicate project field: " + key);
-      if (keys[depth].size() > 17) Invalid("too many project fields");
-    }
-    return true;
-  });
 }
 
 std::string EncodeReviewProject(const ReviewProject &project, const fs::path &directory, int indent) {

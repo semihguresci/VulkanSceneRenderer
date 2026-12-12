@@ -500,6 +500,11 @@ add_custom_test(video_decoder_tests
     VulkanSceneRenderer_video)
 set_tests_properties(video_decoder_tests PROPERTIES LABELS "cpu;video" TIMEOUT 60)
 
+add_custom_test(camera_session_index_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/camera_session_index_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_video nlohmann_json::nlohmann_json)
+set_tests_properties(camera_session_index_tests PROPERTIES LABELS "cpu;video" TIMEOUT 60)
+
 add_executable(video_hardware_probe EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tests/validation/video_hardware_probe.cpp)
 target_link_libraries(video_hardware_probe PRIVATE VulkanSceneRenderer_video nlohmann_json::nlohmann_json)
 set_target_properties(video_hardware_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")

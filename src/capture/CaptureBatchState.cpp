@@ -1,4 +1,5 @@
 #include "CaptureBatchState.h"
+#include "../utility/BoundedJson.h"
 
 #include "CaptureRecipe.h"
 #include "CaptureWorker.h"
@@ -11,13 +12,10 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
-#include <fstream>
 #include <optional>
 #include <random>
-#include <set>
 #include <system_error>
 #include <thread>
-#include <vector>
 
 #ifndef _WIN32
 #include <sys/file.h>
@@ -121,26 +119,39 @@ bool ensureDirectory(const fs::path& path, bool exclusive = false) {
   return created;
 }
 
-Json readJson(const fs::path& path) {
+// Manifest receipts repeat dependencies per source. Progress only stores one
+// current sample, build identity and diagnostic. See docs/bounded-json.md.
+using util::bounded_json::Limits;
+constexpr Limits kManifestLimits{128 * 1024 * 1024, 64, 8 * 1024 * 1024};
+constexpr Limits kProgressLimits{64 * 1024, 64, 4096};
+
+Json readJson(const fs::path& path, const Limits& limits) {
   requirePlain(path, fs::file_type::regular);
-  std::ifstream input(path, std::ios::binary);
-  if (!input) throw CaptureError(ErrorCode::Io, "cannot open " + util::pathToUtf8(path));
-  std::vector<std::set<std::string>> keys;
-  const auto check = [&](int depth, Json::parse_event_t event, Json& value) {
-    if (depth > 64) invalidResult("excessive JSON nesting in " + util::pathToUtf8(path));
-    if (event == Json::parse_event_t::object_start) keys.emplace_back();
-    if (event == Json::parse_event_t::object_end) keys.pop_back();
-    if (event == Json::parse_event_t::key && !keys.back().insert(value.get<std::string>()).second)
-      invalidResult("duplicate JSON field in " + util::pathToUtf8(path));
-    return true;
-  };
   try {
-    auto document = Json::parse(input, check);
+    auto document = util::bounded_json::parse(util::bounded_json::readFile(path, limits), limits);
     if (!document.is_object()) invalidResult("expected a JSON object in " + util::pathToUtf8(path));
     return document;
-  } catch (const Json::exception& error) {
-    invalidResult("invalid JSON in " + util::pathToUtf8(path) + ": " + error.what());
+  } catch (const util::bounded_json::Error& error) {
+    const auto code = error.reason == util::bounded_json::Failure::Io ? ErrorCode::Io : ErrorCode::InvalidResult;
+    throw CaptureError(code, util::pathToUtf8(path) + ": " + error.what());
   }
+}
+
+// Check generated trees without allocating a second DOM. Each scalar costs one
+// event, each container two and each object member one additional key event.
+void checkOutput(const Json& value, int depth, std::size_t& remaining, const fs::path& path) {
+  const auto events = value.is_structured() ? 2 + (value.is_object() ? value.size() : 0) : 1;
+  if (depth < 0 || events > remaining) invalidResult("JSON nesting or entry limit exceeded in " + util::pathToUtf8(path));
+  remaining -= events;
+  if (value.is_structured())
+    for (const auto& child : value) checkOutput(child, depth - 1, remaining, path);
+}
+
+std::string encodeJson(const fs::path& path, const Json& document, Limits limits) {
+  checkOutput(document, limits.depth, limits.events, path);
+  auto bytes = document.dump(2) + '\n';
+  if (bytes.size() > limits.bytes) invalidResult("JSON byte limit exceeded in " + util::pathToUtf8(path));
+  return bytes;
 }
 
 void flushEntry(const fs::path& path, bool directory) {
@@ -166,10 +177,10 @@ void flushEntry(const fs::path& path, bool directory) {
 #endif
 }
 
-void writeJson(const fs::path& path, const Json& document,
+void writeJson(const fs::path& path, std::string_view bytes,
     util::AtomicFilePublication publication = util::AtomicFilePublication::ReplaceExisting) {
   try {
-    util::writeFileAtomically(path, document.dump(2) + '\n', publication);
+    util::writeFileAtomically(path, bytes, publication);
   } catch (const std::runtime_error& error) {
     throw CaptureError(ErrorCode::Io, "cannot checkpoint " + util::pathToUtf8(path) + ": " + error.what());
   }
@@ -303,7 +314,7 @@ void checkProgress(const Json& progress, const Json& manifest, const SourceRange
 }
 
 Json readProgress(const fs::path& root, const Json& manifest, const SourceRanges& ranges) {
-  auto progress = readJson(root / "progress.json");
+  auto progress = readJson(root / "progress.json", kProgressLimits);
   checkProgress(progress, manifest, ranges);
   return progress;
 }
@@ -452,7 +463,7 @@ fs::path logPath(const fs::path& root, std::string_view id) {
 std::pair<Json, Json> readBatch(const fs::path& output) {
   const auto root = rootPath(output);
   requirePlain(root, fs::file_type::directory);
-  auto manifest = readJson(root / "batch.json");
+  auto manifest = readJson(root / "batch.json", kManifestLimits);
   const auto ranges = sourceRanges(manifest);
   auto progress = readProgress(root, manifest, ranges);
   if (progress.at("state") == "running") {
@@ -501,12 +512,15 @@ bool cancellationPending(const fs::path& output, const Json& progress) {
 
 BatchState::BatchState(const fs::path& output, Json manifest, bool create)
     : root_(rootPath(output)), manifest_(std::move(manifest)), ranges_(sourceRanges(manifest_)) {
+  // Reject an unresumable manifest before creating a directory or a checkpoint.
+  const auto manifestPath = root_ / "batch.json";
+  const auto encoded = create ? encodeJson(manifestPath, manifest_, kManifestLimits) : std::string{};
   if (create) (void) ensureDirectory(root_, true);
   else requirePlain(root_, fs::file_type::directory);
   const auto checkpoint = root_ / "progress.json";
   // A completed batch can still be verified without writing to its directory.
   const bool complete = !create && entryType(checkpoint) == fs::file_type::regular &&
-      stringField(readJson(checkpoint), "state") == "complete";
+      stringField(readJson(checkpoint, kProgressLimits), "state") == "complete";
   std::optional<BatchLock> control;
   if (!create && !complete) control.emplace(root_, BatchLock::Mode::Control);
   // Initialization failures release the writer before releasing control.
@@ -515,11 +529,11 @@ BatchState::BatchState(const fs::path& output, Json manifest, bool create)
     throw CaptureError(ErrorCode::Conflict, "another process is writing this batch: " + util::pathToUtf8(root_));
   if (create) {
     progress_ = initialProgress();
-    writeJson(root_ / "progress.json", progress_, util::AtomicFilePublication::CreateNew);
-    writeJson(root_ / "batch.json", manifest_, util::AtomicFilePublication::CreateNew);
+    writeJson(checkpoint, encodeJson(checkpoint, progress_, kProgressLimits), util::AtomicFilePublication::CreateNew);
+    writeJson(manifestPath, encoded, util::AtomicFilePublication::CreateNew);
     flushEntry(root_.parent_path(), true);
   } else {
-    const auto recorded = readJson(root_ / "batch.json");
+    const auto recorded = readJson(root_ / "batch.json", kManifestLimits);
     checkSchema(recorded, kBatchSchema, "batch manifest");
     if (captureTarget(recorded) != captureTarget(manifest_))
       throw CaptureError(ErrorCode::Conflict, "batch capture target differs from the recorded batch; use the same headless setting");
@@ -542,7 +556,8 @@ void BatchState::advance(const Json& changes) {
   progress.update(changes);
   if (progress.at("state") != "running") progress.erase("runToken");
   checkProgress(progress, manifest_, ranges_);
-  writeJson(root_ / "progress.json", progress);
+  const auto path = root_ / "progress.json";
+  writeJson(path, encodeJson(path, progress, kProgressLimits));
   progress_ = std::move(progress);
 }
 
@@ -636,7 +651,16 @@ const Json& BatchState::receiptBuild(const Json& receipt) const {
 }
 
 void BatchState::publishSample(const fs::path& staging, std::string_view id, const Json& receipt) {
-  (void) receiptBuild(receipt);
+  const auto& build = receiptBuild(receipt);
+  if (progress_.at("rendererBuild").is_null()) {
+    // The first sample supplies the build metadata. Check that the next
+    // checkpoint can contain it before publishing the sample directory.
+    auto next = progress_;
+    next["rendererBuild"] = build;
+    next["current"] = nullptr;
+    next["completed"] = 1;
+    (void) encodeJson(root_ / "progress.json", next, kProgressLimits);
+  }
   if (id != stringField(receipt, "sampleId")) invalidResult("sample output does not match the running batch sample");
   const auto output = samplePath(root_, id);
   requirePlain(staging, fs::file_type::directory);

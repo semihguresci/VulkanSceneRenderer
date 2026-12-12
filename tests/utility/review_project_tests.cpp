@@ -317,6 +317,23 @@ TEST_F(ReviewProjectTest, SaveScopePreservesSourceAndExistingManifestOnFailure) 
   EXPECT_EQ(LoadReviewProject(manifest).sources[1].key, "bim");
 }
 
+TEST_F(ReviewProjectTest, ReturnsExactFileFingerprintOnlyForAnAcceptedProject) {
+  SaveReviewProject(manifest, Project());
+  const auto bytes = ReadText(manifest);
+  const auto original = FingerprintFileContent(manifest);
+  writeFileAtomically(manifest, "\t" + bytes + "\r\n");
+  ContentFingerprint observed;
+  EXPECT_NO_THROW((void)LoadReviewProject(manifest, &observed));
+  EXPECT_NE(observed, original);
+  const auto expected = FingerprintFileContent(manifest);
+  EXPECT_EQ(observed, expected);
+  for (const auto &invalid : {bytes + "{", std::string("{}"), std::string("{\"version\":1,\"version\":1}")}) {
+    writeFileAtomically(manifest, invalid);
+    EXPECT_THROW((void)LoadReviewProject(manifest, &observed), std::invalid_argument);
+    EXPECT_EQ(observed, expected);
+  }
+}
+
 TEST_F(ReviewProjectTest, RejectsDuplicateFieldsAndUnsupportedVersion) {
   SaveReviewProject(manifest, Project());
   const auto bytes = ReadText(manifest);
