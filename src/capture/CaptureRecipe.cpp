@@ -1,4 +1,5 @@
 #include "CaptureRecipe.h"
+#include "../utility/BoundedJson.h"
 
 #include "Container/capture/LocalCapture.h"
 #include "Container/utility/ContentFingerprint.h"
@@ -205,22 +206,15 @@ fs::path packageFile(const fs::path& root, const fs::path& base, std::string_vie
   return resolved;
 }
 
-Json parse(std::string_view bytes, std::string_view context) {
+// Recipe and glTF metadata retain their own nesting and schema rules.
+util::bounded_json::Limits metadataLimits(size_t bytes) {
+  return util::bounded_json::forLaunch({bytes, 1023, bytes});
+}
+
+Json parse(std::string_view bytes, std::string_view context, size_t budget) {
   try {
-    constexpr size_t maxDepth = 1024;
-    std::vector<std::set<std::string>> names;
-    return Json::parse(bytes, [&](int depth, Json::parse_event_t event, Json& value) {
-      const auto level = static_cast<size_t>(depth);
-      if (level >= maxDepth) invalid(context, "JSON exceeds the nesting limit");
-      if (event == Json::parse_event_t::object_start) {
-        if (names.size() < level + 2) names.resize(level + 2);
-        names[level + 1].clear();
-      }
-      if (event == Json::parse_event_t::key && !names[level].insert(value.get<std::string>()).second)
-        invalid(context, "duplicate JSON field " + value.get<std::string>());
-      return true;
-    });
-  } catch (const Json::exception& error) {
+    return util::bounded_json::parse(bytes, metadataLimits(budget));
+  } catch (const util::bounded_json::Error& error) {
     invalid(context, error.what());
   }
 }
@@ -244,7 +238,8 @@ Json documentFingerprint(std::string_view bytes) {
 
 Json draftFingerprint(const Json& document, std::string_view context) {
   const auto bytes = serializeRecipeDocument(document);
-  require(bytes.size() <= maxMetadata, context, "JSON exceeds the 16 MiB limit");
+  require(bytes.size() <= metadataLimits(maxMetadata).bytes, context,
+          std::string("JSON exceeds the 16 MiB limit") + util::metadataHint);
   return documentFingerprint(bytes);
 }
 
@@ -252,12 +247,12 @@ std::pair<Json, Json> readDocument(const fs::path& path, std::string_view contex
   std::error_code error;
   const auto size = fs::file_size(path, error);
   require(!error, context, "could not read file " + util::pathToUtf8(path));
-  require(size <= maxMetadata, context, "JSON exceeds the 16 MiB limit");
-  std::ifstream stream(path, std::ios::binary);
-  require(stream.is_open(), context, "could not open file " + util::pathToUtf8(path));
-  const auto bytes = readBounded(stream, static_cast<size_t>(size) + 1, context);
-  require(bytes.size() == size, context, "JSON file size changed while reading");
-  return {parse(bytes, context), documentFingerprint(bytes)};
+  try {
+    const auto bytes = util::bounded_json::readFile(path, metadataLimits(maxMetadata), size);
+    return {parse(bytes, context, maxMetadata), documentFingerprint(bytes)};
+  } catch (const util::bounded_json::Error& failure) {
+    invalid(context, util::pathToUtf8(path) + ": " + failure.what());
+  }
 }
 
 void checkFingerprint(const Json& expected, const Json& computed, std::string_view context) {
@@ -409,16 +404,18 @@ Json gltfJson(const fs::path& path, uint64_t size) {
     const auto chunk = readLittleEndian(std::string_view(header).substr(12));
     require(header.starts_with("glTF") && readLittleEndian(std::string_view(header).substr(4)) == 2 &&
             readLittleEndian(std::string_view(header).substr(8)) == size && header.substr(16) == "JSON" &&
-            chunk && chunk % 4 == 0 && chunk <= std::min<uint64_t>(size - 20, maxGltfJson),
+            chunk && chunk % 4 == 0 && chunk <= std::min<uint64_t>(size - 20, metadataLimits(maxGltfJson).bytes),
             context, "invalid or oversized GLB JSON chunk");
     bytes = readBounded(stream, chunk, context);
     require(bytes.size() == chunk, context, "truncated GLB JSON chunk");
   } else {
-    require(size <= maxGltfJson, context, "glTF JSON exceeds the 128 MiB limit");
-    bytes = readBounded(stream, static_cast<size_t>(size) + 1, context);
-    require(bytes.size() == size, context, "glTF JSON size changed while reading");
+    try {
+      bytes = util::bounded_json::readBytes(stream, size, metadataLimits(maxGltfJson));
+    } catch (const util::bounded_json::Error& failure) {
+      invalid(context, failure.what());
+    }
   }
-  auto document = parse(bytes, context);
+  auto document = parse(bytes, context, maxGltfJson);
   require(document.is_object() && document.contains("asset") && document["asset"].is_object() &&
           document["asset"].contains("version") && document["asset"]["version"] == "2.0",
           context, "expected a glTF 2.0 asset");
@@ -446,7 +443,8 @@ void checkScene(const Json& document, uint32_t sceneIndex, const std::set<uint32
   std::vector<std::pair<uint32_t, bool>> pending;
   const auto append = [&](const Json& children, bool ancestorTargeted) {
     for (const auto& node : array(children, "asset.scene.nodes", 0, maxIndex))
-      pending.emplace_back(integer(node, "asset.node index", 0, nodes.size() - 1), ancestorTargeted);
+      pending.emplace_back(static_cast<uint32_t>(integer(node, "asset.node index", 0, nodes.size() - 1)),
+                           ancestorTargeted);
   };
   append(fieldOr(scene, "nodes", emptyArray), false);
   std::vector<bool> visited(nodes.size());

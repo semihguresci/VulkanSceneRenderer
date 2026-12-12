@@ -23,6 +23,8 @@ struct ReviewProjectRecoveryCandidate {
   int64_t epochMilliseconds{};
   ReviewProjectRecoveryBase base;
   bool fellBack{};
+  // A size-blocked generation is listed without opening or trusting its payload.
+  std::string unavailableReason{};
   bool operator==(const ReviewProjectRecoveryCandidate &) const = default;
 };
 
@@ -56,7 +58,7 @@ private:
 
 [[nodiscard]] std::filesystem::path DefaultReviewProjectRecoveryRoot();
 
-// Lists only the newest complete checkpoint of each inactive writer.
+// Lists the newest complete or size-blocked checkpoint of each inactive writer.
 [[nodiscard]] std::vector<ReviewProjectRecoveryCandidate> FindReviewProjectRecovery(
     const std::filesystem::path &root);
 

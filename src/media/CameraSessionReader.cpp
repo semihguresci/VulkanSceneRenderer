@@ -1,4 +1,5 @@
 #include "Container/media/CameraSessionReader.h"
+#include "../utility/BoundedJson.h"
 
 #include "Container/media/VideoHardwareTelemetry.h"
 #include "Container/media/VideoSampleAspectRatio.h"
@@ -7,7 +8,6 @@
 #include <algorithm>
 #include <charconv>
 #include <format>
-#include <fstream>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
@@ -99,31 +99,22 @@ std::uint64_t regularFileSize(const fs::path& path) {
 }
 
 Json readIndex(const fs::path& path, std::uint64_t& indexBytes) {
+  const auto limits = util::bounded_json::forLaunch({kMaxReceiptBytes, 24, 200'000});
+  const auto indexLimit = util::trustedMetadata() ? kMaxUnsigned : kMaxIndexBytes;
   const auto size = regularFileSize(path);
-  require(size && size <= kMaxReceiptBytes, "index file is empty or exceeds 512 KiB");
-  require(size <= kMaxIndexBytes - indexBytes, "aggregate index exceeds 32 MiB");
-  indexBytes += size;
-  std::string bytes(static_cast<std::size_t>(size), '\0');
-  std::ifstream input(path, std::ios::binary);
-  require(bool(input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) &&
-          input.peek() == std::char_traits<char>::eof() && !input.bad(), "index file changed while reading");
-  require(bytes.find('\0') == std::string::npos, "index file contains a NUL byte");
-  std::size_t events{};
-  std::vector<std::set<std::string>> keys;
-  const auto validate = [&](int depth, Json::parse_event_t event, Json& value) {
-    require(depth <= 24 && ++events <= 200'000, "index document exceeds nesting or entry limits");
-    if (event == Json::parse_event_t::object_start) keys.emplace_back();
-    if (event == Json::parse_event_t::object_end) keys.pop_back();
-    if (event == Json::parse_event_t::key)
-      require(keys.back().insert(value.get<std::string>()).second, "duplicate JSON index property");
-    return true;
-  };
+  const auto name = util::pathToUtf8(path);
+  require(size != 0, name + ": index file is empty");
+  require(size <= limits.bytes, name + ": index file exceeds 512 KiB" + util::metadataHint);
+  require(indexBytes <= indexLimit && size <= indexLimit - indexBytes,
+          name + ": aggregate index exceeds 32 MiB" + util::metadataHint);
   try {
-    auto result = Json::parse(bytes, validate);
-    require(result.is_object(), "index document must be an object");
+    const auto bytes = util::bounded_json::readFile(path, limits, size);
+    auto result = util::bounded_json::parse(bytes, limits);
+    require(result.is_object(), name + ": index document must be an object");
+    indexBytes += size;
     return result;
-  } catch (const Json::exception&) {
-    invalid("malformed JSON index " + util::pathToUtf8(path.filename()));
+  } catch (const util::bounded_json::Error& error) {
+    invalid(name + ": " + error.what());
   }
 }
 
@@ -476,8 +467,7 @@ Track readTrack(const Json& value, const fs::path& root, std::size_t index, cons
   for (const auto& orphan : media) incomplete.push_back(basename + "/" + orphan);
   const auto status = directory / "track.status.json";
   if (fs::exists(fs::symlink_status(status))) {
-    std::uint64_t statusBytes{};
-    track.metadata["recordingStatus"] = readIndex(status, statusBytes);
+    track.metadata["recordingStatus"] = readIndex(status, usage.indexBytes);
   }
   return track;
 }
@@ -597,8 +587,7 @@ struct CameraSessionReader::Impl {
     const auto root = fs::canonical(directory);
     require(fs::is_directory(root), "archive is not a directory");
     ArchiveUsage usage;
-    std::uint64_t manifestBytes{};
-    manifest = readIndex(root / "session.json", manifestBytes);
+    manifest = readIndex(root / "session.json", usage.indexBytes);
     schema(manifest, "container.camera-session");
     (void)signedNumber(field(manifest, "startedUnixNs"), "session start");
     (void)choice(field(manifest, "state"), "session state", {"recording", "complete", "limited", "failed"});

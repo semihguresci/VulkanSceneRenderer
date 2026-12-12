@@ -23,6 +23,12 @@ add_custom_test(edit_history_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/edit_history_tests.cpp "" ${TEST_RESULTS_DIR})
 set_tests_properties(edit_history_tests PROPERTIES LABELS "editor;cpu" TIMEOUT 60)
 
+add_custom_test(bounded_json_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/bounded_json_tests.cpp "" ${TEST_RESULTS_DIR}
+    nlohmann_json::nlohmann_json)
+target_include_directories(bounded_json_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/utility)
+set_tests_properties(bounded_json_tests PROPERTIES LABELS "cpu;documents")
+
 add_custom_test(review_project_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/review_project_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_review_project)

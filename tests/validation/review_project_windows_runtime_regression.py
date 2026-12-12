@@ -337,6 +337,7 @@ def release_capture(exe, work, environment, options, project, resaved):
 def exercise(probe, production, work):
     (work / 'vk_layer_settings.txt').write_text('khronos_validation.validate_sync = true\n', encoding='ascii')
     environment = {**capture_environment(work), 'VK_LOADER_LAYERS_DISABLE': '~implicit~'}
+    environment.pop('CONTAINER_TRUSTED_METADATA', None)
     options = ['--hidden', '--validation', '--width', '900', '--height', '640', '--msaa', '1',
                '--no-taa', '--no-bloom', '--no-ddgi', '--no-ray-query', '--no-native-ray-cache',
                '--render-technique', 'deferred-raster', '--sky', 'plain',
@@ -430,6 +431,33 @@ def exercise(probe, production, work):
         assert interrupted.process.wait(30) != 0
         assert temporary.exists() and not published.exists(), temporary
         verify_validation(interrupted.log)
+
+        # Complete a second copy with valid metadata just above the normal
+        # budget. Keep the interrupted original for the fallback test below.
+        large_store = work / 'large-recovery'
+        large_stream = shutil.copytree(descriptor.parent, large_store / descriptor.parent.name)
+        payload = large_stream / abandoned.name
+        payload.write_bytes(payload.read_bytes().ljust(32 * 1024 * 1024 + 1, b' '))
+        staged['payloadFingerprint'] = {'sha256': digest(payload), 'byteSize': payload.stat().st_size}
+        (large_stream / published.name).write_text(json.dumps(staged), encoding='utf-8')
+        large_options = ['--review-recovery-dir', str(large_store), '--review-project', str(linked_file)]
+        normal = start('default-recovery', large_options)
+        offered = normal.state('blocked checkpoint', lambda s: s.get('reviewRecovery', {}).get('offerOnStartup'))
+        choice, = offered['reviewRecovery']['candidates']
+        assert choice['sequence'] == 2 and not choice['fellBack'], choice
+        assert '--trusted-metadata' in choice['unavailableReason'], choice
+        normal.close()
+        assert digest(payload) == staged['payloadFingerprint']['sha256']
+        assert (large_stream / descriptor.name).is_file()
+        trusted = start('trusted-recovery', [*large_options, '--trusted-metadata'])
+        offered = trusted.state('trusted checkpoint', lambda s: s.get('reviewRecovery', {}).get('offerOnStartup'))
+        choice, = offered['reviewRecovery']['candidates']
+        assert choice['sequence'] == 2 and 'unavailableReason' not in choice, choice
+        trusted.command('recover', candidate=choice['id'])
+        latest = trusted.state('large checkpoint recovery', lambda s: s['reviewRecovery']['recovered'])
+        assert 'Abandoned ruler edit' in measurements(latest['reviewProject']), latest
+        trusted.close()
+        print('Default launch preserved both checkpoints. Trusted launch recovered the larger second edit.', flush=True)
 
         recovery = start('recovered-open', [*journal, '--review-project', str(linked_file)])
         offered = recovery.state('offered checkpoint', lambda state: state.get('reviewRecovery', {}).get('offerOnStartup'))

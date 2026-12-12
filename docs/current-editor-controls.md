@@ -219,6 +219,11 @@ with both, run the renderer with `--model room.gltf --bim-model structure.ifc`
 and then save the project. To open a project directly from the command line, use
 `--review-project design.vsrproject`.
 
+For a trusted review with large metadata, start the editor with
+`--trusted-metadata --review-project design.vsrproject`. This applies to
+all opens, saves and recovery in that launch. Start a fresh session before
+opening untrusted input. See [trusted metadata and default limits](bounded-json.md).
+
 Use **Create → Point**, **Polyline**, **Sign**, **Image**, **Note**, or **Model**
 to add an object to the review. Open **View → Authored objects** to edit the
 object's name, parent, visibility, and local placement, then choose **Apply

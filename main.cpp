@@ -21,6 +21,7 @@
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/PersistentPipelineCache.h"
 #include "Container/utility/Platform.h"
+#include "src/utility/MetadataPolicy.h"
 
 #include <stb_image_write.h>
 
@@ -262,6 +263,7 @@ void printCommandLineHelp() {
   --model PATH                  glTF model or auxiliary BIM/IFC/USD/VDB model
   --bim-model PATH              Additional BIM/IFC/USD/VDB model
   --review-project PATH         Open a saved review project
+  --trusted-metadata            Allow large project, batch and camera metadata for this launch
   --save-review-project PATH    Save the initial review to a project file
   --review-recovery-dir PATH    Override the local review recovery directory
   --import-scale F              Model import scale
@@ -1011,6 +1013,10 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
   };
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i] ? std::string_view(argv[i]) : "";
+    if (arg == "--trusted-metadata") {
+      container::util::trustedMetadataLaunch = true;
+      continue;
+    }
     if (arg == "--review-project") {
       config.reviewProjectPath = std::string(requireValue(argc, argv, i, arg));
       continue;
