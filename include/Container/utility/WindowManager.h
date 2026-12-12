@@ -8,6 +8,7 @@
 
 #include "Container/common/CommonGLFW.h"
 #include "Container/common/CommonVulkan.h"
+#include "Container/utility/PresentationWindow.h"
 
 // Forward declarations
 struct GLFWwindow;
@@ -15,12 +16,12 @@ struct GLFWmonitor;
 
 namespace container::window {
 
-class Window {
+class Window : public gpu::PresentationWindow {
  public:
   using ResizeCallback = std::function<void(int width, int height)>;
 
   explicit Window(GLFWwindow* window);
-  ~Window();
+  ~Window() override;
 
   Window(const Window&) = delete;
   Window& operator=(const Window&) = delete;
@@ -29,16 +30,16 @@ class Window {
   Window& operator=(Window&& other) noexcept;
 
   // Window state queries
-  [[nodiscard]] bool shouldClose() const;
+  [[nodiscard]] bool shouldClose() const override;
   void setShouldClose(bool value);
   void pollEvents() const;
-  void waitForEvents() const;
+  void waitForEvents() const override;
 
   // Window properties
   void setTitle(const std::string& title);
   void setSize(int width, int height);
   void getWindowSize(int& width, int& height) const;
-  void getFramebufferSize(int& width, int& height) const;
+  void getFramebufferSize(int& width, int& height) const override;
   void setPosition(int x, int y);
   void getPosition(int& x, int& y) const;
 
@@ -56,7 +57,7 @@ class Window {
 
   // Vulkan-specific (C Vulkan)
   void setUserPointer(void* userPointer);
-  VkSurfaceKHR createSurface(VkInstance instance) const;
+  [[nodiscard]] VkSurfaceKHR createSurface(VkInstance instance) const override;
 
   // Raw window handle access
   [[nodiscard]] GLFWwindow* getNativeWindow() const { return window_; }

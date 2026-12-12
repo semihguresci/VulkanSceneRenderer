@@ -249,6 +249,7 @@ if(Python3_Interpreter_FOUND)
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/TestDependencies.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/CpuComponents.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/platform/VulkanContext.cmake")
 
 add_executable(asl_pose_replay_tests ${CMAKE_SOURCE_DIR}/tests/asl/pose_replay_tests.cpp)
 target_link_libraries(asl_pose_replay_tests PRIVATE VulkanSceneRenderer_asl_pose GTest::gtest)

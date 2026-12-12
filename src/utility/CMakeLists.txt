@@ -37,12 +37,14 @@ target_include_directories(VulkanSceneRenderer_vulkan_device PUBLIC
 target_link_libraries(VulkanSceneRenderer_vulkan_device PUBLIC
     Dep_VulkanCore
     Dep_Math
-    Dep_Windowing
 )
 target_link_libraries(VulkanSceneRenderer_vulkan_device PRIVATE
     VulkanSceneRenderer_dlss
     VulkanSceneRenderer_log
 )
+if(CONTAINER_VULKAN_CONTEXT_ONLY)
+    return()
+endif()
 
 # ── 3. GPU resources (memory, buffers, textures, pipelines) ──────────────────
 add_library(VulkanSceneRenderer_gpu_resource

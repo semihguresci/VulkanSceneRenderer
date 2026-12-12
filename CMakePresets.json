@@ -27,6 +27,16 @@
       }
     },
     {
+      "name": "vulkan-context-release",
+      "inherits": "base",
+      "displayName": "Vulkan context (Release)",
+      "description": "Vulkan context and offscreen host without desktop or shader dependencies",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CONTAINER_VULKAN_CONTEXT_ONLY": "ON"
+      }
+    },
+    {
       "name": "windows-release",
       "inherits": "base",
       "displayName": "Windows Release",

@@ -3,11 +3,10 @@
 #include "Container/renderer/temporal/DlssUpscaler.h"
 #include "Container/renderer/temporal/FsrUpscaler.h"
 
-#include "Container/app/AppConfig.h"
-#include "Container/common/CommonGLFW.h"
 #include "Container/common/CommonVulkan.h"
 #include "Container/utility/DebugMessengerExt.h"
 #include "Container/utility/Logger.h"
+#include "Container/utility/PresentationWindow.h"
 #include "Container/utility/VulkanDevice.h"
 #include "Container/utility/VulkanInstance.h"
 
@@ -15,6 +14,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace container::renderer {
@@ -23,16 +23,16 @@ using container::gpu::CreateDebugUtilsMessengerEXT;
 using container::gpu::debugCallback;
 using container::gpu::DestroyDebugUtilsMessengerEXT;
 
-VulkanContextInitializer::VulkanContextInitializer(const container::app::AppConfig& config)
-    : config_(config) {
+VulkanContextInitializer::VulkanContextInitializer(VulkanContextOptions config)
+    : config_(std::move(config)) {
 }
 
 VulkanContextResult VulkanContextInitializer::initialize(
     const std::vector<const char*>& requiredWindowExtensions,
-    GLFWwindow* nativeWindow) const {
+    const container::gpu::PresentationWindow* window) const {
   VulkanContextResult result{};
-  const bool windowed = nativeWindow != nullptr;
-  const bool sceneDisplay = windowed || !config_.screenshotCapturePath.empty();
+  const bool windowed = window != nullptr;
+  const bool sceneDisplay = windowed || config_.sceneDisplay;
   if (!windowed && !requiredWindowExtensions.empty()) {
     throw std::invalid_argument("Offscreen Vulkan capture requires an empty window extension list");
   }
@@ -52,9 +52,8 @@ VulkanContextResult VulkanContextInitializer::initialize(
     ci.enableDlssUpscaling     = sceneDisplay && DlssUpscaler::builtWithSdk();
     ci.enableDlssRayReconstruction = sceneDisplay && ReferenceDlssReconstructor::builtWithSdk();
     ci.enableSurfaceMaintenance1 = enableMaintenance1;
-    if (config_.gfxrecon.enabled())
-      ci.additionalLayers.push_back(container::capture::kLayerName);
-    if (config_.enableValidationLayers || config_.gfxrecon.enabled()) {
+    ci.additionalLayers = config_.additionalLayers;
+    if (config_.enableValidationLayers || !config_.additionalLayers.empty()) {
       ci.requiredExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     }
 
@@ -96,9 +95,9 @@ VulkanContextResult VulkanContextInitializer::initialize(
 
   // --- Surface ---
   if (windowed) {
-    if (glfwCreateWindowSurface(result.instance, nativeWindow, nullptr,
-                                &result.surface) != VK_SUCCESS) {
-      throw std::runtime_error("failed to create window surface!");
+    result.surface = window->createSurface(result.instance);
+    if (result.surface == VK_NULL_HANDLE) {
+      throw std::runtime_error("Presentation window returned a null Vulkan surface");
     }
     result.ownedSurface = vk::raii::SurfaceKHR(result.instanceWrapper->raii(), result.surface);
   }

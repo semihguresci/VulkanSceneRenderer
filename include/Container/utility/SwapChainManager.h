@@ -6,14 +6,14 @@
 #include <optional>
 #include <vector>
 
-#include "Container/common/CommonGLFW.h"
 #include "Container/common/VulkanTypes.h"
+#include "Container/utility/PresentationWindow.h"
 
 namespace container::gpu {
 
 class SwapChainManager {
  public:
-  SwapChainManager(GLFWwindow* window, VkPhysicalDevice physicalDevice,
+  SwapChainManager(const PresentationWindow* window, VkPhysicalDevice physicalDevice,
                    VkDevice device, VkSurfaceKHR surface,
                    QueueFamilyIndices queueFamilies,
                    bool presentFencesEnabled = false,
@@ -108,6 +108,7 @@ class SwapChainManager {
   void collectRetiredGenerations();
   void createImageViews();
   void destroyImageViews();
+  void requirePresentationWindow() const;
   bool waitForNonZeroFramebufferExtent() const;
 
   VkSurfaceFormatKHR chooseSwapSurfaceFormat(
@@ -119,7 +120,7 @@ class SwapChainManager {
 
   VkExtent2D chooseSwapExtent(const VkSurfaceCapabilitiesKHR& capabilities);
 
-  GLFWwindow* window_{nullptr};
+  const PresentationWindow* window_{nullptr};
   VkPhysicalDevice physicalDevice_{VK_NULL_HANDLE};
   VkDevice device_{VK_NULL_HANDLE};
   VkSurfaceKHR surface_{VK_NULL_HANDLE};
