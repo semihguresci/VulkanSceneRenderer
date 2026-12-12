@@ -1,32 +1,15 @@
 add_library(VulkanSceneRenderer_robotics_clock SimClock.cpp)
 
 add_library(VulkanSceneRenderer_robotics_scene RoboticsScene.cpp RoboticsSceneManifest.cpp BimSensorLabels.cpp BimSceneSource.cpp)
-target_link_libraries(VulkanSceneRenderer_robotics_scene PUBLIC Dep_Math
-    PRIVATE Vulkan::Headers nlohmann_json::nlohmann_json)
+target_link_libraries(VulkanSceneRenderer_robotics_scene PUBLIC Dep_Math nlohmann_json::nlohmann_json)
 
 add_library(VulkanSceneRenderer_robotics_collision_geometry BimCollisionGeometry.cpp BimWalkability.cpp BimNavigationMap.cpp)
-target_link_libraries(VulkanSceneRenderer_robotics_collision_geometry PUBLIC VulkanSceneRenderer_robotics_scene
-    PRIVATE Vulkan::Headers)
+target_link_libraries(VulkanSceneRenderer_robotics_collision_geometry PUBLIC VulkanSceneRenderer_robotics_scene)
 
 add_library(VulkanSceneRenderer_robotics_usd
     RoboticsOpenUsd.cpp RoboticsOpenUsdGeometry.cpp RoboticsOpenUsdWriter.cpp)
 target_link_libraries(VulkanSceneRenderer_robotics_usd PUBLIC VulkanSceneRenderer_robotics_scene
-    PRIVATE VulkanSceneRenderer_robotics_collision_geometry VulkanSceneRenderer_fingerprint Vulkan::Headers)
-
-add_library(VulkanSceneRenderer_robotics_assets BimAssetCache.cpp BimCachedCollision.cpp BimCachedRender.cpp)
-target_compile_definitions(VulkanSceneRenderer_robotics_assets PRIVATE
-    CONTAINER_BIM_PREPROCESSOR_REVISION="${CONTAINER_GIT_REVISION}")
-target_link_libraries(VulkanSceneRenderer_robotics_assets
-    PUBLIC VulkanSceneRenderer_robotics_scene VulkanSceneRenderer_robotics_collision_geometry Vulkan::Headers
-    PRIVATE VulkanSceneRenderer_geometry VulkanSceneRenderer_fingerprint tinygltf::tinygltf)
-if(TARGET miniz::miniz)
-    target_link_libraries(VulkanSceneRenderer_robotics_assets PRIVATE miniz::miniz)
-else()
-    find_path(CONTAINER_BIM_MINIZ_INCLUDE_DIR NAMES miniz/miniz.h REQUIRED)
-    find_library(CONTAINER_TINYEXR_MINIZ_LIBRARY NAMES miniz REQUIRED)
-    target_include_directories(VulkanSceneRenderer_robotics_assets PRIVATE "${CONTAINER_BIM_MINIZ_INCLUDE_DIR}")
-    target_link_libraries(VulkanSceneRenderer_robotics_assets PRIVATE "${CONTAINER_TINYEXR_MINIZ_LIBRARY}")
-endif()
+    PRIVATE VulkanSceneRenderer_robotics_collision_geometry VulkanSceneRenderer_fingerprint)
 
 add_library(VulkanSceneRenderer_robotics_drive DifferentialDrive.cpp DifferentialDriveActuation.cpp)
 target_link_libraries(VulkanSceneRenderer_robotics_drive PUBLIC Dep_Math)
@@ -45,7 +28,7 @@ target_link_libraries(VulkanSceneRenderer_robotics_dataset PUBLIC nlohmann_json:
 add_library(VulkanSceneRenderer_robotics_twin TwinReplay.cpp TwinRecording.cpp TwinIngest.cpp TwinEquipment.cpp TwinHistory.cpp)
 target_link_libraries(VulkanSceneRenderer_robotics_twin PUBLIC Dep_Math
     PRIVATE VulkanSceneRenderer_robotics_scene VulkanSceneRenderer_robotics_sensors nlohmann_json::nlohmann_json)
-if(ENABLE_TWIN_HISTORY)
+if(ENABLE_TWIN_HISTORY AND NOT CONTAINER_CPU_ONLY)
     target_compile_definitions(VulkanSceneRenderer_robotics_twin PRIVATE CONTAINER_ENABLE_TWIN_HISTORY)
     if(WIN32 AND MSVC)
         target_compile_definitions(VulkanSceneRenderer_robotics_twin PRIVATE CONTAINER_USE_WINSQLITE)
@@ -61,7 +44,6 @@ foreach(target IN ITEMS
         VulkanSceneRenderer_robotics_scene
         VulkanSceneRenderer_robotics_collision_geometry
         VulkanSceneRenderer_robotics_usd
-        VulkanSceneRenderer_robotics_assets
         VulkanSceneRenderer_robotics_drive
         VulkanSceneRenderer_robotics_sensors
         VulkanSceneRenderer_robotics_dataset
@@ -69,6 +51,32 @@ foreach(target IN ITEMS
     target_compile_features(${target} PUBLIC cxx_std_23)
     target_include_directories(${target} PUBLIC ${CMAKE_SOURCE_DIR}/include)
 endforeach()
+
+add_executable(BimRoboticsDataset ${CMAKE_SOURCE_DIR}/tools/bim_robotics_dataset.cpp)
+target_link_libraries(BimRoboticsDataset PRIVATE VulkanSceneRenderer_robotics_dataset)
+set_target_properties(BimRoboticsDataset PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+if(CONTAINER_CPU_ONLY)
+    return()
+endif()
+container_stage_runtime_dlls(BimRoboticsDataset)
+
+# Asset preprocessing and the remaining CLI tools require the full importer graph.
+add_library(VulkanSceneRenderer_robotics_assets BimAssetCache.cpp BimCachedCollision.cpp BimCachedRender.cpp)
+target_compile_features(VulkanSceneRenderer_robotics_assets PUBLIC cxx_std_23)
+target_include_directories(VulkanSceneRenderer_robotics_assets PUBLIC ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(VulkanSceneRenderer_robotics_assets PRIVATE
+    CONTAINER_BIM_PREPROCESSOR_REVISION="${CONTAINER_GIT_REVISION}")
+target_link_libraries(VulkanSceneRenderer_robotics_assets
+    PUBLIC VulkanSceneRenderer_robotics_scene VulkanSceneRenderer_robotics_collision_geometry Vulkan::Headers
+    PRIVATE VulkanSceneRenderer_geometry VulkanSceneRenderer_fingerprint tinygltf::tinygltf)
+if(TARGET miniz::miniz)
+    target_link_libraries(VulkanSceneRenderer_robotics_assets PRIVATE miniz::miniz)
+else()
+    find_path(CONTAINER_BIM_MINIZ_INCLUDE_DIR NAMES miniz/miniz.h REQUIRED)
+    find_library(CONTAINER_TINYEXR_MINIZ_LIBRARY NAMES miniz REQUIRED)
+    target_include_directories(VulkanSceneRenderer_robotics_assets PRIVATE "${CONTAINER_BIM_MINIZ_INCLUDE_DIR}")
+    target_link_libraries(VulkanSceneRenderer_robotics_assets PRIVATE "${CONTAINER_TINYEXR_MINIZ_LIBRARY}")
+endif()
 
 add_executable(BimRoboticsScene ${CMAKE_SOURCE_DIR}/tools/bim_robotics_scene.cpp)
 target_link_libraries(BimRoboticsScene PRIVATE
@@ -87,11 +95,6 @@ target_link_libraries(BimRoboticsAssets PRIVATE
     VulkanSceneRenderer_robotics_assets nlohmann_json::nlohmann_json)
 set_target_properties(BimRoboticsAssets PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 container_stage_runtime_dlls(BimRoboticsAssets)
-
-add_executable(BimRoboticsDataset ${CMAKE_SOURCE_DIR}/tools/bim_robotics_dataset.cpp)
-target_link_libraries(BimRoboticsDataset PRIVATE VulkanSceneRenderer_robotics_dataset)
-set_target_properties(BimRoboticsDataset PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-container_stage_runtime_dlls(BimRoboticsDataset)
 
 add_executable(BimRoboticsTwin
     ${CMAKE_SOURCE_DIR}/tools/bim_robotics_twin.cpp

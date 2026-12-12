@@ -1,18 +1,8 @@
 # Header-only core dependencies. Versions and source archives are also pinned by
 # scoped overlay ports; unrelated vcpkg registry versions stay unchanged.
 include_guard(GLOBAL)
-find_package(VulkanMemoryAllocator 3.5.0 EXACT CONFIG REQUIRED)
 find_package(glm 1.0.3 EXACT CONFIG REQUIRED)
 
-if(TARGET GPUOpen::VulkanMemoryAllocator)
-    set(VMA_TARGET GPUOpen::VulkanMemoryAllocator)
-elseif(TARGET VulkanMemoryAllocator::VulkanMemoryAllocator)
-    set(VMA_TARGET VulkanMemoryAllocator::VulkanMemoryAllocator)
-elseif(TARGET VulkanMemoryAllocator::Headers)
-    set(VMA_TARGET VulkanMemoryAllocator::Headers)
-else()
-    message(FATAL_ERROR "The pinned VMA package has no supported imported target")
-endif()
 if(NOT TARGET glm::glm-header-only OR NOT TARGET glm::glm)
     message(FATAL_ERROR "The pinned GLM package must export its header-only target")
 endif()
@@ -54,10 +44,7 @@ function(container_check_core_file path expected)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
 endfunction()
 
-container_core_include(${VMA_TARGET} vk_mem_alloc.h CONTAINER_VMA_INCLUDE_DIR)
 container_core_include(glm::glm-header-only glm/detail/setup.hpp CONTAINER_GLM_INCLUDE_DIR)
-container_check_core_file("${CONTAINER_VMA_INCLUDE_DIR}/vk_mem_alloc.h"
-    "41a5897caee36a46d636873a1f6a2518371d4d419cd299d40457e63bde64ecea")
 container_check_core_file("${CONTAINER_GLM_INCLUDE_DIR}/glm/detail/setup.hpp"
     "78c7278cc214b6ce75c5648f5afc65dd36488bf65abfd6aac8171b0439e98a10")
 
@@ -76,18 +63,22 @@ function(container_stage_core_notice include_dir package filename expected)
 endfunction()
 container_stage_core_notice("${CONTAINER_GLM_INCLUDE_DIR}" glm GLM-1.0.3-LICENSE.txt
     "62d2d642c7d054d4fb4c9b42faad617d6c88fcd91e317f8035aa9f277cc159c3")
-container_stage_core_notice("${CONTAINER_VMA_INCLUDE_DIR}" vulkan-memory-allocator VMA-3.5.0-LICENSE.txt
-    "52df2c03d6cfc9ffec13c9d3626c530fc9ce0cbe41d5ea3d10cd46edeb1aeb38")
 set(CONTAINER_GLM_VERSION "1.0.3" CACHE INTERNAL "Verified selected GLM release" FORCE)
-set(CONTAINER_VMA_VERSION "3.5.0" CACHE INTERNAL "Verified selected VMA release" FORCE)
 message(STATUS "Verified GLM ${CONTAINER_GLM_VERSION}: ${CONTAINER_GLM_INCLUDE_DIR}")
-message(STATUS "Verified VMA ${CONTAINER_VMA_VERSION}: ${CONTAINER_VMA_INCLUDE_DIR}")
+
+# -- Dep_Math: GLM with project-wide defines --------------------------------
+add_library(Dep_Math INTERFACE)
+target_include_directories(Dep_Math BEFORE INTERFACE "${CONTAINER_GLM_INCLUDE_DIR}")
+target_link_libraries(Dep_Math INTERFACE glm::glm-header-only)
+target_compile_definitions(Dep_Math INTERFACE
+    GLM_FORCE_COLUMN_MAJOR
+    GLM_FORCE_DEPTH_ZERO_TO_ONE
+    GLM_FORCE_RADIANS
+)
 
 # Exact C++ core releases. Scoped overlay ports pin complete official archives;
 # selected-prefix header/legal pins prevent aggregate-prefix shadowing.
-find_package(EnTT 4.0.0 EXACT CONFIG REQUIRED)
 find_package(nlohmann_json 3.12.0 EXACT CONFIG REQUIRED)
-container_core_include(EnTT::EnTT entt/config/version.h CONTAINER_ENTT_INCLUDE_DIR)
 container_core_include(nlohmann_json::nlohmann_json nlohmann/json.hpp CONTAINER_JSON_INCLUDE_DIR)
 function(container_stage_selected_cpp_notice include_dir package filename expected)
     find_file(notice copyright NO_CACHE NO_DEFAULT_PATH PATHS "${include_dir}/../share/${package}")
@@ -97,6 +88,88 @@ function(container_stage_selected_cpp_notice include_dir package filename expect
     container_check_core_file("${notice}" "${expected}")
     configure_file("${notice}" "${CMAKE_BINARY_DIR}/third_party_licenses/${filename}" COPYONLY)
 endfunction()
+set(_container_json_pins
+    "nlohmann/adl_serializer.hpp|80742b0081e0ac5094ad4d7a3549e969b004bb7ed86807911a8177c843701262"
+    "nlohmann/byte_container_with_subtype.hpp|2b75a051d2f82fd95f613c70472b85a281d085f1973791c1118244099bf38942"
+    "nlohmann/detail/abi_macros.hpp|cebb5441f1ce851444f47a7d8ea0446339ee499df83215ebd873c8347a191bd7"
+    "nlohmann/detail/conversions/from_json.hpp|5f227d243c0d5c0d67c4c72b2b57fb8a7d50053ab2d667fb6a5880b1481fc9f1"
+    "nlohmann/detail/conversions/to_chars.hpp|20b9bc4469ee490bc626d8dbcdee060a494292473df4bdbcecfe2f2145ed562d"
+    "nlohmann/detail/conversions/to_json.hpp|46429c1b87ea71962ffb68dcb0a7e7811a3ebf5f102bcf318688e48ff1f6b73e"
+    "nlohmann/detail/exceptions.hpp|5c9b21e0a13ac0bab8dea676b9804d739dfd2adc24f036f97ab243ef70e2aae7"
+    "nlohmann/detail/hash.hpp|a025807281c5d92fdfddcc993b2b2a9658146435cc10b003723b130698445c80"
+    "nlohmann/detail/input/binary_reader.hpp|9e617825317910352f2a2025bb8749898287fa3003e81ce22a57b52c535d0eab"
+    "nlohmann/detail/input/input_adapters.hpp|01fa7af8fdd1ba7b1c12089bf92783f70d09a93db7564e4df70544fc85304de6"
+    "nlohmann/detail/input/json_sax.hpp|0ed6fdb0ef91f163cca312b7ffd6e0842f12e1b8340204ab2d0c05277e0d1f18"
+    "nlohmann/detail/input/lexer.hpp|a8b73e55242731375c088133f3a355af7b1bb82d6b9531678cb20560d3733c1d"
+    "nlohmann/detail/input/parser.hpp|b4a762967b174de0c43896b465e4a7c8c92c3a8636f669debdec836050f7912a"
+    "nlohmann/detail/input/position_t.hpp|0239037872b622a5f3f42fa1b453d201f977d21829b2dc4a19abe2594515eada"
+    "nlohmann/detail/iterators/internal_iterator.hpp|bf015623518c5aab4762d9a4d21af0e85a26cdcb3fc6e69e464c8575a3b87aba"
+    "nlohmann/detail/iterators/iter_impl.hpp|c6f0664c4965287154505837dde4ae13e7625978745e8876951fc90da61b5068"
+    "nlohmann/detail/iterators/iteration_proxy.hpp|3c562f1783e1fc9476ed53d8054bc50309caa425d993996a9ddf9194fb2129cc"
+    "nlohmann/detail/iterators/iterator_traits.hpp|960d1fefbe7cb220292b07e4ec047bfa9a3ccbd753adaf62e5d583f746e71e47"
+    "nlohmann/detail/iterators/json_reverse_iterator.hpp|6f072fb2b9e151ad9645cb03a9aa23231480bf447e53b2e0ecb41f45fb7503e1"
+    "nlohmann/detail/iterators/primitive_iterator.hpp|40a03177d519ba378e59bed0a53a9be8022fd3d0ee701409781c0e856d5bf510"
+    "nlohmann/detail/json_custom_base_class.hpp|e622910868b019ba09460c96a6092c1018ed501f34cce4ed633641400c2d2500"
+    "nlohmann/detail/json_pointer.hpp|9c5b54a455e96c63788c157d914b70cde6a3f36ef1e5df037f4fc17bb92f235d"
+    "nlohmann/detail/json_ref.hpp|5d133945d0859acaa82c50c1a044b1e1f806c0a38107eae24bf07ff5944fc1e3"
+    "nlohmann/detail/macro_scope.hpp|76012b860dc76e7c28efead61311d588596417f5b476fc20f762b1ad81858ae0"
+    "nlohmann/detail/macro_unscope.hpp|626b7e10290a2bb558634b8bbfbc5118b5ce696151b5bc87418142c578bd501e"
+    "nlohmann/detail/meta/call_std/begin.hpp|4629b547aa6b6629c266b1b474f576cbde5ce898c96502c828a72d99212b9f34"
+    "nlohmann/detail/meta/call_std/end.hpp|e09dd80f2263ff192d60bad19bdbdc5402866d0b0c8caeb9c2759b26ba864a39"
+    "nlohmann/detail/meta/cpp_future.hpp|71e606c586174ff875f5996a00bc6e84a49e0919eafd6fb38c7cb928dfdf5795"
+    "nlohmann/detail/meta/detected.hpp|d144ac2ab6bb92be35bfda7eec560b9d030760e4330b7f951a2aca63469488a1"
+    "nlohmann/detail/meta/identity_tag.hpp|37ff788879d4b14ffa2e79bdc75b470d2c2ca5ebadafef649312f653455d45fa"
+    "nlohmann/detail/meta/is_sax.hpp|e60398b282767374747db20ab06101804c7345eea0761a313a298bf87b913f91"
+    "nlohmann/detail/meta/std_fs.hpp|257716f0958e9fd6c1dc3f0335716d779550353c58bc929e8dda1c79bd336701"
+    "nlohmann/detail/meta/type_traits.hpp|d5da966796c089fa89cba5474309fd2124b083d99adf17991084a6a532fdf55d"
+    "nlohmann/detail/meta/void_t.hpp|c340e7b148543b0abfd719ddbc3759e23c2feffc63656136a15fd80b98ca8bf8"
+    "nlohmann/detail/output/binary_writer.hpp|cdf56265d14b80505796dfb94d79896a226e8888e4f730ff6e92c31a2b891cd1"
+    "nlohmann/detail/output/output_adapters.hpp|3322dce8f63e69930806bd8691c2cd9ece8a76b54b34f617641329c44559bbb5"
+    "nlohmann/detail/output/serializer.hpp|4c079acb8f6936c4f787fd5706a52c77a1751dd34787a821705845698ec8540e"
+    "nlohmann/detail/string_concat.hpp|fb30fb50c325a1b5610a62a9061a1966b4e850dd964635c1ad1c4c9da48f7daa"
+    "nlohmann/detail/string_escape.hpp|cb12b0e5903b1ec90aaa96a4a71e0cf7106440ca9cedcff6495677d01f244733"
+    "nlohmann/detail/string_utils.hpp|85e2fbdfe07f1a44b90d5422ee1b951d1053f32e429dc4aee36274fb03fd9354"
+    "nlohmann/detail/value_t.hpp|67ed7b164db48556bb4ae409a645401faba459081570f9b9f9ff977fd32c6114"
+    "nlohmann/json.hpp|88d7eb42b19599cab48856576dd4ea52538df72ad7c57200c50de98bda246458"
+    "nlohmann/json_fwd.hpp|8777a878c20a412dd04c8011c87c3d72d74e48a4dda5e52f7948e26dd2168931"
+    "nlohmann/ordered_map.hpp|2d4e2d9f6e6a0c2d2adadcb620da1f49585fa4e54e54cfa16b6d20e01d857d61"
+    "nlohmann/thirdparty/hedley/hedley.hpp|1547b367895f8be9f8283ae21f583182db572ad990236220002b632a15238712"
+    "nlohmann/thirdparty/hedley/hedley_undef.hpp|ddf06784ca9448b4899db96a409ec1cbc65a0f682db9c966c011f00b77ae75c4"
+)
+foreach(_pin IN LISTS _container_json_pins)
+    string(REPLACE "|" ";" _pair "${_pin}")
+    list(GET _pair 0 _relative)
+    list(GET _pair 1 _expected)
+    container_check_core_file("${CONTAINER_JSON_INCLUDE_DIR}/${_relative}" "${_expected}")
+endforeach()
+container_stage_selected_cpp_notice("${CONTAINER_JSON_INCLUDE_DIR}" nlohmann-json nlohmann-json-3.12.0-LICENSE.txt
+    "46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603")
+set(CONTAINER_JSON_VERSION "3.12.0" CACHE INTERNAL "Verified selected nlohmann-json release" FORCE)
+
+if(CONTAINER_CPU_ONLY)
+    return()
+endif()
+
+find_package(VulkanMemoryAllocator 3.5.0 EXACT CONFIG REQUIRED)
+if(TARGET GPUOpen::VulkanMemoryAllocator)
+    set(VMA_TARGET GPUOpen::VulkanMemoryAllocator)
+elseif(TARGET VulkanMemoryAllocator::VulkanMemoryAllocator)
+    set(VMA_TARGET VulkanMemoryAllocator::VulkanMemoryAllocator)
+elseif(TARGET VulkanMemoryAllocator::Headers)
+    set(VMA_TARGET VulkanMemoryAllocator::Headers)
+else()
+    message(FATAL_ERROR "The pinned VMA package has no supported imported target")
+endif()
+container_core_include(${VMA_TARGET} vk_mem_alloc.h CONTAINER_VMA_INCLUDE_DIR)
+container_check_core_file("${CONTAINER_VMA_INCLUDE_DIR}/vk_mem_alloc.h"
+    "41a5897caee36a46d636873a1f6a2518371d4d419cd299d40457e63bde64ecea")
+container_stage_core_notice("${CONTAINER_VMA_INCLUDE_DIR}" vulkan-memory-allocator VMA-3.5.0-LICENSE.txt
+    "52df2c03d6cfc9ffec13c9d3626c530fc9ce0cbe41d5ea3d10cd46edeb1aeb38")
+set(CONTAINER_VMA_VERSION "3.5.0" CACHE INTERNAL "Verified selected VMA release" FORCE)
+message(STATUS "Verified VMA ${CONTAINER_VMA_VERSION}: ${CONTAINER_VMA_INCLUDE_DIR}")
+
+find_package(EnTT 4.0.0 EXACT CONFIG REQUIRED)
+container_core_include(EnTT::EnTT entt/config/version.h CONTAINER_ENTT_INCLUDE_DIR)
 set(_container_entt_pins
     "entt/config/config.h|45ea2e8561a80baa8484bb012195f2f2916843c844d0080057d36dfeb8c31a1e"
     "entt/config/macro.h|20e3c4368034f1be2afc95de574551089aba48e1380049671d572feb42fc5d28"
@@ -214,66 +287,9 @@ foreach(_pin IN LISTS _container_entt_pins)
     list(GET _pair 1 _expected)
     container_check_core_file("${CONTAINER_ENTT_INCLUDE_DIR}/${_relative}" "${_expected}")
 endforeach()
-set(_container_json_pins
-    "nlohmann/adl_serializer.hpp|80742b0081e0ac5094ad4d7a3549e969b004bb7ed86807911a8177c843701262"
-    "nlohmann/byte_container_with_subtype.hpp|2b75a051d2f82fd95f613c70472b85a281d085f1973791c1118244099bf38942"
-    "nlohmann/detail/abi_macros.hpp|cebb5441f1ce851444f47a7d8ea0446339ee499df83215ebd873c8347a191bd7"
-    "nlohmann/detail/conversions/from_json.hpp|5f227d243c0d5c0d67c4c72b2b57fb8a7d50053ab2d667fb6a5880b1481fc9f1"
-    "nlohmann/detail/conversions/to_chars.hpp|20b9bc4469ee490bc626d8dbcdee060a494292473df4bdbcecfe2f2145ed562d"
-    "nlohmann/detail/conversions/to_json.hpp|46429c1b87ea71962ffb68dcb0a7e7811a3ebf5f102bcf318688e48ff1f6b73e"
-    "nlohmann/detail/exceptions.hpp|5c9b21e0a13ac0bab8dea676b9804d739dfd2adc24f036f97ab243ef70e2aae7"
-    "nlohmann/detail/hash.hpp|a025807281c5d92fdfddcc993b2b2a9658146435cc10b003723b130698445c80"
-    "nlohmann/detail/input/binary_reader.hpp|9e617825317910352f2a2025bb8749898287fa3003e81ce22a57b52c535d0eab"
-    "nlohmann/detail/input/input_adapters.hpp|01fa7af8fdd1ba7b1c12089bf92783f70d09a93db7564e4df70544fc85304de6"
-    "nlohmann/detail/input/json_sax.hpp|0ed6fdb0ef91f163cca312b7ffd6e0842f12e1b8340204ab2d0c05277e0d1f18"
-    "nlohmann/detail/input/lexer.hpp|a8b73e55242731375c088133f3a355af7b1bb82d6b9531678cb20560d3733c1d"
-    "nlohmann/detail/input/parser.hpp|b4a762967b174de0c43896b465e4a7c8c92c3a8636f669debdec836050f7912a"
-    "nlohmann/detail/input/position_t.hpp|0239037872b622a5f3f42fa1b453d201f977d21829b2dc4a19abe2594515eada"
-    "nlohmann/detail/iterators/internal_iterator.hpp|bf015623518c5aab4762d9a4d21af0e85a26cdcb3fc6e69e464c8575a3b87aba"
-    "nlohmann/detail/iterators/iter_impl.hpp|c6f0664c4965287154505837dde4ae13e7625978745e8876951fc90da61b5068"
-    "nlohmann/detail/iterators/iteration_proxy.hpp|3c562f1783e1fc9476ed53d8054bc50309caa425d993996a9ddf9194fb2129cc"
-    "nlohmann/detail/iterators/iterator_traits.hpp|960d1fefbe7cb220292b07e4ec047bfa9a3ccbd753adaf62e5d583f746e71e47"
-    "nlohmann/detail/iterators/json_reverse_iterator.hpp|6f072fb2b9e151ad9645cb03a9aa23231480bf447e53b2e0ecb41f45fb7503e1"
-    "nlohmann/detail/iterators/primitive_iterator.hpp|40a03177d519ba378e59bed0a53a9be8022fd3d0ee701409781c0e856d5bf510"
-    "nlohmann/detail/json_custom_base_class.hpp|e622910868b019ba09460c96a6092c1018ed501f34cce4ed633641400c2d2500"
-    "nlohmann/detail/json_pointer.hpp|9c5b54a455e96c63788c157d914b70cde6a3f36ef1e5df037f4fc17bb92f235d"
-    "nlohmann/detail/json_ref.hpp|5d133945d0859acaa82c50c1a044b1e1f806c0a38107eae24bf07ff5944fc1e3"
-    "nlohmann/detail/macro_scope.hpp|76012b860dc76e7c28efead61311d588596417f5b476fc20f762b1ad81858ae0"
-    "nlohmann/detail/macro_unscope.hpp|626b7e10290a2bb558634b8bbfbc5118b5ce696151b5bc87418142c578bd501e"
-    "nlohmann/detail/meta/call_std/begin.hpp|4629b547aa6b6629c266b1b474f576cbde5ce898c96502c828a72d99212b9f34"
-    "nlohmann/detail/meta/call_std/end.hpp|e09dd80f2263ff192d60bad19bdbdc5402866d0b0c8caeb9c2759b26ba864a39"
-    "nlohmann/detail/meta/cpp_future.hpp|71e606c586174ff875f5996a00bc6e84a49e0919eafd6fb38c7cb928dfdf5795"
-    "nlohmann/detail/meta/detected.hpp|d144ac2ab6bb92be35bfda7eec560b9d030760e4330b7f951a2aca63469488a1"
-    "nlohmann/detail/meta/identity_tag.hpp|37ff788879d4b14ffa2e79bdc75b470d2c2ca5ebadafef649312f653455d45fa"
-    "nlohmann/detail/meta/is_sax.hpp|e60398b282767374747db20ab06101804c7345eea0761a313a298bf87b913f91"
-    "nlohmann/detail/meta/std_fs.hpp|257716f0958e9fd6c1dc3f0335716d779550353c58bc929e8dda1c79bd336701"
-    "nlohmann/detail/meta/type_traits.hpp|d5da966796c089fa89cba5474309fd2124b083d99adf17991084a6a532fdf55d"
-    "nlohmann/detail/meta/void_t.hpp|c340e7b148543b0abfd719ddbc3759e23c2feffc63656136a15fd80b98ca8bf8"
-    "nlohmann/detail/output/binary_writer.hpp|cdf56265d14b80505796dfb94d79896a226e8888e4f730ff6e92c31a2b891cd1"
-    "nlohmann/detail/output/output_adapters.hpp|3322dce8f63e69930806bd8691c2cd9ece8a76b54b34f617641329c44559bbb5"
-    "nlohmann/detail/output/serializer.hpp|4c079acb8f6936c4f787fd5706a52c77a1751dd34787a821705845698ec8540e"
-    "nlohmann/detail/string_concat.hpp|fb30fb50c325a1b5610a62a9061a1966b4e850dd964635c1ad1c4c9da48f7daa"
-    "nlohmann/detail/string_escape.hpp|cb12b0e5903b1ec90aaa96a4a71e0cf7106440ca9cedcff6495677d01f244733"
-    "nlohmann/detail/string_utils.hpp|85e2fbdfe07f1a44b90d5422ee1b951d1053f32e429dc4aee36274fb03fd9354"
-    "nlohmann/detail/value_t.hpp|67ed7b164db48556bb4ae409a645401faba459081570f9b9f9ff977fd32c6114"
-    "nlohmann/json.hpp|88d7eb42b19599cab48856576dd4ea52538df72ad7c57200c50de98bda246458"
-    "nlohmann/json_fwd.hpp|8777a878c20a412dd04c8011c87c3d72d74e48a4dda5e52f7948e26dd2168931"
-    "nlohmann/ordered_map.hpp|2d4e2d9f6e6a0c2d2adadcb620da1f49585fa4e54e54cfa16b6d20e01d857d61"
-    "nlohmann/thirdparty/hedley/hedley.hpp|1547b367895f8be9f8283ae21f583182db572ad990236220002b632a15238712"
-    "nlohmann/thirdparty/hedley/hedley_undef.hpp|ddf06784ca9448b4899db96a409ec1cbc65a0f682db9c966c011f00b77ae75c4"
-)
-foreach(_pin IN LISTS _container_json_pins)
-    string(REPLACE "|" ";" _pair "${_pin}")
-    list(GET _pair 0 _relative)
-    list(GET _pair 1 _expected)
-    container_check_core_file("${CONTAINER_JSON_INCLUDE_DIR}/${_relative}" "${_expected}")
-endforeach()
 container_stage_selected_cpp_notice("${CONTAINER_ENTT_INCLUDE_DIR}" entt EnTT-4.0.0-LICENSE.txt
     "73547f6370ee16ea560665329bb62d4e2d8250f41eaa204b47a6c694ca3286ea")
-container_stage_selected_cpp_notice("${CONTAINER_JSON_INCLUDE_DIR}" nlohmann-json nlohmann-json-3.12.0-LICENSE.txt
-    "46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603")
 set(CONTAINER_ENTT_VERSION "4.0.0" CACHE INTERNAL "Verified selected entt release" FORCE)
-set(CONTAINER_JSON_VERSION "3.12.0" CACHE INTERNAL "Verified selected nlohmann-json release" FORCE)
 set(_cpp_library_rows "")
 file(SHA256 "${CMAKE_BINARY_DIR}/third_party_licenses/EnTT-4.0.0-LICENSE.txt" _raw)
 list(APPEND _cpp_library_rows "{\"name\":\"entt\",\"version\":\"4.0.0\",\"notice\":\"EnTT-4.0.0-LICENSE.txt\",\"sha256\":\"${_raw}\"}")

@@ -1,10 +1,13 @@
 #include "Container/common/CommonMath.h"
+#include "Container/renderer/pipeline/VertexInput.h"
 #include "Container/renderer/temporal/TemporalConventions.h"
 #include "Container/renderer/temporal/TemporalVelocityVertexInput.h"
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -36,6 +39,35 @@ glm::mat4 testProjection() {
       glm::radians(90.0f), 1.0f, 1.0f, 11.0f);
 }
 } // namespace
+
+TEST(VertexInput, MapsPackedMeshFieldsToShaderLocations) {
+  using Attributes = std::array<VkVertexInputAttributeDescription, 7>;
+  static_assert(std::is_same_v<decltype(vertexBindingDescription()),
+                               VkVertexInputBindingDescription>);
+  static_assert(std::is_same_v<decltype(vertexAttributeDescriptions()), Attributes>);
+  const auto binding = vertexBindingDescription();
+  EXPECT_EQ(binding.binding, 0u);
+  EXPECT_EQ(binding.stride, 72u);
+  EXPECT_EQ(binding.inputRate, VK_VERTEX_INPUT_RATE_VERTEX);
+
+  constexpr Attributes expected{{
+      {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+      {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12},
+      {2, 0, VK_FORMAT_R32G32_SFLOAT, 24},
+      {3, 0, VK_FORMAT_R32G32B32_SFLOAT, 40},
+      {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 52},
+      {5, 0, VK_FORMAT_R32G32_SFLOAT, 32},
+      {8, 0, VK_FORMAT_R32_SFLOAT, 68},
+  }};
+  const auto attributes = vertexAttributeDescriptions();
+  for (size_t i = 0; i < expected.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(attributes[i].location, expected[i].location);
+    EXPECT_EQ(attributes[i].binding, expected[i].binding);
+    EXPECT_EQ(attributes[i].format, expected[i].format);
+    EXPECT_EQ(attributes[i].offset, expected[i].offset);
+  }
+}
 
 TEST(TemporalDeformedVertexInput, MatchesCurrentAndPreviousPackedVertexAbi) {
   const auto bindings = temporalVelocityVertexBindings();

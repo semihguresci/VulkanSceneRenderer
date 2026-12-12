@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Container/geometry/Vertex.h"
+#include "Container/renderer/pipeline/VertexInput.h"
 #include "Container/utility/VulkanMemoryManager.h"
 
 #include <array>
@@ -9,14 +9,14 @@ namespace container::renderer {
 
 [[nodiscard]] inline std::array<VkVertexInputBindingDescription, 2>
 temporalVelocityVertexBindings() {
-  auto previous = container::geometry::Vertex::bindingDescription();
+  auto previous = vertexBindingDescription();
   previous.binding = 1;
-  return {container::geometry::Vertex::bindingDescription(), previous};
+  return {vertexBindingDescription(), previous};
 }
 
 [[nodiscard]] inline std::array<VkVertexInputAttributeDescription, 7>
 temporalVelocityVertexAttributes() {
-  const auto current = container::geometry::Vertex::attributeDescriptions();
+  const auto current = vertexAttributeDescriptions();
   auto previousPosition = current[0];
   previousPosition.binding = 1;
   previousPosition.location = 6;

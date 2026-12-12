@@ -2,6 +2,7 @@
 
 #include <Container/geometry/Vertex.h>
 
+#include <cstdint>
 #include <vector>
 
 namespace container::geometry {

@@ -1,0 +1,106 @@
+# These tests run in both profiles. Desktop builds append native import fixtures.
+add_executable(container_version_consumer tests/core/version_consumer.cpp)
+target_include_directories(container_version_consumer PRIVATE "${CMAKE_SOURCE_DIR}/include")
+target_compile_features(container_version_consumer PRIVATE cxx_std_23)
+add_test(NAME container_version_consumer COMMAND container_version_consumer)
+set_tests_properties(container_version_consumer PROPERTIES LABELS "cpu;core")
+
+add_custom_test(async_model_preparation_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/async_model_preparation_tests.cpp "" ${TEST_RESULTS_DIR}
+    Threads::Threads)
+set_tests_properties(async_model_preparation_tests PROPERTIES LABELS "cpu;assets")
+
+add_custom_test(scene_asset_budget_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/scene_asset_budget_tests.cpp "" ${TEST_RESULTS_DIR})
+set_tests_properties(scene_asset_budget_tests PROPERTIES LABELS "cpu;scene;assets")
+
+add_custom_test(persistent_pipeline_cache_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/persistent_pipeline_cache_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_fingerprint Threads::Threads)
+set_tests_properties(persistent_pipeline_cache_tests PROPERTIES LABELS "cpu;vulkan")
+
+add_custom_test(edit_history_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/edit_history_tests.cpp "" ${TEST_RESULTS_DIR})
+set_tests_properties(edit_history_tests PROPERTIES LABELS "editor;cpu" TIMEOUT 60)
+
+add_custom_test(review_project_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/review_project_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_review_project)
+set_tests_properties(review_project_tests PROPERTIES LABELS "cpu;editor;project")
+
+add_custom_test(bim_construction_schedule_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/bim_construction_schedule_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_review_project)
+target_compile_definitions(bim_construction_schedule_tests PRIVATE
+    CONTAINER_SCHEDULE_FIXTURES="${CMAKE_SOURCE_DIR}/tests/fixtures/measurement")
+set_tests_properties(bim_construction_schedule_tests PROPERTIES LABELS "cpu;editor;bim;project")
+
+add_custom_test(inspection_characteristics_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/inspection_characteristics_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_review_project)
+set_tests_properties(inspection_characteristics_tests PROPERTIES LABELS "cpu;editor;project")
+
+add_custom_test(review_project_recovery_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/review_project_recovery_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_review_project)
+set_tests_properties(review_project_recovery_tests PROPERTIES LABELS "cpu;editor;project")
+
+add_custom_test(bim_robotics_scene_tests
+    ${TESTS_DIR}/robotics/bim_robotics_scene_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_scene nlohmann_json::nlohmann_json
+)
+
+add_custom_test(bim_sensor_label_tests
+    ${TESTS_DIR}/robotics/bim_sensor_label_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_scene nlohmann_json::nlohmann_json
+)
+
+add_custom_test(bim_collision_geometry_tests
+    ${TESTS_DIR}/robotics/bim_collision_geometry_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_collision_geometry
+)
+target_sources(bim_collision_geometry_tests PRIVATE ${TESTS_DIR}/robotics/bim_walkability_tests.cpp)
+
+add_custom_test(raycast_lidar_tests
+    ${TESTS_DIR}/robotics/raycast_lidar_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_sensors
+)
+
+add_custom_test(drive_sensor_tests
+    ${TESTS_DIR}/robotics/drive_sensor_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_sensors
+)
+
+add_custom_test(drive_actuation_tests
+    ${TESTS_DIR}/robotics/drive_actuation_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_drive
+)
+
+set_tests_properties(bim_robotics_scene_tests bim_sensor_label_tests bim_collision_geometry_tests
+    raycast_lidar_tests drive_sensor_tests drive_actuation_tests PROPERTIES LABELS "robotics;cpu")
+set_tests_properties(bim_sensor_label_tests PROPERTIES TIMEOUT 30)
+
+add_custom_test(dataset_simulation_report_tests
+    ${TESTS_DIR}/robotics/dataset_simulation_report_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_dataset VulkanSceneRenderer_robotics_sensors
+)
+target_include_directories(dataset_simulation_report_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/robotics)
+
+add_custom_test(robotics_dataset_reader_tests
+    ${TESTS_DIR}/robotics/robotics_dataset_reader_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_dataset VulkanSceneRenderer_fingerprint
+)
+set_tests_properties(dataset_simulation_report_tests robotics_dataset_reader_tests
+    PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
+
+add_custom_test(twin_replay_tests
+    ${TESTS_DIR}/robotics/twin_replay_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_twin
+)
+set_tests_properties(twin_replay_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
+
+add_custom_test(twin_ingest_tests
+    ${TESTS_DIR}/robotics/twin_ingest_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_twin
+)
+set_tests_properties(twin_ingest_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)

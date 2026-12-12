@@ -17,6 +17,16 @@
     },
 
     {
+      "name": "cpu-release",
+      "inherits": "base",
+      "displayName": "CPU components (Release)",
+      "description": "Foundation, review projects and robotics without the graphics SDK or editor",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CONTAINER_CPU_ONLY": "ON"
+      }
+    },
+    {
       "name": "windows-release",
       "inherits": "base",
       "displayName": "Windows Release",

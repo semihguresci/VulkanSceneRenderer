@@ -122,6 +122,9 @@ flow and ownership model.
 
 ## Build and run
 
+For project persistence, dataset tools and robotics libraries on a machine
+without a graphics SDK, use the [CPU component build](docs/build-and-test.md#cpu-components).
+
 Use a Visual Studio Developer Command Prompt with CMake, Ninja, the Vulkan 1.4
 SDK and `VCPKG_ROOT` set to your vcpkg checkout:
 
