@@ -170,7 +170,7 @@ void writeExtendedScene(tinygltf::TinyGLTF& writer, tinygltf::Model& model,
     binary.write(reinterpret_cast<const char*>(buffer.data.data()), static_cast<std::streamsize>(buffer.data.size()));
   binary.close();
   if (!binary) fail("serializer could not write the staged dependency");
-  std::ofstream scene(staged, std::ios::binary);
+  std::ofstream scene(staged);
   scene << std::setw(2) << document << '\n';
   scene.close();
   if (!scene) fail("serializer could not write the staged scene");
@@ -225,7 +225,8 @@ void writePackedScene(const tinygltf::Model& packedModel,
   tinygltf::TinyGLTF writer;
   const auto stagedResource = nativeFilePath(staging.path / dependency);
 #ifdef _WIN32
-  if (!dependency.empty() && stagedResource.native().starts_with(L"\\\\?\\")) {
+  if (!dependency.empty() &&
+      (stagedFile.native().starts_with(L"\\\\?\\") || stagedResource.native().starts_with(L"\\\\?\\"))) {
     writeExtendedScene(writer, model, stagedFile, stagedResource);
   } else
 #endif

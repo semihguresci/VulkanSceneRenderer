@@ -1847,6 +1847,16 @@ TEST(GltfSceneExport, PublishesUnicodeNamesAndKeepsDependencyUrisRelative) {
   EXPECT_EQ(nlohmann::json::parse(readText(scene)), document);
   EXPECT_EQ(std::filesystem::file_size(folder / uri), packed.buffers.at(0).data.size());
 
+#ifdef _WIN32
+  // Only the staged scene crosses MAX_PATH. Its content-addressed BIN stays short.
+  if (folder.native().size() < 166) {
+    const auto longName = folder / (std::string(234 - folder.native().size(), 'x') + ".gltf");
+    ASSERT_EQ(longName.native().size(), 240u);
+    ASSERT_NO_THROW(writeExportModel(packed, longName));
+    EXPECT_EQ(readText(longName), readText(scene));
+  }
+#endif
+
   auto deep = folder;
   while (deep.native().size() < 270) deep /= "nested-directory";
   ASSERT_TRUE(std::filesystem::create_directories(nativeFilePath(deep)));
@@ -1857,7 +1867,7 @@ TEST(GltfSceneExport, PublishesUnicodeNamesAndKeepsDependencyUrisRelative) {
 
   const auto external = deep / scene.filename();
   ASSERT_NO_THROW(writeExportModel(packed, external));
-  EXPECT_EQ(nlohmann::json::parse(readText(nativeFilePath(external))), document);
+  EXPECT_EQ(readText(nativeFilePath(external)), readText(scene));
   EXPECT_EQ(readText(nativeFilePath(deep / uri)), readText(folder / uri));
 }
 
