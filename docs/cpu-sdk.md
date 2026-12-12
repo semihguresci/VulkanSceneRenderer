@@ -28,9 +28,12 @@ cmake --build build
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-The test reopens a camera selection, verifies a rejected edit leaves the
-saved project intact, and simulates one metre of travel in four ticks.
-Its files stay in `build/cpu-sdk-data`.
+The test writes a camera-height edit to `raised-camera.gltf` and saves the
+selection in `inspection.vsrproject`. It validates the saved files with
+`ValidateReviewProjectFile`, reopens both artifacts, checks that a rejected
+edit leaves the project intact and simulates one metre of travel in four
+ticks. Its files stay in `build/cpu-sdk-data`. The [standalone validator](review-project-format.md#read-only-validator)
+is available separately through the `ProjectTools` install component.
 
 To relocate the SDK, move the whole prefix, update both SDK paths in the
 configure command and use a fresh consumer build directory. The consumer

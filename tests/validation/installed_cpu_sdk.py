@@ -117,6 +117,10 @@ def exercise(args, work):
            "--prefix", original, "--component", "CpuSdk")
     prefix = original.rename(work / "relocated SDK")
     package_dir = verify_install(prefix, original, args.build, cache)
+    tools = work / "installed project tools"
+    invoke(work, args.cmake, "--install", args.build, "--config", args.config,
+           "--prefix", tools, "--component", "ProjectTools")
+    validator = tools / "bin" / ("ReviewProjectValidator.exe" if os.name == "nt" else "ReviewProjectValidator")
 
     configure = [args.cmake, *toolchain_args(cache), f"-DCMAKE_PREFIX_PATH={prefix}",
                  f"-Dglm_DIR={args.glm_dir}", f"-Dnlohmann_json_DIR={args.json_dir}",
@@ -135,6 +139,7 @@ def exercise(args, work):
         if source == example:
             invoke(work, args.ctest, "--test-dir", binary, "-C", args.config,
                    "--output-on-failure", "--no-tests=error")
+            invoke(work, validator, "--inspect-local", binary / "cpu-sdk-data/inspection.vsrproject")
 
     for name, request, diagnostic in (
         ("version", "2.0 CONFIG REQUIRED COMPONENTS Foundation", ("VulkanSceneRenderer", "2.0", "1.0.0")),

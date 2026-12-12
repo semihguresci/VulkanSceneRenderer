@@ -185,6 +185,7 @@ def check_targets(targets, physics, urdf, cpu_only=False):
     executables = {"BimRoboticsDataset": {"robotics_dataset"}}
     if cpu_only:
         standalone_tests.update({
+            "ReviewProjectValidator": "review_project",
             "persistent_pipeline_cache_tests": "fingerprint",
             "review_project_tests": "review_project",
             "review_project_recovery_tests": "review_project",
