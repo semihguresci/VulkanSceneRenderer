@@ -110,6 +110,30 @@ jobs:
           Copy-Item -LiteralPath "$components/x64/vulkan-1.dll", "$components/VulkanRT-License.txt" -Destination $loader
           "PREVIEW_LOADER_ROOT=$loader" >> $env:GITHUB_ENV
 
+      - name: Prepare the FFmpeg software decoder and generated video fixtures
+        if: matrix.profile == 'urdf-only'
+        shell: pwsh
+        run: |
+          $archive = 'ffmpeg-8.1.2-full_build-shared.7z'
+          $package = Join-Path $env:RUNNER_TEMP $archive
+          $expected = 'cba748035c21ce1431d0823c7a3a711f38616f89f87a265dceddf9b7f6749d2d'
+          Invoke-WebRequest -Uri "https://github.com/GyanD/codexffmpeg/releases/download/8.1.2/$archive" `
+              -OutFile $package -MaximumRetryCount 3
+          if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -ne $expected) {
+            throw 'FFmpeg SDK SHA256 mismatch'
+          }
+          7z x $package "-o$env:RUNNER_TEMP" -y | Out-Null
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $sdk = Join-Path $env:RUNNER_TEMP 'ffmpeg-8.1.2-full_build-shared'
+          "MEDIA_SDK=$sdk" >> $env:GITHUB_ENV
+          $venv = Join-Path $env:RUNNER_TEMP 'media-python'
+          python -m venv $venv
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$venv/Scripts/python.exe" -m pip install --only-binary=:all: Pillow==12.1.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$venv/Scripts/python.exe" -B tests/validation/video_pts_fixtures.py `
+              --encoder "$sdk/bin/ffmpeg.exe" --ffprobe "$sdk/bin/ffprobe.exe" --output out/video-fixtures
+
       - name: Configure and build headless robotics targets
         shell: pwsh
         env:
@@ -122,7 +146,9 @@ jobs:
           if (-not $vs) {
             throw 'Visual Studio C++ build tools are required.'
           }
-          & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $devShell = Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1'
+          "PRODUCT_DEV_SHELL=$devShell" >> $env:GITHUB_ENV
+          & $devShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
 
           $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
           if (-not (Test-Path -LiteralPath (Join-Path $env:VCPKG_ROOT 'scripts/buildsystems/vcpkg.cmake') -PathType Leaf)) {
@@ -149,7 +175,10 @@ jobs:
           if ($env:PREVIEW_LOADER_ROOT) {
             $options += "-DCONTAINER_VULKAN_LOADER_ROOT=$env:PREVIEW_LOADER_ROOT"
           }
-          cmake --preset windows-release @options
+          if ('${{ matrix.profile }}' -eq 'urdf-only') {
+            $options += @('-DENABLE_VIDEO_DECODER=ON', "-DCONTAINER_FFMPEG_ROOT=$env:MEDIA_SDK")
+          }
+          cmake --preset windows-release @options 2>&1 | Tee-Object -FilePath 'windows-configure.log'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           if ('${{ matrix.profile }}' -eq 'minimal') {
@@ -192,6 +221,24 @@ jobs:
         with:
           path: ${{ runner.temp }}/robotics-vcpkg-cache
           key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - name: Link the desktop application, verify configured shaders and run product CPU contracts
+        if: matrix.profile == 'full'
+        shell: pwsh
+        run: |
+          & $env:PRODUCT_DEV_SHELL -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          python -B tests/validation/test_check_product_artifacts.py -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ./tests/validation/required_ctests_tests.ps1 -WorkDirectory out/profile-controls
+          & ./tests/validation/run_product_validation.ps1 -BuildDirectory out/build/windows-release -Profile baseline
+
+      - name: Run the FFmpeg software media contracts
+        if: matrix.profile == 'urdf-only'
+        shell: pwsh
+        run: |
+          & $env:PRODUCT_DEV_SHELL -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          & ./tests/validation/run_product_validation.ps1 -BuildDirectory out/build/windows-release `
+              -Profile media -VideoFixtures out/video-fixtures
 
       - name: Run the selected robotics regression profile
         shell: pwsh
@@ -274,6 +321,17 @@ jobs:
           name: bim-nav2-collision-verifier
           path: ${{ steps.nav2-input.outputs.native }}
           if-no-files-found: error
+
+      - name: Upload application and media evidence
+        if: always() && (matrix.profile == 'full' || matrix.profile == 'urdf-only')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: product-validation-${{ matrix.profile }}
+          if-no-files-found: warn
+          path: |
+            windows-configure.log
+            out/build/windows-release/product-validation/
+            out/build/windows-release/test_results/installed-capture-api-cpu/*/logs/
 
       - name: Upload headless validation evidence
         if: success()

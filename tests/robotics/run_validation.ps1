@@ -103,14 +103,9 @@ if ($Phase -in @('Build', 'All')) {
 }
 
 if ($Phase -in @('Test', 'All')) {
-    $filter = '^(' + ($tests -join '|') + ')$'
+    . (Join-Path $PSScriptRoot '../validation/RequiredCtests.ps1')
     $evidence = Join-Path $build 'robotics-validation'
     New-Item -ItemType Directory -Force -Path $evidence | Out-Null
-    $listing = ctest --test-dir $build -C $Configuration -R $filter --show-only=json-v1
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    $registered = @(($listing -join "`n" | ConvertFrom-Json).tests.name)
-    $missing = @($tests | Where-Object { $_ -notin $registered })
-    if ($missing.Count) { throw "Missing CTest registrations: $($missing -join ', ')." }
 
     $inventory = [ordered]@{
         profile = $Profile
@@ -121,14 +116,5 @@ if ($Phase -in @('Test', 'All')) {
         tests = $tests
     }
     $inventory | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $evidence 'profile.json') -Encoding utf8
-    $junit = Join-Path $evidence 'ctest.junit.xml'
-    ctest --test-dir $build -C $Configuration -R $filter --no-tests=error --output-on-failure --output-junit $junit
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    [xml]$report = Get-Content -Raw -LiteralPath $junit
-    $cases = @($report.SelectNodes('/testsuite/testcase'))
-    $ran = @($cases | Where-Object { $_.GetAttribute('status') -eq 'run' -and -not $_.SelectSingleNode('skipped') } |
-        ForEach-Object { $_.GetAttribute('name') })
-    $omitted = @($tests | Where-Object { $_ -notin $ran })
-    if ($omitted.Count) { throw "Expected tests did not run: $($omitted -join ', ')." }
+    Invoke-RequiredCtests -Build $build -Configuration $Configuration -Evidence $evidence -Tests $tests
 }

@@ -523,6 +523,19 @@ if(NOT SLANG_OUTPUTS)
     return()
 endif()
 
+# The product check uses build-relative paths, with the renderer first. A glob
+# of the build tree could include stale variants or miss a deleted output.
+set(_product_inventory "${PROJECT_NAME}${CMAKE_EXECUTABLE_SUFFIX}\n")
+if(CMAKE_CONFIGURATION_TYPES)
+    string(PREPEND _product_inventory "$<CONFIG>/")
+endif()
+foreach(_shader IN LISTS SLANG_OUTPUTS)
+    cmake_path(RELATIVE_PATH _shader BASE_DIRECTORY "${CMAKE_BINARY_DIR}" OUTPUT_VARIABLE _relative)
+    string(APPEND _product_inventory "${_relative}\n")
+endforeach()
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/product-artifacts/$<CONFIG>/inventory.txt"
+     CONTENT "${_product_inventory}" NEWLINE_STYLE UNIX)
+
 add_custom_target(shaders_all
     DEPENDS ${SLANG_OUTPUTS}
     COMMENT "Building Slang shaders"
