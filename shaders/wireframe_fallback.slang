@@ -51,7 +51,7 @@ struct GSOutput
 struct PSInput
 {
     float4 pos : SV_Position;
-    noperspective [[vk::location(0)]] sample float3 bary;
+    noperspective [[vk::location(0)]] float3 bary;
     [[vk::location(1)]] sample float3 worldPos;
 };
 #endif
@@ -124,11 +124,18 @@ float4 fragMain(GSOutput input) : SV_Target0
         discard;
     }
 
-    float3 deriv = fwidth(input.bary);
+#if defined(OIT_MULTISAMPLED_GATHER)
+    // Keep screen-space edge distances at the actual sample position. Some
+    // Slang versions reject combining noperspective and sample on one field.
+    float3 bary = EvaluateAttributeAtSample(input.bary, sampleIndex);
+#else
+    float3 bary = input.bary;
+#endif
+    float3 deriv = fwidth(bary);
     deriv = max(deriv, float3(1e-6, 1e-6, 1e-6));
 
     float widthPx = max(pc.lineWidth, 1.0);
-    float3 edgeDistance = input.bary / deriv;
+    float3 edgeDistance = bary / deriv;
     float edgeMetric = min(min(edgeDistance.x, edgeDistance.y), edgeDistance.z);
     float edgeAlpha = 1.0 - smoothstep(0.0, widthPx, edgeMetric);
     float alpha = saturate(pc.colorIntensity.a) * saturate(edgeAlpha);

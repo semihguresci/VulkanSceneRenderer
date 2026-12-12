@@ -567,6 +567,66 @@ commit recorded in `build-info.json`.
 See [GFXReconstruct debugging](gfxreconstruct.md) for optional API capture,
 replay, mapped-memory troubleshooting, and the opt-in GPU replay smoke test.
 
+### Application and media CI
+
+Every pull request and push to main runs two additional checks in the
+[Windows robotics matrix](../.github/workflows/robotics-physics-validation.yml).
+All four physics and URDF combinations retain their existing robotics
+inventories. The separate Linux CPU workflow checks builds without graphics
+packages and the installed SDK consumer.
+
+| Windows job | Product check | What a pass establishes |
+| --- | --- | --- |
+| Full | Baseline application and CPU tests | The final renderer and capture CLI link. Each Slang output selected by CMake exists with a SPIR-V header. The executable hash, configuration and source revision match its Windows build identity. |
+| URDF only | FFmpeg software decoding | The decoder reads generated MP4 and MKV clips, including reordered frames, rotation, seeking and duplicate timestamps. The runner requires all twelve selected cases. |
+| Minimal | Vulkan context boundary | The host links without editor dependencies and both generated dependency graphs pass. |
+| Physics only | Robotics and optional preview packaging | The preview configuration remains independent of the test-only FFmpeg SDK. |
+
+The [product runner](../tests/validation/run_product_validation.ps1) lists
+the required targets and CTests. The baseline uses 20 registrations. glTF
+scene selection, instancing and provider extraction cover import and scene
+handoff. Project persistence and recovery cover reopening work. History,
+graph changes and gestures exercise undoable edits. Material binding and
+texture references cover resource lifetime. Pipeline registration, screenshot
+copying, diagnostics and recipe and batch tests cover capture preparation.
+The version consumer and a relocated capture package exercise public APIs.
+The existing robotics profiles also exercise IFC, IFCX and dotBIM import.
+
+Use a Visual Studio developer shell. For the baseline, configure the desktop
+build with tests enabled, optional video backends disabled and sample
+downloads disabled. For media, configure a separate build with
+`ENABLE_VIDEO_DECODER=ON` and `CONTAINER_FFMPEG_ROOT` pointing at a shared
+Windows SDK. The fixture generator requires Pillow, ffprobe and an FFmpeg
+CLI with libx264. Its output directory must be new.
+
+```powershell
+& ./tests/validation/run_product_validation.ps1 -BuildDirectory out/build/windows-release -Profile baseline
+python -B tests/validation/video_pts_fixtures.py --encoder "$sdk/bin/ffmpeg.exe" --ffprobe "$sdk/bin/ffprobe.exe" --output out/video-fixtures
+& ./tests/validation/run_product_validation.ps1 -BuildDirectory out/build/media -Profile media -VideoFixtures out/video-fixtures
+```
+
+Look in `product-validation/<profile>` under the build directory for the
+revision, CMake options, inventory, build log, JUnit and GoogleTest reports.
+The baseline adds hashes for the renderer and configured shaders. Media adds
+the input manifest and runtime DLL hashes. CI uploads these files and the
+configure log as `product-validation-full` or `product-validation-urdf-only`.
+The runner rejects missing registrations, skips, empty selections and stale
+GoogleTest reports. Exercise its failure checks with
+`tests/validation/required_ctests_tests.ps1 -WorkDirectory out/profile-controls`
+and `python -B tests/validation/test_check_product_artifacts.py`.
+
+The profiles reuse provisioned Windows jobs and their dependency cache. In
+[the pre-expansion run](https://github.com/semihguresci/VulkanSceneRenderer/actions/runs/48990901769),
+the full job took 48 minutes and URDF only took 14 minutes with cache hits.
+On the Windows development build the 20 CTests took 34 seconds and the
+media cases took 8 seconds, excluding builds and provisioning. Measure both
+cache states before adding a matrix job. Add one when a different dependency
+or runtime contract cannot share an existing configuration.
+
+These are compilation and CPU checks. Software Vulkan, physical GPU and
+window-system runs require separate opt-ins. Hardware video decoding,
+encoding, archive playback and GPU image quality remain outside this gate.
+
 ### Measurement review release
 
 Run the Release checks from the repository root with a Vulkan-capable display

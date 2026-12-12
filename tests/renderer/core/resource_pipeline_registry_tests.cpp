@@ -2172,8 +2172,11 @@ TEST(TechniqueRegistryGuardrails, RendererFrontendReadbacksAreFrameSlotOwned) {
   EXPECT_TRUE(contains(rendererFrontendHeader, "uint32_t frameSlot"));
   EXPECT_TRUE(contains(rendererFrontend,
                        "ensureScreenshotReadbackBuffer(frame_.currentFrame"));
-  EXPECT_TRUE(contains(rendererFrontend,
-                       "writePendingScreenshotPng(frame_.currentFrame"));
+  EXPECT_TRUE(containsIgnoringWhitespace(rendererFrontend,
+      "writePendingScreenshot(frame_.currentFrame, frameRecordParams)"));
+  const auto writer = functionDefinitionBlocks(
+      rendererFrontend, "RendererFrontend::writePendingScreenshot(");
+  EXPECT_TRUE(contains(writer, "screenshot_.readbacks[frameSlot]"));
   EXPECT_TRUE(contains(rendererFrontend, "ensureDepthVisibilityReadbackBuffer("
                                          "frame->frameSlot"));
   EXPECT_FALSE(
@@ -2514,8 +2517,19 @@ TEST(TechniqueRegistryGuardrails,
   EXPECT_TRUE(contains(gpuCullManager,
                        "bool GpuCullManager::occlusionCullResourcesReady("
                        "uint32_t imageIndex) const"));
-  EXPECT_TRUE(contains(deferredTechnique, "deferred->gpuCullManager()->"
-                                          "occlusionCullResourcesReady("));
+  const auto occlusion = functionDefinitionBlocks(
+      deferredTechnique, "RenderPassId::OcclusionCull,");
+  EXPECT_TRUE(containsIgnoringWhitespace(occlusion,
+      "auto *culling = deferred->gpuCullManager()"));
+  EXPECT_TRUE(containsIgnoringWhitespace(occlusion,
+      "if (culling->occlusionCullResourcesReady(p.runtime.imageIndex) && "
+      "p.draws.opaqueSingleSidedDrawCommands && !p.draws.opaqueSingleSidedDrawCommands->empty()) { "
+      "deferred->gpuCullManager()->dispatchOcclusionCull("));
+  EXPECT_TRUE(containsIgnoringWhitespace(occlusion,
+      "const bool primary = hasDrawCommands(p.draws.opaqueSingleSidedDrawCommands) && "
+      "culling->occlusionCullResourcesReady(p.runtime.imageIndex)"));
+  EXPECT_TRUE(containsIgnoringWhitespace(occlusion,
+      "if (!primary && !bim) { return renderPassNotNeeded(); }"));
 }
 
 TEST(TechniqueRegistryGuardrails,
@@ -2528,12 +2542,14 @@ TEST(TechniqueRegistryGuardrails,
       "src/renderer/deferred/DeferredRasterFrameGraphContext.cpp");
 
   EXPECT_TRUE(containsIgnoringWhitespace(recorderHeader,
-      "prepareBimFrameGpuVisibility(BimManager *manager, const FrameBimResources &bim, uint32_t imageIndex)"));
+      "prepareBimFrameGpuVisibility(BimManager *manager, const FrameBimResources &bim, "
+      "uint32_t imageIndex, bool viewportCulling = false)"));
   EXPECT_TRUE(containsIgnoringWhitespace(recorder,
       "inputs.meshCompactionEnabled = bim.opaqueMeshDrawsUseGpuVisibility || bim.transparentMeshDrawsUseGpuVisibility"));
-  EXPECT_TRUE(contains(frameGraphContext,
-                       "prepareBimFrameGpuVisibility(p.services.bimManager, "
-                       "p.bim, p.runtime.imageIndex)"));
+  EXPECT_TRUE(containsIgnoringWhitespace(recorder,
+      "beginViewportCulling(viewportCulling && hasBimViewportCullSources(bim))"));
+  EXPECT_TRUE(containsIgnoringWhitespace(frameGraphContext,
+      "prepareBimFrameGpuVisibility(p.services.bimManager, p.bim, p.runtime.imageIndex, viewportCulling)"));
 }
 
 TEST(TechniqueRegistryGuardrails, SceneRasterPassesPublishReadinessCallbacks) {
@@ -3021,8 +3037,13 @@ TEST(TechniqueRegistryGuardrails,
   EXPECT_TRUE(contains(rendererFrontend, "layoutRegistry.get()"));
   EXPECT_FALSE(contains(rendererFrontend, "p.pipeline.layouts"));
   EXPECT_FALSE(contains(rendererFrontend, "p.pipeline.pipelines"));
-  EXPECT_TRUE(
-      contains(rendererFrontend, "buildGraphicsPipelineLayoutRegistry"));
+  const auto builder = readRepoTextFile("src/renderer/pipeline/GraphicsPipelineBuilder.cpp");
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      functionDefinitionBlocks(builder, "GraphicsPipelineBuilder::build("),
+      "layouts.layoutRegistry = buildGraphicsPipelineLayoutRegistry(layouts)"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      functionDefinitionBlocks(rendererFrontend, "RendererFrontend::buildGraphicsPipelines("),
+      "result.pipelines.layoutRegistry = result.layouts.layoutRegistry"));
 }
 
 TEST(TechniqueRegistryGuardrails,
@@ -3047,9 +3068,14 @@ TEST(TechniqueRegistryGuardrails,
   EXPECT_TRUE(contains(pipelineBuilder, "pipelines.extraHandles.push_back"));
   EXPECT_TRUE(contains(pipelineBuilder, "RenderTechniqueId::ForwardRaster"));
   EXPECT_TRUE(contains(pipelineBuilder, "\"forward-opaque\""));
-  EXPECT_TRUE(contains(rendererFrontend, "pipelines.extraHandles"));
-  EXPECT_TRUE(contains(rendererFrontend, "destroyPipeline(handle.pipeline)"));
-  EXPECT_TRUE(contains(rendererFrontend, "layouts.extraLayouts"));
-  EXPECT_TRUE(contains(rendererFrontend, "destroyLayout(layout.layout)"));
-  EXPECT_TRUE(contains(rendererFrontend, "layouts.extraLayouts.clear()"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      functionDefinitionBlocks(rendererFrontend, "RendererFrontend::destroyGraphicsPipelines("),
+      "subs_.pipelineBuilder->destroy(resources_.builtPipelines)"));
+  const auto destroy = functionDefinitionBlocks(pipelineBuilder, "GraphicsPipelineBuilder::destroy(");
+  EXPECT_TRUE(contains(destroy, "pipelines.extraHandles"));
+  EXPECT_TRUE(contains(destroy, "destroyPipeline(handle.pipeline)"));
+  EXPECT_TRUE(contains(destroy, "pipelines.extraHandles.clear()"));
+  EXPECT_TRUE(contains(destroy, "layouts.extraLayouts"));
+  EXPECT_TRUE(contains(destroy, "destroyLayout(layout.layout)"));
+  EXPECT_TRUE(contains(destroy, "layouts.extraLayouts.clear()"));
 }
