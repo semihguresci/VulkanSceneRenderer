@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 from bim_sensor_camera_runtime_regression import INTRINSICS, read_exr, write_json
-from display_capture_test_support import validation_log_error
+from display_capture_test_support import capture_environment, require_validation
 from gltf_sensor_camera_runtime_regression import (
     CASE_CLASS, CAP_CLASS, CHANNELS, FIRST, NORMAL_CHANNELS, PLAIN, SECOND, fingerprint, pose_matrix,
     write_fixture, write_sidecar,
@@ -75,25 +75,26 @@ def stage_recipe(directory, multiple_sources=False):
 
 
 def run_cli(work, name, *args, failure=None):
-    result = subprocess.run(
-        [sys.executable, "-B", str(RUNNER), *map(str, args)],
-        cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        env=dict(os.environ, VK_LAYER_SETTINGS_PATH=str(work), VK_LOADER_DEBUG="layer"),
-        encoding="utf-8", errors="replace", timeout=150,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
     log = work / f"{name}.log"
-    log.write_text(result.stdout, encoding="utf-8")
+    with log.open("wb") as stream:
+        result = subprocess.run(
+            [sys.executable, "-B", str(RUNNER), *map(str, args)],
+            cwd=work, stdout=stream, stderr=subprocess.STDOUT,
+            env=capture_environment(work), timeout=150,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
     if failure is None:
-        assert result.returncode == 0, f"{log}: {result.stdout}"
+        if result.returncode:
+            raise RuntimeError(f"Recipe command exited with status {result.returncode}, see {log}")
     else:
-        assert result.returncode != 0 and failure.casefold() in result.stdout.casefold(), (
-            log, failure, result.stdout)
-    return result.stdout
+        contents = log.read_text(encoding="utf-8", errors="replace")
+        if not result.returncode or failure.casefold() not in contents.casefold():
+            raise RuntimeError(f"Expected recipe rejection {failure!r}, see {log}")
+    return log
 
 
 def plan(work, name, recipe):
-    document = json.loads(run_cli(work, name, "plan", recipe))
+    document = json.loads(run_cli(work, name, "plan", recipe).read_bytes())
     assert (document["schema"], document["version"]) == ("container.sensor-capture-plan", 1), document
     rows = document["samples"]
     samples = {row["sampleId"]: row for row in rows}
@@ -231,9 +232,7 @@ def native_capture(work, name, renderer, recipe, planned, output, prior_receipt=
     extra = ("--expect-receipt", prior_receipt) if prior_receipt else ()
     log = run_cli(work, name, "capture-sample", recipe, sample_id, "--renderer", renderer,
                   "--output", output, "--validation", *extra)
-    assert 'Insert instance layer "VK_LAYER_KHRONOS_validation"' in log, name
-    assert 'Inserted device layer "VK_LAYER_KHRONOS_validation"' in log, name
-    assert not validation_log_error(log), name
+    require_validation(log)
     frame = output / "frame-00000000.exr"
     dataset = json.loads((output / "dataset.json").read_bytes())
     metadata = json.loads(frame.with_suffix(".json").read_bytes())
