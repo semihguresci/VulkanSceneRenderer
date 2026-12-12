@@ -44,8 +44,10 @@ recipe, sample receipts, and batch manifests still use their v1 disk schemas.
 for the stored checkpoint and `sample` to recheck a committed sample's
 output hashes before opening its EXR or metadata.
 
-The native reader accepts up to 128 MiB for `batch.json` and 64 KiB for
-`progress.json`. See [JSON limits and batch sizing](bounded-json.md)
+By default the native reader accepts up to 128 MiB for `batch.json` and
+64 KiB for `progress.json`. Append `--trusted-metadata` to a native capture
+command to lift those budgets for trusted input. Use it again when resuming
+or inspecting a large batch. See [JSON limits and batch sizing](bounded-json.md)
 for nesting, entry counts and guidance on splitting large batches.
 
 The command resolves `VulkanSceneRenderer` beside its executable. Pass

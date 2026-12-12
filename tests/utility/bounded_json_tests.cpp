@@ -73,7 +73,7 @@ TEST(BoundedJson, RejectsInvalidInputAndPreservesIntegerTypes) {
   rejects("{}{}", Failure::Syntax, "byte 3");
   rejects(std::string("{}\0{}", 5), Failure::Syntax, "byte 3");
   rejects("\"\xff\"", Failure::Syntax, "byte 2");
-  rejects("1e1000", Failure::Syntax, "offset unavailable");
+  rejects("1e1000", Failure::Syntax, "byte");
   EXPECT_EQ(parse("18446744073709551615", limits).get<std::uint64_t>(), UINT64_MAX);
   EXPECT_EQ(parse("-9223372036854775808", limits).get<std::int64_t>(), INT64_MIN);
   EXPECT_TRUE(parse("18446744073709551616", limits).is_number_float());

@@ -4,6 +4,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -79,6 +80,8 @@ class ValidatorTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.file = self.root / "original/coordination.vsrproject"
         self.project = mixed_project(self.file.parent)
+        self.env = os.environ.copy()
+        self.env.pop("CONTAINER_TRUSTED_METADATA", None)
 
     def save(self):
         self.file.write_text(json.dumps(self.project), encoding="utf-8")
@@ -92,10 +95,11 @@ class ValidatorTests(unittest.TestCase):
                                                     fingerprint(path) if path.is_file() else None)
         return entries
 
-    def check(self, code, *, inspect=False, phase=None, pointer=None):
+    def check(self, code, *, inspect=False, phase=None, pointer=None, trusted_env=False, flags=()):
         before = self.snapshot()
-        cmd = [self.validator, *(["--inspect-local"] if inspect else []), self.file]
-        result = subprocess.run(cmd, cwd=self.root, capture_output=True, timeout=30)
+        cmd = [self.validator, *flags, *(["--inspect-local"] if inspect else []), self.file]
+        env = dict(self.env, CONTAINER_TRUSTED_METADATA="1") if trusted_env else self.env
+        result = subprocess.run(cmd, cwd=self.root, capture_output=True, timeout=30, env=env)
         self.assertEqual(self.snapshot(), before, "validator modified the project tree")
         self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
         report = json.loads(result.stdout)
@@ -127,7 +131,7 @@ class ValidatorTests(unittest.TestCase):
         return checks
 
     def test_usage_and_missing_input(self):
-        result = subprocess.run([self.validator], cwd=self.root, capture_output=True, timeout=30)
+        result = subprocess.run([self.validator], cwd=self.root, capture_output=True, timeout=30, env=self.env)
         self.assertEqual(result.returncode, 64)
         self.check(3, phase="input")
 
@@ -149,16 +153,26 @@ class ValidatorTests(unittest.TestCase):
         self.check(2, phase="structure")
         self.file.write_bytes(json.dumps(self.project).encode() + b'\0trailing bytes')
         self.check(2, phase="structure")
-        with self.file.open("wb") as stream:
-            stream.truncate(32 * 1024 * 1024 + 1)
-        self.check(2, phase="structure")
+        self.check(2, phase="structure", trusted_env=True)
         # Duplicate a nested name in the wire bytes so a last-key-wins parser would accept the file.
         duplicate = json.dumps(self.project).replace('"sha256":', '"sha256": "shadow", "sha256":', 1)
         self.file.write_text(duplicate, encoding="utf-8")
         self.check(2, phase="structure")
+        self.check(2, phase="structure", trusted_env=True)
         self.project["version"] = 15
         self.save()
         self.check(2, phase="structure", pointer="/version")
+
+    def test_oversized_manifest_requires_explicit_trust(self):
+        manifest = json.dumps(self.project).encode("utf-8")
+        self.file.write_bytes(manifest.ljust(32 * 1024 * 1024 + 1))
+        self.check(2, phase="structure")
+        self.check(0, trusted_env=True)
+        self.check(0, inspect=True, flags=("--trusted-metadata",))
+        # A trusted reader must consume the whole document, including bytes beyond the default cap.
+        with self.file.open("ab") as stream:
+            stream.write(b"{}")
+        self.check(2, phase="structure", trusted_env=True)
 
     def test_redirected_file_is_never_followed(self):
         link = self.file.parent / "redirect.gltf"

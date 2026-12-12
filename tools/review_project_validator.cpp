@@ -1,5 +1,6 @@
 #include "Container/utility/Platform.h"
 #include "Container/utility/ReviewProject.h"
+#include "../src/utility/MetadataPolicy.h"
 
 #include <nlohmann/json.hpp>
 
@@ -13,7 +14,8 @@ using Json = nlohmann::json;
 namespace fs = std::filesystem;
 
 constexpr std::string_view kUsage =
-    "Usage: ReviewProjectValidator [--inspect-local] FILE.vsrproject\n"
+    "Usage: ReviewProjectValidator [--trusted-metadata] [--inspect-local] FILE.vsrproject\n"
+    "Use --trusted-metadata only for trusted files that exceed the default metadata limits.\n"
     "Exit codes: 0 valid, 1 local issues, 2 invalid manifest, 3 input error, 64 usage error.\n";
 
 const char *StatusName(ReviewProjectLocalStatus status) {
@@ -62,8 +64,16 @@ int Run(int count, Char **args) {
     std::cout << kUsage;
     return 0;
   }
-  const bool inspect = count == 3 && fs::path(args[1]) == "--inspect-local";
-  if ((!inspect && count != 2) || pathToUtf8(args[count - 1]).starts_with("--")) {
+  bool inspect = false;
+  for (int i = 1; i < count - 1; ++i) {
+    if (fs::path(args[i]) == "--inspect-local" && !inspect) inspect = true;
+    else if (fs::path(args[i]) == "--trusted-metadata" && !trustedMetadataLaunch) trustedMetadataLaunch = true;
+    else {
+      std::cerr << kUsage;
+      return 64;
+    }
+  }
+  if (count < 2 || pathToUtf8(args[count - 1]).starts_with("--")) {
     std::cerr << kUsage;
     return 64;
   }

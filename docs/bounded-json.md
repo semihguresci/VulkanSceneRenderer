@@ -1,12 +1,53 @@
 # JSON input limits for native tools
 
-The native project, capture batch and camera index readers share a
+The native project, capture recipe, batch and camera index readers share a
 [private CPU reader](../src/utility/BoundedJson.h). Each format owns its
 schema, versions, file checks, references and error categories.
+
+## Opening large, trusted files
+
+The normal launch uses the budgets below. When you trust the entire input
+set, add `--trusted-metadata` for one run. For example, from the directory
+containing the Windows executables, use one of these commands.
+
+```powershell
+.\VulkanSceneRenderer.exe --trusted-metadata --review-project "D:\Reviews\site.vsrproject"
+.\ReviewProjectValidator.exe --trusted-metadata --inspect-local "D:\Reviews\site.vsrproject"
+.\ContainerCapture.exe inspect "D:\Batches\survey" --trusted-metadata
+```
+
+The flag applies to **all** projects, recovery payloads and camera archives
+opened in that process. Close the app and relaunch normally before opening
+untrusted input. Trust is never saved in a project. Native SDK hosts can
+start a dedicated process with `CONTAINER_TRUSTED_METADATA=1` for the same
+behavior. Avoid setting it globally. The environment also reaches child
+processes that inherit it.
+
+Trusted mode removes the default JSON byte and parser event ceilings below
+for reads, project saves and batch checkpoint writes. It also removes the
+separate 32 MiB camera index ceiling. Recording still reserves space for
+receipts, respects job quotas and enforces the recorder's segment format.
+The same trusted option is needed to reopen or recover an oversized save.
+Duplicate keys, malformed input, changed files, nesting, version checks,
+field and record counts, and source identity checks still apply. The
+capture recipe still accepts at most 65,536 source entries. A source
+entry identifies a model and its inputs, independent of how many mesh
+objects or BIM elements that model contains.
+
+The reader checks the bytes with a streaming parser before building the
+in-memory JSON tree. Available RAM, address space and platform file and
+string sizes still matter. In a Windows Release test a 240 MiB synthetic
+manifest used about 1.17 GiB of peak process working set during inspection.
+That test read metadata only. Rendering and model import have separate
+resource requirements.
+
+## Default budgets
 
 | Document | Bytes per file | Maximum depth | Events per file | Other limits |
 | --- | ---: | ---: | ---: | --- |
 | [Review project](review-project-format.md) | 32 MiB | 10 | 33,554,432 | 64 UTF-8 bytes per decoded key and 17 keys per object |
+| Capture recipe, class map or label map | 16 MiB | 1,023 | 16,777,216 | Recipe schema limits |
+| glTF JSON or the JSON chunk of a GLB used by a capture recipe | 128 MiB | 1,023 | 134,217,728 | GLB framing still applies |
 | [Capture manifest](local-capture-api.md) `batch.json` | 128 MiB | 64 | 8,388,608 | One manifest per batch |
 | Capture checkpoint `progress.json` | 64 KiB | 64 | 4,096 | One current checkpoint per batch |
 | Camera session manifest, segment receipt or track status | 512 KiB | 24 | 200,000 | 32 MiB total across all index files for the session |
@@ -41,8 +82,9 @@ six-character source IDs and one sample per source, and repeating short
 | 65,536 | 8 | 125,730,019 | 6,489,440 |
 | 1 | 65,536 | 11,173,645 | 525,699 |
 
-Longer paths or larger dependency lists may exceed the aggregate budget.
-Split such captures into smaller batches. A checkpoint stores one sample
+Longer paths or larger dependency lists may exceed the default budget.
+Use trusted mode for known input or split the capture into smaller batches.
+A checkpoint stores one sample
 position, renderer build and diagnostic. A 4,096-character diagnostic with
 six-byte escapes, a long sample ID and a typical three-field build record
 took about 25 KiB and 30 events. The checkpoint limit leaves room for

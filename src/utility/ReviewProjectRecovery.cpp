@@ -34,7 +34,6 @@ constexpr auto kLockFile = "writer.lock";
 constexpr auto kRetiredFile = "retired";
 constexpr auto kRetiredText = "discarded\n";
 constexpr size_t kCheckpointLimit = 3;
-constexpr uintmax_t kPayloadLimit = 32 * 1024 * 1024;
 constexpr size_t kDescriptorLimit = 128 * 1024;
 constexpr std::string_view kStreamPrefix = "recovery-";
 constexpr std::string_view kCheckpointPrefix = "checkpoint-";
@@ -247,7 +246,9 @@ std::optional<Checkpoint> ReadCheckpoint(const fs::path &stream, std::string_vie
 
     const auto payload = CheckpointPath(stream, sequence, ".vsrproject");
     const auto expected = ReadFingerprint(wire.at("payloadFingerprint"));
-    if (expected.byteSize > kPayloadLimit || !IsDirectEntry(payload, fs::file_type::regular)) return std::nullopt;
+    // LoadReviewProject applies the same size policy as a manual open before
+    // allocating the payload. A second cap here would hide trusted checkpoints.
+    if (!IsDirectEntry(payload, fs::file_type::regular)) return std::nullopt;
     std::error_code error;
     if (fs::file_size(payload, error) != expected.byteSize || error) return std::nullopt;
     ContentFingerprint observed;

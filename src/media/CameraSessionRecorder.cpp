@@ -1,4 +1,5 @@
 #include "Container/media/CameraSessionRecorder.h"
+#include "../utility/MetadataPolicy.h"
 
 #include "Container/media/CameraPacketMuxer.h"
 #include "Container/media/LiveCameraFeeds.h"
@@ -252,12 +253,13 @@ class Quota {
  public:
   Quota(const Limits& limits, std::size_t tracks)
       : limit_(limits.maxBytes), allocation_(limits.segmentBytes + receiptLimit),
-        base_((tracks + 2) * manifestLimit), segmentLimit_(limits.maxSegments) {}
+        base_((tracks + 2) * manifestLimit), segmentLimit_(limits.maxSegments),
+        indexBudget_(util::trustedMetadata() ? limits.maxBytes : indexLimit) {}
 
   bool reserve() {
     const std::lock_guard lock(mutex_);
     if (segments_ + active_ >= segmentLimit_ || used_ + (active_ + 1) * allocation_ + base_ > limit_ ||
-        index_ + (active_ + 1) * receiptLimit + base_ > indexLimit)
+        index_ + (active_ + 1) * receiptLimit + base_ > indexBudget_)
       return false;
     ++active_;
     return true;
@@ -274,7 +276,7 @@ class Quota {
   std::uint64_t committed() const { return used_; } // Read after all workers join.
 
  private:
-  std::uint64_t limit_, allocation_, base_, segmentLimit_;
+  std::uint64_t limit_, allocation_, base_, segmentLimit_, indexBudget_;
   std::mutex mutex_;
   std::uint64_t active_{}, used_{}, index_{}, segments_{};
 };

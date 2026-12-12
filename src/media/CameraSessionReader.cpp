@@ -99,11 +99,14 @@ std::uint64_t regularFileSize(const fs::path& path) {
 }
 
 Json readIndex(const fs::path& path, std::uint64_t& indexBytes) {
-  constexpr util::bounded_json::Limits limits{kMaxReceiptBytes, 24, 200'000};
+  const auto limits = util::bounded_json::forLaunch({kMaxReceiptBytes, 24, 200'000});
+  const auto indexLimit = util::trustedMetadata() ? kMaxUnsigned : kMaxIndexBytes;
   const auto size = regularFileSize(path);
   const auto name = util::pathToUtf8(path);
-  require(size && size <= limits.bytes, name + ": index file is empty or exceeds 512 KiB");
-  require(size <= kMaxIndexBytes - indexBytes, name + ": aggregate index exceeds 32 MiB");
+  require(size != 0, name + ": index file is empty");
+  require(size <= limits.bytes, name + ": index file exceeds 512 KiB" + util::metadataHint);
+  require(indexBytes <= indexLimit && size <= indexLimit - indexBytes,
+          name + ": aggregate index exceeds 32 MiB" + util::metadataHint);
   try {
     const auto bytes = util::bounded_json::readFile(path, limits, size);
     auto result = util::bounded_json::parse(bytes, limits);

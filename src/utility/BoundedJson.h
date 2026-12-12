@@ -1,6 +1,8 @@
 #pragma once
 
 // Private CPU reader. Format owners select budgets and translate failures.
+#include "MetadataPolicy.h"
+
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
@@ -26,6 +28,15 @@ struct Limits {
   std::size_t fields = std::string_view::npos;
 };
 
+// Only resource budgets change. Depth, key and schema constraints still apply.
+inline Limits forLaunch(Limits limits) {
+  if (trustedMetadata()) {
+    limits.bytes = std::string{}.max_size();
+    limits.events = std::string_view::npos;
+  }
+  return limits;
+}
+
 enum class Failure { Io, Size, Syntax, Nesting, Events, KeyLength, Duplicate, Fields };
 
 struct Error : std::runtime_error {
@@ -35,7 +46,7 @@ struct Error : std::runtime_error {
 
 inline void checkSize(std::uintmax_t size, std::size_t limit) {
   if (size > limit || size > static_cast<std::uintmax_t>((std::numeric_limits<std::streamsize>::max)()))
-    throw Error(Failure::Size, "JSON exceeds " + std::to_string(limit) + " bytes");
+    throw Error(Failure::Size, "JSON exceeds " + std::to_string(limit) + " bytes" + metadataHint);
 }
 
 // Borrow a binary stream at the first byte. Read the observed extent once and
@@ -65,39 +76,77 @@ inline std::string readFile(const std::filesystem::path& path, const Limits& lim
   return readBytes(input, static_cast<std::uintmax_t>(size), limits);
 }
 
+// Validate the input before building the DOM. The DOM callback parser scans
+// previously accepted siblings after every object, which is quadratic for
+// large source arrays. SAX checks and plain DOM parsing use the same bytes.
+class Preflight final : public nlohmann::json_sax<Json> {
+ public:
+  explicit Preflight(const Limits& limits) : limits_(limits) {}
+
+  bool null() override { return event(); }
+  bool boolean(bool) override { return event(); }
+  bool number_integer(number_integer_t) override { return event(); }
+  bool number_unsigned(number_unsigned_t) override { return event(); }
+  bool number_float(number_float_t, const string_t&) override { return event(); }
+  bool string(string_t&) override { return event(); }
+  bool binary(binary_t&) override { return event(); }
+
+  bool start_array(std::size_t) override {
+    event();
+    ++depth_;
+    return true;
+  }
+  bool end_array() override {
+    --depth_;
+    return event();
+  }
+  bool start_object(std::size_t) override {
+    event();
+    ++depth_;
+    keys_.emplace_back();
+    return true;
+  }
+  bool end_object() override {
+    keys_.pop_back();
+    --depth_;
+    return event();
+  }
+  bool key(string_t& key) override {
+    event();
+    if (key.size() > limits_.keyBytes) reject(Failure::KeyLength, "JSON field name too long");
+    if (!keys_.back().insert(key).second)
+      reject(Failure::Duplicate, "duplicate JSON field " + (key.size() <= 64 ? Json(key).dump() : "(long key)"));
+    if (keys_.back().size() > limits_.fields) reject(Failure::Fields, "too many JSON fields");
+    return true;
+  }
+  bool parse_error(std::size_t position, const std::string&, const Json::exception&) override {
+    // The parser's what() may contain invalid UTF-8 from the document.
+    throw Error(Failure::Syntax, "malformed JSON at byte " + std::to_string(position));
+  }
+
+ private:
+  const Limits& limits_;
+  std::vector<std::set<std::string>> keys_;
+  int depth_{};
+  std::size_t events_{};
+
+  [[noreturn]] void reject(Failure reason, const std::string& message) const {
+    throw Error(reason, message + " at event " + std::to_string(events_) + " (byte offset unavailable)");
+  }
+  bool event() {
+    if (++events_ > limits_.events) reject(Failure::Events, std::string("JSON entry limit exceeded") + metadataHint);
+    if (depth_ > limits_.depth) reject(Failure::Nesting, "excessive JSON nesting");
+    return true;
+  }
+};
+
 inline Json parse(std::string_view bytes, const Limits& limits) {
   checkSize(bytes.size(), limits.bytes);
   if (const auto nul = bytes.find('\0'); nul != std::string_view::npos)
     throw Error(Failure::Syntax, "unexpected NUL byte at byte " + std::to_string(nul + 1));
-
-  std::vector<std::set<std::string>> keys;
-  std::size_t events{};
-  const auto reject = [&](Failure reason, const std::string& message) {
-    throw Error(reason, message + " at event " + std::to_string(events) + " (byte offset unavailable)");
-  };
-  const auto check = [&](int depth, Json::parse_event_t event, Json& value) {
-    if (++events > limits.events) reject(Failure::Events, "JSON entry limit exceeded");
-    if (depth < 0 || depth > limits.depth) reject(Failure::Nesting, "excessive JSON nesting");
-    if (event == Json::parse_event_t::object_start) keys.emplace_back();
-    if (event == Json::parse_event_t::object_end) keys.pop_back();
-    if (event == Json::parse_event_t::key) {
-      const auto& key = value.get_ref<const std::string&>();
-      if (key.size() > limits.keyBytes) reject(Failure::KeyLength, "JSON field name too long");
-      if (!keys.back().insert(key).second)
-        reject(Failure::Duplicate, "duplicate JSON field " + (key.size() <= 64 ? value.dump() : "(long key)"));
-      if (keys.back().size() > limits.fields) reject(Failure::Fields, "too many JSON fields");
-    }
-    return true;
-  };
-  try {
-    return Json::parse(bytes, check);
-  } catch (const Json::parse_error& error) {
-    // The parser's what() may contain invalid UTF-8 from the document.
-    throw Error(Failure::Syntax, "malformed JSON at byte " + std::to_string(error.byte));
-  } catch (const Json::exception& error) {
-    throw Error(Failure::Syntax, "malformed JSON (parser error " + std::to_string(error.id) +
-                                ", byte offset unavailable)");
-  }
+  Preflight checks(limits);
+  if (!Json::sax_parse(bytes, &checks)) throw Error(Failure::Syntax, "malformed JSON (byte offset unavailable)");
+  return Json::parse(bytes);
 }
 
 } // namespace container::util::bounded_json

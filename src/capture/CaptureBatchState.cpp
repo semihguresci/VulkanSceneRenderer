@@ -125,7 +125,8 @@ using util::bounded_json::Limits;
 constexpr Limits kManifestLimits{128 * 1024 * 1024, 64, 8 * 1024 * 1024};
 constexpr Limits kProgressLimits{64 * 1024, 64, 4096};
 
-Json readJson(const fs::path& path, const Limits& limits) {
+Json readJson(const fs::path& path, Limits limits) {
+  limits = util::bounded_json::forLaunch(limits);
   requirePlain(path, fs::file_type::regular);
   try {
     auto document = util::bounded_json::parse(util::bounded_json::readFile(path, limits), limits);
@@ -148,9 +149,10 @@ void checkOutput(const Json& value, int depth, std::size_t& remaining, const fs:
 }
 
 std::string encodeJson(const fs::path& path, const Json& document, Limits limits) {
+  limits = util::bounded_json::forLaunch(limits);
   checkOutput(document, limits.depth, limits.events, path);
   auto bytes = document.dump(2) + '\n';
-  if (bytes.size() > limits.bytes) invalidResult("JSON byte limit exceeded in " + util::pathToUtf8(path));
+  if (bytes.size() > limits.bytes) invalidResult("JSON byte limit exceeded in " + util::pathToUtf8(path) + util::metadataHint);
   return bytes;
 }
 

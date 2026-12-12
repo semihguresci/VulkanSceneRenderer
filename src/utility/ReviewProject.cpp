@@ -1618,7 +1618,7 @@ ContentFingerprint FingerprintBytes(std::string_view bytes) {
 Json ReadDocument(const fs::path &path, ContentFingerprint *fingerprint, ProjectLocation location) {
   // JSON events cannot outnumber bytes. Preserve the existing byte, callback
   // depth, decoded key length and per-object field limits.
-  constexpr bounded_json::Limits limits{kMaxProjectBytes, 10, kMaxProjectBytes, 64, 17};
+  const auto limits = bounded_json::forLaunch({kMaxProjectBytes, 10, kMaxProjectBytes, 64, 17});
   try {
     const auto bytes = bounded_json::readFile(path, limits);
     location.start(ReviewProjectValidationStage::Structure);
@@ -1627,8 +1627,7 @@ Json ReadDocument(const fs::path &path, ContentFingerprint *fingerprint, Project
     return root;
   } catch (const bounded_json::Error &error) {
     if (error.reason != bounded_json::Failure::Io) location.start(ReviewProjectValidationStage::Structure);
-    Invalid(pathToUtf8(path) + ": " + (error.reason == bounded_json::Failure::Size
-        ? "the file exceeds the 32 MiB size limit" : error.what()));
+    Invalid(pathToUtf8(path) + ": " + error.what());
   }
 }
 
@@ -1682,7 +1681,8 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
   if (!project.inspectionEvidence.empty())
     root["inspectionEvidence"] = WriteInspectionEvidence(project.inspectionEvidence);
   auto bytes = root.dump(indent) + '\n';
-  if (bytes.size() > kMaxProjectBytes) Invalid("the file exceeds the 32 MiB size limit");
+  if (bytes.size() > kMaxProjectBytes && !trustedMetadata())
+    Invalid(std::string("the file exceeds the default 32 MiB size limit") + metadataHint);
   return bytes;
 }
 

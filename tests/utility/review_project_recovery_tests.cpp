@@ -5,17 +5,32 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
+#include <string>
 
 namespace container::util {
 namespace {
 
 namespace fs = std::filesystem;
 
+constexpr auto kTrustedMetadata = "CONTAINER_TRUSTED_METADATA";
+
+int SetMetadataTrust(const char *value) {
+#ifdef _WIN32
+  return _putenv_s(kTrustedMetadata, value ? value : "");
+#else
+  return value ? setenv(kTrustedMetadata, value, 1) : unsetenv(kTrustedMetadata);
+#endif
+}
+
 class ReviewProjectRecoveryTest : public testing::Test {
 protected:
   void SetUp() override {
+    if (const auto *value = std::getenv(kTrustedMetadata)) previousTrust = value;
+    ASSERT_EQ(SetMetadataTrust(nullptr), 0);
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     directory = fs::temp_directory_path() / ("vsr-r-" + std::to_string(stamp));
     root = directory / "state";
@@ -28,6 +43,7 @@ protected:
   }
 
   void TearDown() override {
+    EXPECT_EQ(SetMetadataTrust(previousTrust ? previousTrust->c_str() : nullptr), 0);
     std::error_code error;
     fs::remove_all(directory, error);
   }
@@ -46,7 +62,50 @@ protected:
 
   fs::path directory, root, manual, model;
   ContentFingerprint manualFingerprint, modelFingerprint;
+  std::optional<std::string> previousTrust;
 };
+
+TEST_F(ReviewProjectRecoveryTest, TrustedLargeViewpointSurvivesSaveReopenAndRecovery) {
+  constexpr std::size_t limit = 32 * 1024 * 1024;
+  auto draft = project(3.0);
+  auto &xml = draft.viewpointXml;
+  xml.reserve(limit + 1024);
+  xml = R"(<VisualizationInfo Guid="aebd2b03-94db-4262-8066-0cad920a2433"><OrthogonalCamera>)"
+        "<CameraViewPoint><X>0</X><Y>0</Y><Z>5</Z></CameraViewPoint>"
+        "<CameraDirection><X>0</X><Y>0</Y><Z>-1</Z></CameraDirection>"
+        "<CameraUpVector><X>0</X><Y>1</Y><Z>0</Z></CameraUpVector>"
+        "<ViewToWorldScale>12</ViewToWorldScale></OrthogonalCamera><Lines>";
+  for (unsigned row = 0; xml.size() <= limit; ++row) {
+    const auto y = std::to_string(row);
+    xml += "<Line><StartPoint><X>0</X><Y>" + y + "</Y><Z>0</Z></StartPoint>"
+           "<EndPoint><X>1</X><Y>" + y + "</Y><Z>0</Z></EndPoint></Line>";
+  }
+  xml += "</Lines></VisualizationInfo>";
+
+  EXPECT_THROW(SaveReviewProject(manual, draft), std::invalid_argument);
+  EXPECT_EQ(FingerprintFileContent(manual), manualFingerprint);
+  ASSERT_EQ(SetMetadataTrust("1"), 0);
+  SaveReviewProject(manual, draft, &manualFingerprint);
+  ASSERT_GT(manualFingerprint.byteSize, limit);
+  EXPECT_EQ(FingerprintFileContent(manual), manualFingerprint);
+  {
+    ContentFingerprint observed;
+    const auto reopened = LoadReviewProject(manual, &observed);
+    EXPECT_EQ(observed, manualFingerprint);
+    EXPECT_TRUE(reopened.viewpointXml == xml);
+    ReviewProjectRecoveryWriter writer(root);
+    writer.checkpoint(reopened, base());
+  }
+  const auto choices = FindReviewProjectRecovery(root);
+  ASSERT_EQ(choices.size(), 1u);
+  EXPECT_EQ(choices.front().base.manualFingerprint, manualFingerprint);
+  const auto recovered = InspectReviewProjectRecovery(root, choices.front());
+  EXPECT_EQ(recovered.manualStatus, ReviewProjectRecoveryManualStatus::Unchanged);
+  EXPECT_TRUE(recovered.project.viewpointXml == xml);
+
+  ASSERT_EQ(SetMetadataTrust(nullptr), 0);
+  EXPECT_THROW((void)LoadReviewProject(manual), std::invalid_argument);
+}
 
 TEST_F(ReviewProjectRecoveryTest, HoldsThreeCompleteCheckpointsAndHidesLiveWriter) {
   ASSERT_TRUE(FindReviewProjectRecovery(root).empty());

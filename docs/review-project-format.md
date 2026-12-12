@@ -131,6 +131,7 @@ cmake --build out/build/cpu-release --target ReviewProjectValidator
 cmake --install out/build/cpu-release --component ProjectTools --prefix out/project-tools
 out/project-tools/bin/ReviewProjectValidator review/design.vsrproject
 out/project-tools/bin/ReviewProjectValidator --inspect-local review/design.vsrproject
+out/project-tools/bin/ReviewProjectValidator --trusted-metadata review/large.vsrproject
 ```
 
 By default the validator reads only the project. It checks structure first
@@ -196,7 +197,10 @@ before and after validation.
 ### Bounds
 
 Limits apply per project unless a smaller scope is indicated. Text limits
-count UTF-8 bytes. The entire serialized document must fit within 32 MiB.
+count UTF-8 bytes. The default serialized document budget is 32 MiB.
+For trusted files, pass `--trusted-metadata` to the editor or validator
+to lift that budget. Use the same option when reopening or recovering
+an oversized project. It applies to every file opened during that launch.
 See [native JSON input limits](bounded-json.md) for parser event counting
 and the separate limits on referenced camera archives.
 

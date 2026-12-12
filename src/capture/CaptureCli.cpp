@@ -1,6 +1,7 @@
 #include "Container/capture/LocalCapture.h"
 #include "Container/utility/Platform.h"
 #include "CaptureDiagnostics.h"
+#include "../utility/MetadataPolicy.h"
 #include "ContainerBuildRevision.h"
 
 #include <charconv>
@@ -31,7 +32,8 @@ void help() {
             << "    [--windowed] [--validation] [--cancel-after COMMITTED_SAMPLES]\n"
             << "ContainerCapture inspect DIRECTORY [--samples] [--api-version N]\n"
             << "ContainerCapture sample DIRECTORY SAMPLE_ID [--api-version N]\n"
-            << "ContainerCapture cancel DIRECTORY [--api-version N]\n";
+            << "ContainerCapture cancel DIRECTORY [--api-version N]\n"
+            << "For trusted input only, append --trusted-metadata to allow large metadata.\n";
 }
 
 [[noreturn]] void usage(const std::string& message) {
@@ -78,6 +80,7 @@ int cli(const std::vector<std::string>& arguments) {
       return arguments[i];
     };
     if (flag == "--api-version") options.version = natural(requireValue(), flag);
+    else if (flag == "--trusted-metadata") container::util::trustedMetadataLaunch = true;
     else if (flag == "--renderer" && (invoking || diagnosing || command == "validate"))
       options.renderer = container::util::pathFromUtf8(requireValue());
     else if (flag == "--windowed" && (invoking || command == "validate")) options.headless = false;

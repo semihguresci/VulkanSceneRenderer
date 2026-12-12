@@ -3,9 +3,11 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -16,6 +18,15 @@ namespace {
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
 constexpr std::size_t kReceiptBytes = 512 * 1024;
+constexpr auto kTrustedMetadata = "CONTAINER_TRUSTED_METADATA";
+
+int setMetadataTrust(const char* value) {
+#ifdef _WIN32
+  return _putenv_s(kTrustedMetadata, value ? value : "");
+#else
+  return value ? setenv(kTrustedMetadata, value, 1) : unsetenv(kTrustedMetadata);
+#endif
+}
 
 void writeFile(const fs::path& path, std::string bytes, std::size_t paddedSize = 0) {
   if (paddedSize) {
@@ -31,6 +42,8 @@ void writeFile(const fs::path& path, std::string bytes, std::size_t paddedSize =
 class CameraSessionIndexTest : public testing::Test {
  protected:
   void SetUp() override {
+    if (const auto* value = std::getenv(kTrustedMetadata)) previousTrust = value;
+    ASSERT_EQ(setMetadataTrust(nullptr), 0);
     const auto serial = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto directory = fs::temp_directory_path() / ("camera-index-" + std::to_string(serial));
     ASSERT_TRUE(fs::create_directory(directory));
@@ -39,6 +52,7 @@ class CameraSessionIndexTest : public testing::Test {
   }
 
   void TearDown() override {
+    EXPECT_EQ(setMetadataTrust(previousTrust ? previousTrust->c_str() : nullptr), 0);
     if (!root.empty()) fs::remove_all(root);
   }
 
@@ -88,6 +102,7 @@ class CameraSessionIndexTest : public testing::Test {
   }
 
   fs::path root;
+  std::optional<std::string> previousTrust;
 };
 
 TEST_F(CameraSessionIndexTest, RejectsNestedDuplicateAndMalformedInputAtTheAffectedFile) {
@@ -110,6 +125,10 @@ TEST_F(CameraSessionIndexTest, ReceiptLimitIncludesExactly512KiB) {
   EXPECT_EQ(reader.committedFiles().size(), 2u);
   writeSegment(track, 1, kReceiptBytes + 1);
   expectRejected("segment-000001.json", "512 KiB");
+  ASSERT_EQ(setMetadataTrust("1"), 0);
+  EXPECT_EQ(CameraSessionReader(root).committedFiles().size(), 2u);
+  writeFile(track / "segment-000001.json", R"({"frames":[{"frameId":1,"frameId":2}]})", kReceiptBytes + 1);
+  expectRejected("segment-000001.json", "duplicate");
 }
 
 TEST_F(CameraSessionIndexTest, AggregateIncludesManifestAndStatusFilesAcrossTracks) {
@@ -124,6 +143,10 @@ TEST_F(CameraSessionIndexTest, AggregateIncludesManifestAndStatusFilesAcrossTrac
   EXPECT_EQ(CameraSessionReader(root).committedFiles().size(), 126u);
   writeFile(second / "track.status.json", "{}", kReceiptBytes / 2 + 1);
   expectRejected("track.status.json", "32 MiB");
+  ASSERT_EQ(setMetadataTrust("1"), 0);
+  EXPECT_EQ(CameraSessionReader(root).committedFiles().size(), 126u);
+  writeFile(second / "track.status.json", "{\"state\":\"\xff\"}", kReceiptBytes / 2 + 1);
+  expectRejected("track.status.json", "malformed");
 }
 
 TEST_F(CameraSessionIndexTest, EventLimitCountsKeysAndContainerBoundariesPerDocument) {

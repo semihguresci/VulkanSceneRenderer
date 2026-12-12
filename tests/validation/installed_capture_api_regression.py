@@ -29,7 +29,7 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 def isolated_environment():
     excluded = {
         "DISPLAY", "WAYLAND_DISPLAY", "MIR_SOCKET", "XAUTHORITY", "XDG_SESSION_TYPE",
-        "CONTAINER_CAPTURE_CLI", "CONTAINER_CAPTURE_RENDERER", "CMAKE_PREFIX_PATH",
+        "CONTAINER_CAPTURE_CLI", "CONTAINER_CAPTURE_RENDERER", "CONTAINER_TRUSTED_METADATA", "CMAKE_PREFIX_PATH",
         "CMAKE_TOOLCHAIN_FILE", "CMAKE_PROJECT_TOP_LEVEL_INCLUDES", "CONTAINERCAPTURE_DIR",
         "CONTAINERCAPTURE_ROOT", "VCPKG_ROOT", "VCPKG_DEFAULT_TRIPLET", "VCPKG_DEFAULT_HOST_TRIPLET",
     }
@@ -158,6 +158,13 @@ def verify_validation(work, clients, renderer, recipe, contents):
             output = work / log
             expect_error(work, log, client, ("run", path, "--output", output, *extra), code, message)
             assert not output.exists(), output
+    large = recipe.parent / "large-recipe.json"
+    large.write_bytes(recipe.read_bytes().ljust(16 * 1024 * 1024 + 1))
+    expect_error(work, "cli-large-recipe-default", clients["cli"], ("validate", large),
+                 "invalid-recipe", "--trusted-metadata")
+    result = invoke(work, "cli-large-recipe-trusted", (*clients["cli"], "validate", large, "--trusted-metadata"))
+    assert json.loads(result.stdout)["recipe"]["sha256"] == fingerprint(large)["sha256"]
+    large.unlink()
     return batch
 
 
@@ -216,6 +223,12 @@ def verify_progress_limits(work, cli, recipe, manifest):
     def snapshot():
         return capture_files(output), {p.name: p.stat().st_mtime_ns for p in output.iterdir()}
 
+    def inspect_ok(name, payload, *flags, env=None):
+        before = snapshot()
+        result = invoke(work, name, (*cli, "inspect", output, *flags), env=env)
+        assert json.loads(result.stdout)["progress"] == json.loads(payload), name
+        assert snapshot() == before, name
+
     # Equal keys in sibling objects are valid. Only the duplicate inside one object must fail.
     siblings = encode([{"id": 1}, {"id": 2}])
     padded = siblings.ljust(64 * 1024)
@@ -226,11 +239,9 @@ def verify_progress_limits(work, cli, recipe, manifest):
         nested = [nested]
     for case, payload in (("bytes", padded), ("events", encode(values)), ("depth", encode(nested))):
         checkpoint_path.write_bytes(payload)
-        before = snapshot()
-        result = invoke(work, f"cli-inspect-limit-{case}", (*cli, "inspect", output))
-        assert json.loads(result.stdout)["progress"] == json.loads(payload), case
-        assert snapshot() == before, case
+        inspect_ok(f"cli-inspect-limit-{case}", payload)
 
+    trusted_env = dict(isolated_environment(), CONTAINER_TRUSTED_METADATA="1")
     invalid = (
         ("bytes", padded + b" "),
         ("events", encode(values + [0])),
@@ -247,6 +258,14 @@ def verify_progress_limits(work, cli, recipe, manifest):
         for command in (("inspect", output), ("resume", recipe, "--output", output)):
             name = f"cli-{command[0]}-invalid-progress-{case}"
             expect_error(work, name, cli, command, "invalid-result", "progress.json")
+            assert snapshot() == before, name
+        if case in ("bytes", "events"):
+            inspect_ok(f"cli-inspect-trusted-{case}", payload, env=trusted_env)
+            if case == "bytes":
+                inspect_ok("cli-inspect-trusted-flag", payload, "--trusted-metadata")
+        else:
+            name = f"cli-inspect-trusted-invalid-{case}"
+            expect_error(work, name, cli, ("inspect", output), "invalid-result", "progress.json", env=trusted_env)
             assert snapshot() == before, name
 
 
