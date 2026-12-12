@@ -367,9 +367,12 @@ void RendererFrontend::processReviewRecoveryUi() {
   display.inspection = state.displayedInspection;
   for (const auto& candidate : state.candidates) {
     const auto& path = candidate.base.manualProjectPath;
+    auto diagnostic = candidate.unavailableReason;
+    if (diagnostic.empty() && candidate.fellBack)
+      diagnostic = "The newest checkpoint was incomplete or damaged. This is the last complete checkpoint.";
     display.candidates.push_back({candidate.id, path.empty() ? "Untitled review" : util::pathToUtf8(path.filename()),
-        util::pathToUtf8(path), TimeLabel(candidate.epochMilliseconds), candidate.fellBack
-            ? "The newest checkpoint was incomplete or damaged. This is the last complete checkpoint." : ""});
+        util::pathToUtf8(path), TimeLabel(candidate.epochMilliseconds), std::move(diagnostic),
+        !candidate.unavailableReason.empty()});
   }
   gui.setReviewRecoveryUiState(std::move(display));
 }
@@ -395,9 +398,11 @@ void RendererFrontend::appendReviewRecoveryTelemetry(nlohmann::json& output) con
   json["checkpointDiagnostic"] = state.checkpointDiagnostic;
   json["browserDiagnostic"] = state.browserDiagnostic;
   auto& rows = json["candidates"] = nlohmann::json::array();
-  for (const auto& candidate : state.candidates)
+  for (const auto& candidate : state.candidates) {
     rows.push_back({{"id", candidate.id}, {"sequence", candidate.sequence},
                     {"base", util::pathToUtf8(candidate.base.manualProjectPath)}, {"fellBack", candidate.fellBack}});
+    if (!candidate.unavailableReason.empty()) rows.back()["unavailableReason"] = candidate.unavailableReason;
+  }
   if (state.displayedInspection)
     json["inspection"] = {{"id", state.displayedInspection->candidateId},
                           {"diagnostic", state.displayedInspection->diagnostic},

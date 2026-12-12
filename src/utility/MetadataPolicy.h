@@ -1,9 +1,12 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdlib>
 #include <string_view>
 
 namespace container::util {
+
+inline constexpr std::size_t kDefaultReviewProjectBytes = 32 * 1024 * 1024;
 
 // Only set during command line processing, before any worker starts. Trust
 // comes from the operator, never from a document, its path or its attachments.

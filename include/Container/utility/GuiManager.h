@@ -589,6 +589,7 @@ struct ReviewRecoveryCandidateRow {
   std::string projectPath;
   std::string timestamp;
   std::string diagnostic;
+  bool unavailable{};
 };
 
 struct ReviewRecoveryInspection {

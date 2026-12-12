@@ -28,6 +28,9 @@ for reads, project saves and batch checkpoint writes. It also removes the
 separate 32 MiB camera index ceiling. Recording still reserves space for
 receipts, respects job quotas and enforces the recorder's segment format.
 The same trusted option is needed to reopen or recover an oversized save.
+If the latest checkpoint exceeds the default limit, Project Recovery keeps
+it in the list and explains how to restart. It leaves the entire session
+intact and disables inspection, recovery and discard for that entry.
 Duplicate keys, malformed input, changed files, nesting, version checks,
 field and record counts, and source identity checks still apply. The
 capture recipe still accepts at most 65,536 source entries. A source
@@ -84,8 +87,8 @@ six-character source IDs and one sample per source, and repeating short
 
 Longer paths or larger dependency lists may exceed the default budget.
 Use trusted mode for known input or split the capture into smaller batches.
-A checkpoint stores one sample
-position, renderer build and diagnostic. A 4,096-character diagnostic with
+A checkpoint stores one sample position, renderer build and diagnostic.
+A 4,096-character diagnostic with
 six-byte escapes, a long sample ID and a typical three-field build record
 took about 25 KiB and 30 events. The checkpoint limit leaves room for
 additional metadata without allowing arbitrary growth.
