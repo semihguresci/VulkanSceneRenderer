@@ -114,6 +114,10 @@ def prepare(initial, upgrade, output):
         validation.mkdir(parents=True)
         for name in VALIDATION_FILES:
             shutil.copyfile(Path(__file__).with_name(name), validation / name)
+        # The offline verifier imports this via display_capture_test_support before extracting either release.
+        tools = bundle / "tools"
+        tools.mkdir()
+        shutil.copyfile(Path(__file__).resolve().parents[2] / "tools/vulkan_diagnostics.py", tools / "vulkan_diagnostics.py")
         (bundle / "README.md").write_text(qualification_guide(descriptors, manifests), encoding="utf-8")
         # Check that the copied validation entry point imports with no site packages or checkout.
         command = [sys.executable, "-B", "-E", "-S", str(validation / VALIDATION_FILES[0]), "--help"]
