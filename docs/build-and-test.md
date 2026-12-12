@@ -22,6 +22,27 @@ See
 [temporal contracts and capture controls](temporal-rendering.md) and
 [measured validation](taa-validation.md).
 
+## Public library version
+
+`<Container/ContainerCore.h>` defines `container::kLibraryVersion` as the
+authoritative product version. `ContainerCore::version()` returns that value
+at compile time or runtime. The Vulkan application and engine defaults use
+the same major, minor and patch numbers.
+
+The local capture protocol uses its own `protocolVersion` (v1). Each
+`.vsrproject` file carries a schema version for persistence compatibility.
+The Git revision in build metadata identifies the source checkout used for
+a particular binary. These identifiers evolve independently.
+
+The standalone C++23 consumer checks both forms of access. Build the
+`container_version_consumer` target and run `ctest -R '^container_version_consumer$'`,
+or run it directly from the source root with only a C++ compiler installed.
+
+```sh
+c++ -std=c++23 -I include tests/core/version_consumer.cpp -o version_consumer
+./version_consumer
+```
+
 ## Requirements
 
 - CMake 3.23 or newer.
