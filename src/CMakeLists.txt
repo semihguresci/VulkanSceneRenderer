@@ -1,3 +1,11 @@
+if(NOT CONTAINER_CPU_ONLY)
+    include(VulkanContext.cmake)
+endif()
+if(CONTAINER_VULKAN_CONTEXT_ONLY)
+    add_subdirectory(utility)
+    return()
+endif()
+
 add_library(VulkanSceneRenderer_fingerprint
     utility/ContentFingerprint.cpp utility/DerivedAssetCache.cpp
     utility/PersistentPipelineCache.cpp)
@@ -129,35 +137,6 @@ target_compile_features(VulkanSceneRenderer_light_edit_support PUBLIC cxx_std_23
 target_include_directories(VulkanSceneRenderer_light_edit_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 target_link_libraries(VulkanSceneRenderer_light_edit_support PUBLIC Dep_Math Dep_VulkanCore)
 
-add_library(VulkanSceneRenderer_fsr renderer/temporal/FsrUpscaler.cpp)
-target_compile_features(VulkanSceneRenderer_fsr PUBLIC cxx_std_23)
-target_include_directories(VulkanSceneRenderer_fsr PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-target_link_libraries(VulkanSceneRenderer_fsr PUBLIC Dep_VulkanCore)
-if(CONTAINER_FSR_AVAILABLE)
-    target_include_directories(VulkanSceneRenderer_fsr SYSTEM PRIVATE "${CONTAINER_FSR_INCLUDE_DIR}")
-    target_compile_definitions(VulkanSceneRenderer_fsr PRIVATE CONTAINER_HAS_FSR_UPSCALER=1)
-endif()
-
-add_library(VulkanSceneRenderer_dlss
-    renderer/temporal/DlssNgx.cpp
-    renderer/temporal/DlssUpscaler.cpp
-    renderer/pathtracing/ReferenceDlssReconstructor.cpp)
-target_compile_features(VulkanSceneRenderer_dlss PUBLIC cxx_std_23)
-target_include_directories(VulkanSceneRenderer_dlss PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-target_link_libraries(VulkanSceneRenderer_dlss PUBLIC Dep_VulkanCore)
-if(CONTAINER_DLSS_AVAILABLE OR CONTAINER_DLSS_RR_AVAILABLE)
-    target_include_directories(VulkanSceneRenderer_dlss SYSTEM PRIVATE "${CONTAINER_DLSS_INCLUDE_DIR}")
-    target_compile_definitions(VulkanSceneRenderer_dlss PRIVATE CONTAINER_HAS_DLSS_SDK=1)
-    target_link_libraries(VulkanSceneRenderer_dlss PRIVATE advapi32 user32
-        optimized "${CONTAINER_DLSS_LIBRARY}" debug "${CONTAINER_DLSS_DEBUG_LIBRARY}")
-endif()
-if(CONTAINER_DLSS_AVAILABLE)
-    target_compile_definitions(VulkanSceneRenderer_dlss PRIVATE CONTAINER_HAS_DLSS_UPSCALER=1)
-endif()
-if(CONTAINER_DLSS_RR_AVAILABLE)
-    target_compile_definitions(VulkanSceneRenderer_dlss PRIVATE CONTAINER_HAS_DLSS_RAY_RECONSTRUCTION=1)
-endif()
-
 # Renderer subsystem
 add_library(VulkanSceneRenderer_renderer
     asl/PoseReplayScene.cpp
@@ -235,19 +214,15 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererMcpMeasurement.cpp
     renderer/core/RenderPassScopeRecorder.cpp
     renderer/core/RenderTechnique.cpp
-    renderer/core/ScreenshotCaptureRecorder.cpp
     renderer/core/SceneDataCapture.cpp
     renderer/core/SensorCameraDataset.cpp
     renderer/core/BopSilhouette.cpp
     renderer/core/BopModelGeometry.cpp
     renderer/core/RendererFrontendSceneData.cpp
 
-    renderer/resources/CommandBufferManager.cpp
     renderer/resources/FrameResourceManager.cpp
     renderer/resources/FrameResourceRegistry.cpp
 
-    renderer/platform/VulkanContext.cpp
-    renderer/platform/VulkanContextInitializer.cpp
     renderer/platform/WindowInputBridge.cpp
 
     renderer/pipeline/GraphicsPipelineBuilder.cpp
@@ -441,7 +416,7 @@ target_link_libraries(VulkanSceneRenderer_renderer PUBLIC
     Dep_Math
     Dep_SceneIO
     VulkanSceneRenderer_log
-    VulkanSceneRenderer_vulkan_device
+    VulkanSceneRenderer_vulkan_context
     VulkanSceneRenderer_gpu_resource
     VulkanSceneRenderer_window
     VulkanSceneRenderer_scene

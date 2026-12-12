@@ -5,13 +5,13 @@
   ],
   "default-features": [
     "desktop",
+    "vulkan-context",
     "tests"
   ],
   "features": {
     "desktop": {
       "description": "Renderer, importers, editor and desktop tools",
       "dependencies": [
-        "fmt",
         "tinyxml2",
         "earcut-hpp",
         "manifold",
@@ -23,7 +23,6 @@
             "vulkan-binding"
           ]
         },
-        "vulkan-memory-allocator",
         "shader-slang",
         {
           "name": "tinygltf",
@@ -41,10 +40,17 @@
         },
         "stb",
         "mikktspace",
-        "spdlog",
         "entt",
         "materialx",
         "zstd"
+      ]
+    },
+    "vulkan-context": {
+      "description": "Vulkan device, command submission and offscreen capture",
+      "dependencies": [
+        "fmt",
+        "spdlog",
+        "vulkan-memory-allocator"
       ]
     },
     "tests": {

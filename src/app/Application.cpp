@@ -21,7 +21,7 @@
 #include "Container/renderer/core/RendererFrontend.h"
 #include "Container/renderer/core/SceneDataCapture.h"
 #include "Container/renderer/platform/VulkanContext.h"
-#include "Container/renderer/platform/VulkanContextInitializer.h"
+#include "Container/app/VulkanContextOptions.h"
 #include "Container/renderer/platform/WindowInputBridge.h"
 #include "Container/renderer/resources/CommandBufferManager.h"
 
@@ -129,12 +129,12 @@ void Application::initWindow() {
 }
 
 void Application::initVulkan() {
-  const container::renderer::VulkanContextInitializer ctxInit{config_};
+  const container::renderer::VulkanContextInitializer ctxInit{makeVulkanContextOptions(config_)};
   auto* nativeWindow = window_ ? window_->getNativeWindow() : nullptr;
   const auto windowExtensions = windowManager_ ? windowManager_->getRequiredInstanceExtensions()
                                                 : std::vector<const char*>{};
   vulkanContext_ = std::make_unique<container::renderer::VulkanContext>(
-      ctxInit.initialize(windowExtensions, nativeWindow),
+      ctxInit.initialize(windowExtensions, window_.get()),
       config_.enableValidationLayers);
 
   auto& ctx = vulkanContext_->result();
@@ -185,7 +185,7 @@ void Application::initVulkan() {
         VkExtent2D{config_.windowWidth, config_.windowHeight}, config_.maxFramesInFlight);
   } else {
     swapChainManager_ = std::make_unique<container::gpu::SwapChainManager>(
-        nativeWindow, ctx.deviceWrapper->physicalDevice(), ctx.deviceWrapper->device(), ctx.surface,
+        window_.get(), ctx.deviceWrapper->physicalDevice(), ctx.deviceWrapper->device(), ctx.surface,
         ctx.deviceWrapper->queueFamilyIndices(), ctx.deviceWrapper->swapchainMaintenance1Enabled(),
         config_.maxFramesInFlight);
   }

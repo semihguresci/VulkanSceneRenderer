@@ -5287,7 +5287,7 @@ void GuiManager::drawReviewRecoveryCenter(const GuiPanelBounds &workArea) {
         if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + nextWidth <= contentRight)
           ImGui::SameLine();
       };
-      ImGui::BeginDisabled(busy);
+      ImGui::BeginDisabled(busy || selection->unavailable);
       if (ImGui::Button("Inspect checkpoint"))
         reviewRecoveryRequest_ = ReviewRecoveryRequest{ReviewRecoveryCommand::Inspect, selection->id};
       sameLineIfFits("Recover checkpoint");
@@ -5325,7 +5325,7 @@ void GuiManager::drawReviewRecoveryCenter(const GuiPanelBounds &workArea) {
           ImGui::TextWrapped("This recovery session is no longer available.");
         }
         const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
-        ImGui::BeginDisabled(busy || target == state.candidates.end());
+        ImGui::BeginDisabled(busy || target == state.candidates.end() || target->unavailable);
         const bool confirm = ImGui::Button("Discard checkpoints");
         ImGui::EndDisabled();
         const auto &style = ImGui::GetStyle();

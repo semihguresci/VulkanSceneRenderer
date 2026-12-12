@@ -22,14 +22,13 @@ import hashlib
 import io
 import json
 import math
-import os
 from pathlib import Path
-import re
 import subprocess
 
 import numpy as np
 from PIL import Image
 
+from display_capture_test_support import capture_environment, require_validation, validation_log_error
 from gltf_accessor_runtime_regression import Asset, load_asset, mesh, require
 from gltf_tangent_uv_runtime_regression import finite_json
 from gltf_texture_formats_runtime_regression import verify_manifest
@@ -56,15 +55,11 @@ POINTER_VALUES = {
 
 
 def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def validation_log_error(text):
-    # Synchronization and undefined-storage-image diagnostics can omit both
-    # the VUID and the legacy "Validation Error" prefix.
-    return bool(re.search(r'VUID-|SYNC-HAZARD|Validation Error|\bhazard detected\b|'
-        r'Undefined-Value-StorageImage-FormatMismatch-ImageView|undefined values to the whole image|'
-        r'\b(?:READ|WRITE)_AFTER_(?:READ|WRITE)\b[^\r\n]*\bhazard\b', text, re.I))
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        while block := stream.read(64 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def extension_material(*, anisotropy=None, diffuse=None, color=COLOR,
@@ -880,11 +875,10 @@ def launch(renderer, output, planned, fixtures, technique, captures, timeout, *,
         command += ['--save-scene', str(destination)]
     with log.open('w', encoding='utf-8') as stream:
         process = subprocess.run(command, cwd=renderer.parent, stdout=stream, stderr=subprocess.STDOUT,
-            timeout=timeout, env=dict(os.environ, VK_LAYER_SETTINGS_PATH=str(output)),
+            timeout=timeout, env=capture_environment(output),
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    text = log.read_text(encoding='utf-8', errors='replace')
     require(process.returncode == 0, f'Native capture failed ({process.returncode}): {log}')
-    require(not validation_log_error(text), f'Vulkan validation failed: {log}')
+    require_validation(log)
     require(image_path.is_file() and telemetry.is_file(), 'Missing fresh PNG/telemetry: '+str(log))
     state = json.loads(telemetry.read_text(encoding='utf-8'))
     require(finite_json(state) and state['technique'] == technique, 'Invalid/wrong-technique telemetry')

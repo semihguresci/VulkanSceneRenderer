@@ -5,13 +5,17 @@ import importlib.util
 import io
 import json
 import math
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
+
+from vulkan_validation_cases import BENIGN, DEVICE, INSTANCE, INVALID, LAYERS
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,8 +24,11 @@ render_queue = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = render_queue
 SPEC.loader.exec_module(render_queue)
 
+ACTIVE_LAYERS = LAYERS.encode()
+
 FAKE_RENDERER = r'''
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -36,6 +43,12 @@ width, height = (int(flag(option)) for option in ("--width", "--height"))
 technique = flag("--render-technique")
 png = target.suffix.lower() == ".png"
 target.write_bytes((b"\x89PNG\r\n\x1a\n" if png else b"\x76\x2f\x31\x01") + b"fake-render")
+if "--validation" in sys.argv:
+    debug_flags = os.environ.get("VK_LOADER_DEBUG", "").lower().split(",")
+    if "layer" not in debug_flags and "all" not in debug_flags:
+        sys.exit("missing loader diagnostics")
+    sys.stdout.buffer.write(Path(flag("--test-log")).read_bytes())
+    sys.stdout.buffer.flush()
 if "--wait-for-cancel-in-test" in sys.argv:
     time.sleep(30)
 if "--fail-in-test" in sys.argv:
@@ -88,6 +101,7 @@ class RenderQueueTests(unittest.TestCase):
         self.calls = []
         self.child_images = []
         self.fail_calls = set()
+        self.validation_logs = {}
         self.wrong_size_calls = set()
         self.invalid_shape_calls = set()
         self.concurrent_images = {}
@@ -116,6 +130,10 @@ class RenderQueueTests(unittest.TestCase):
         target = Path(argv[argv.index("--screenshot") + 1])
         self.child_images.append(Path(kwargs.get("cwd") or Path.cwd()) / target)
         extra = []
+        if "--validation" in argv:
+            log = self.root / f"validation-{len(self.calls)}.bin"
+            log.write_bytes(self.validation_logs.get(len(self.calls), ACTIVE_LAYERS))
+            extra.extend(("--test-log", str(log)))
         if len(self.calls) in self.fail_calls:
             extra.append("--fail-in-test")
         if len(self.calls) in self.wrong_size_calls:
@@ -258,6 +276,67 @@ class RenderQueueTests(unittest.TestCase):
         self.assert_published("later.png", "deferred-raster")
         self.assertIn("Partial turntable", messages)
         self.assertIn("Later still", messages)
+
+    def test_validation_rejects_successful_child_and_keeps_raw_evidence(self):
+        diagnostic = b"Undefined-Value-StorageImage-FormatMismatch-ImageView"
+        # Split the identifier across a 64 KiB read and keep it outside the error tail.
+        bad_log = ACTIVE_LAYERS + b"\xff" * (65536 - len(ACTIVE_LAYERS) - 5) + diagnostic + b"\r\n" + b"x" * 8192
+        self.validation_logs = {1: bad_log}
+        self.write_queue(self.still("Rejected", "bad.png"), self.still("Next", "ok.png"))
+
+        with mock.patch.dict(os.environ, {"VK_LOADER_DEBUG": "warn"}):
+            code, messages = self.invoke("run", "--validation", "--renderer", self.executable, self.plan)
+
+        self.assertEqual(code, 1, messages)
+        self.assertIn("undefined-storage-image", messages)
+        self.assertIn(diagnostic.decode(), messages)
+        self.assertIn("line 3", messages)
+        self.assert_unpublished("bad.png")
+        self.assert_published("ok.png", "deferred-raster")
+        (retained,) = self.root.glob("render-validation-*/renderer.log")
+        self.assertIn(str(retained), messages)
+        self.assertEqual(retained.read_bytes(), bad_log)
+        self.assertFalse(any(self.root.glob(".render-queue-*")))
+
+    def test_validation_corpus_before_publication(self):
+        controls = [*INVALID, "\r\n".join(BENIGN)]
+        self.validation_logs = {i: (LAYERS + text).encode() for i, text in enumerate(controls, 1)}
+        self.write_queue(*(self.still(f"Frame {n}", f"frame{n}.png") for n in self.validation_logs))
+        code, messages = self.invoke("run", "--validation", "--renderer", self.executable, self.plan)
+        self.assertEqual(code, 1, messages)
+        for n, category in enumerate(INVALID.values(), 1):
+            self.assertIn(f"{category} at line 3, byte ", messages)
+            self.assert_unpublished(f"frame{n}.png")
+        self.assert_published(f"frame{len(controls)}.png", "deferred-raster")
+
+    def test_validation_requires_both_layers_and_successful_exit(self):
+        self.validation_logs = {1: INSTANCE.encode(), 2: DEVICE.encode(), 3: b"Renderer initialized\n", 4: b""}
+        self.fail_calls = {4, 5}
+        self.write_queue(*(self.still(f"Frame {n}", f"frame{n}.png") for n in range(1, 7)))
+
+        code, messages = self.invoke("run", "--validation", "--renderer", self.executable, self.plan)
+
+        self.assertEqual(code, 1, messages)
+        self.assertEqual(messages.count("Vulkan validation unavailable"), 4, messages)
+        self.assertEqual(messages.count("renderer exited with status 19"), 2, messages)
+        for n in range(1, 6):
+            self.assert_unpublished(f"frame{n}.png")
+        self.assert_published("frame6.png", "deferred-raster")
+        self.assertEqual(len(list(self.root.glob("render-validation-*/renderer.log"))), 5)
+
+    def test_relocated_cli_loads_sibling_helper_in_isolated_python(self):
+        relocated = self.root / "installed tools"
+        relocated.mkdir()
+        for filename in ("render_queue.py", "vulkan_diagnostics.py"):
+            shutil.copyfile(ROOT / "tools" / filename, relocated / filename)
+        self.write_queue(self.still("Portable queue", "portable.png"))
+
+        result = subprocess.run([self.executable, "-I", "-S", str(relocated / "render_queue.py"),
+                                 "validate", str(self.plan)], cwd=self.root, capture_output=True, text=True,
+                                timeout=15)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Validated 1 jobs", result.stdout)
 
     def test_path_sample_count_sets_the_number_of_capture_frames(self):
         job = self.still("Path-traced still", "reference.exr", "path-tracing")

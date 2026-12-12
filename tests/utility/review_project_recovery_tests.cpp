@@ -88,23 +88,36 @@ TEST_F(ReviewProjectRecoveryTest, TrustedLargeViewpointSurvivesSaveReopenAndReco
   SaveReviewProject(manual, draft, &manualFingerprint);
   ASSERT_GT(manualFingerprint.byteSize, limit);
   EXPECT_EQ(FingerprintFileContent(manual), manualFingerprint);
+  ReviewProjectRecoveryCandidate older, latest;
   {
     ContentFingerprint observed;
     const auto reopened = LoadReviewProject(manual, &observed);
     EXPECT_EQ(observed, manualFingerprint);
     EXPECT_TRUE(reopened.viewpointXml == xml);
     ReviewProjectRecoveryWriter writer(root);
-    writer.checkpoint(reopened, base());
+    older = writer.checkpoint(project(2.0), base());
+    latest = writer.checkpoint(reopened, base());
   }
+  // A normal launch must not recover an older version and retire the larger one.
+  ASSERT_EQ(SetMetadataTrust(nullptr), 0);
+  EXPECT_THROW((void)LoadReviewProject(manual), std::invalid_argument);
+  const auto blocked = FindReviewProjectRecovery(root);
+  ASSERT_EQ(blocked.size(), 1u);
+  EXPECT_EQ(blocked.front().sequence, latest.sequence);
+  EXPECT_FALSE(blocked.front().fellBack);
+  EXPECT_NE(blocked.front().unavailableReason.find("--trusted-metadata"), std::string::npos);
+  EXPECT_THROW((void)InspectReviewProjectRecovery(root, blocked.front()), std::runtime_error);
+  EXPECT_THROW(DiscardReviewProjectRecovery(root, blocked.front()), std::runtime_error);
+  EXPECT_THROW(DiscardReviewProjectRecovery(root, older), std::runtime_error);
+
+  ASSERT_EQ(SetMetadataTrust("1"), 0);
   const auto choices = FindReviewProjectRecovery(root);
   ASSERT_EQ(choices.size(), 1u);
+  EXPECT_EQ(choices.front(), latest);
   EXPECT_EQ(choices.front().base.manualFingerprint, manualFingerprint);
   const auto recovered = InspectReviewProjectRecovery(root, choices.front());
   EXPECT_EQ(recovered.manualStatus, ReviewProjectRecoveryManualStatus::Unchanged);
   EXPECT_TRUE(recovered.project.viewpointXml == xml);
-
-  ASSERT_EQ(SetMetadataTrust(nullptr), 0);
-  EXPECT_THROW((void)LoadReviewProject(manual), std::invalid_argument);
 }
 
 TEST_F(ReviewProjectRecoveryTest, HoldsThreeCompleteCheckpointsAndHidesLiveWriter) {

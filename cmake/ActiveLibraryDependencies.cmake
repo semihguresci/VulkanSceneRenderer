@@ -4,13 +4,6 @@ include_guard(GLOBAL)
 # authentic notice; an older vcpkg cache is never used as a notice substitute.
 find_package(fmt 12.2.0 EXACT CONFIG REQUIRED)
 find_package(spdlog 1.17.0 EXACT CONFIG REQUIRED)
-find_package(glfw3 3.5.1 EXACT CONFIG REQUIRED)
-find_package(imgui 1.93.0 EXACT CONFIG REQUIRED)
-include("${CMAKE_CURRENT_LIST_DIR}/ImGuiHeaders.cmake")
-find_package(MaterialX 1.39.5 EXACT CONFIG REQUIRED)
-find_package(miniz 3.1.2 EXACT CONFIG REQUIRED)
-find_path(STB_INCLUDE_DIRS stb_image.h PATH_SUFFIXES include REQUIRED)
-
 set(_active_index "{\"libraries\":[]}")
 set(_active_notice_directory "${CMAKE_BINARY_DIR}/third_party_licenses")
 file(MAKE_DIRECTORY "${_active_notice_directory}")
@@ -53,6 +46,17 @@ endfunction()
 
 _container_stage_active_notice(fmt 12.2.0 "${fmt_DIR}" a65fcc5a1095fc33cc37e4fff69366e49d7e92f613558a2b95ed1b70e33758b4)
 _container_stage_active_notice(spdlog 1.17.0 "${spdlog_DIR}" d678c20826e1392578508e1c78649a1e3c31bda05ef4388d967dbd654461b140)
+if(CONTAINER_VULKAN_CONTEXT_ONLY)
+    return()
+endif()
+
+find_package(glfw3 3.5.1 EXACT CONFIG REQUIRED)
+find_package(imgui 1.93.0 EXACT CONFIG REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/ImGuiHeaders.cmake")
+find_package(MaterialX 1.39.5 EXACT CONFIG REQUIRED)
+find_package(miniz 3.1.2 EXACT CONFIG REQUIRED)
+find_path(STB_INCLUDE_DIRS stb_image.h PATH_SUFFIXES include REQUIRED)
+
 _container_stage_active_notice(glfw3 3.5.1 "${glfw3_DIR}" 149704059b5d0bf551637e50042dd4de9c2cae921021f6636298911e3a5f9462)
 _container_stage_active_notice(imgui 1.93.0 "${imgui_DIR}" 173506a2d6f7fb67990d257fb2507f188690eca39060c39469ae7bef43aae2a3
     "${CMAKE_CURRENT_LIST_DIR}/notices/ImGui-1.93.0-embedded-fonts-MIT.txt")

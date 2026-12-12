@@ -2,6 +2,7 @@
 
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/Platform.h"
+#include "MetadataPolicy.h"
 
 #include <nlohmann/json.hpp>
 
@@ -246,16 +247,22 @@ std::optional<Checkpoint> ReadCheckpoint(const fs::path &stream, std::string_vie
 
     const auto payload = CheckpointPath(stream, sequence, ".vsrproject");
     const auto expected = ReadFingerprint(wire.at("payloadFingerprint"));
-    // LoadReviewProject applies the same size policy as a manual open before
-    // allocating the payload. A second cap here would hide trusted checkpoints.
     if (!IsDirectEntry(payload, fs::file_type::regular)) return std::nullopt;
     std::error_code error;
     if (fs::file_size(payload, error) != expected.byteSize || error) return std::nullopt;
+    ReviewProjectRecoveryCandidate candidate{std::string(id), sequence, wire.at("epochMilliseconds").get<int64_t>(),
+                                             std::move(base)};
+    // Falling back on a size rejection would let recovery of the older copy
+    // retire the whole stream, including the newer, unverified payload.
+    if (expected.byteSize > kDefaultReviewProjectBytes && !trustedMetadata()) {
+      candidate.unavailableReason =
+          "This checkpoint exceeds the default size limit. Restart with --trusted-metadata only if you trust this project.";
+      return Checkpoint{std::move(candidate), {}};
+    }
     ContentFingerprint observed;
     auto project = LoadReviewProject(payload, &observed);
     if (observed != expected) return std::nullopt;
-    return Checkpoint{{std::string(id), sequence, wire.at("epochMilliseconds").get<int64_t>(), std::move(base)},
-                      std::move(project)};
+    return Checkpoint{std::move(candidate), std::move(project)};
   } catch (const std::exception &) {
     return std::nullopt;
   }
@@ -317,9 +324,12 @@ fs::path CandidateStream(const fs::path &root, const ReviewProjectRecoveryCandid
 
 Checkpoint ReadInactiveCandidate(const fs::path &stream, const ReviewProjectRecoveryCandidate &candidate) {
   if (Retired(stream)) RecoveryError("checkpoint was discarded");
-  auto checkpoint = ReadCheckpoint(stream, candidate.id, candidate.sequence);
-  if (!checkpoint || checkpoint->candidate.base != candidate.base ||
-      checkpoint->candidate.epochMilliseconds != candidate.epochMilliseconds)
+  // Recheck the latest generation under the lease, even for an older selection.
+  auto checkpoint = NewestCheckpoint(stream, candidate.id);
+  if (checkpoint && !checkpoint->candidate.unavailableReason.empty())
+    RecoveryError(checkpoint->candidate.unavailableReason);
+  if (!checkpoint || checkpoint->candidate.sequence != candidate.sequence ||
+      checkpoint->candidate.base != candidate.base || checkpoint->candidate.epochMilliseconds != candidate.epochMilliseconds)
     RecoveryError("checkpoint changed or is damaged. Refresh the recovery list");
   return std::move(*checkpoint);
 }
@@ -391,7 +401,11 @@ ReviewProjectRecoveryCandidate ReviewProjectRecoveryWriter::checkpoint(const Rev
     // Retain the older checkpoint if neither newer generation survived.
     // A blocked prune defers publication, keeping the stream bounded.
     const bool newerComplete = std::any_of(std::next(state.published.begin()), state.published.end(),
-        [&](uint64_t sequence) { return ReadCheckpoint(state.stream, state.id, sequence).has_value(); });
+        [&](uint64_t sequence) {
+          const auto later = ReadCheckpoint(state.stream, state.id, sequence);
+          if (later && !later->candidate.unavailableReason.empty()) RecoveryError(later->candidate.unavailableReason);
+          return later.has_value();
+        });
     const auto expired = newerComplete ? state.published.begin() : std::prev(state.published.end());
     if (!RemoveEntry(CheckpointPath(state.stream, *expired, ".vsrproject")) ||
         !RemoveEntry(CheckpointPath(state.stream, *expired, ".json")))

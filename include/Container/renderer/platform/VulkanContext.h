@@ -1,6 +1,5 @@
 #pragma once
 
-#include "Container/app/AppConfig.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
 
 namespace container::renderer {

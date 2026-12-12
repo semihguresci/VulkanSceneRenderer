@@ -9,21 +9,24 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import signal
 import subprocess
 import sys
 import tempfile
 
+if __package__:
+    from .vulkan_diagnostics import validation_environment, validation_failure
+else:
+    # File-based imports and isolated Python launches can omit the script directory.
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from vulkan_diagnostics import validation_environment, validation_failure
+
 
 RENDERERS = ("forward-raster", "deferred-raster", "path-tracing")
 IMAGE_SIGNATURES = {".png": b"\x89PNG\r\n\x1a\n", ".exr": b"\x76\x2f\x31\x01"}
 VIDEO_SUFFIXES = {"h264Mp4": ".mp4", "ffv1Matroska": ".mkv"}
-VALIDATION_ERROR = re.compile(
-    rb"VUID-|SYNC-HAZARD|Validation Error|\bhazard detected\b|"
-    rb"\b(?:READ|WRITE)_AFTER_(?:READ|WRITE)\b[^\r\n]*\bhazard\b",
-    re.IGNORECASE,
-)
 
 
 def renderer_process_options():
@@ -31,20 +34,6 @@ def renderer_process_options():
     if os.name == "nt":
         return {"stdin": subprocess.DEVNULL, "creationflags": subprocess.CREATE_NO_WINDOW}
     return {"stdin": subprocess.DEVNULL, "start_new_session": True}
-
-
-def validation_failure(log):
-    """Return a Vulkan error from a log without buffering the full file."""
-    with log.open("rb") as records:
-        overlap = b""
-        while chunk := records.readline(64 * 1024):
-            message = overlap + chunk
-            match = VALIDATION_ERROR.search(message)
-            if match:
-                start = max(0, match.start() - 128)
-                return message[start:match.start() + 1024].decode("utf-8", "replace").strip()
-            overlap = b"" if chunk.endswith(b"\n") else message[-1024:]
-    return None
 
 
 def unique_fields(pairs):
@@ -359,12 +348,13 @@ def verify_capture(image, job):
             raise ValueError("reference capture did not use the requested settings and clean sample count")
 
 
-def run_renderer(renderer, command, log, check_cancel):
+def run_renderer(renderer, command, log, check_cancel, *, validation=False):
     check_cancel()
     # Keep terminal Ctrl+C in the queue so it can terminate and reap its child.
     with log.open("wb") as stream:
         child = subprocess.Popen(command, cwd=renderer.parent, stdout=stream,
-                                 stderr=subprocess.STDOUT, **renderer_process_options())
+                                 stderr=subprocess.STDOUT, env=validation_environment() if validation else None,
+                                 **renderer_process_options())
         try:
             while True:
                 check_cancel()
@@ -400,16 +390,28 @@ def run_capture(renderer, job, frame, staged, validation, check_cancel):
     if staged.suffix.lower() == ".png":
         command.append("--screenshot-viewport")
     log = staged.parent / "renderer.log"
-    status = run_renderer(renderer, command, log, check_cancel)
+    status = run_renderer(renderer, command, log, check_cancel, validation=validation)
     try:
+        failures = []
         if status:
-            raise ValueError(f"renderer exited with status {status}")
+            failures.append(f"renderer exited with status {status}")
         if validation:
-            if message := validation_failure(log):
-                raise ValueError(message)
+            if message := validation_failure(log, require_layers=True):
+                failures.append(message)
+        if failures:
+            raise ValueError("\n".join(failures))
         verify_capture(staged, job)
     except (OSError, ValueError) as error:
-        raise renderer_error(log, error) from error
+        failure = renderer_error(log, error)
+        if validation:
+            # Preserve the original bytes before the private frame staging directory is removed.
+            try:
+                directory = Path(tempfile.mkdtemp(prefix="render-validation-", dir=job.output.parent))
+                retained = log.rename(directory / log.name)
+            except OSError as reason:
+                raise ValueError(f"{failure}\nCould not retain renderer log: {reason}") from error
+            raise ValueError(f"{failure}\nRenderer log: {retained}") from error
+        raise failure from error
 
 
 def export_job_video(renderer, job, temporary, check_cancel):
