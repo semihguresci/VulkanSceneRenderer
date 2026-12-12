@@ -412,8 +412,12 @@ python tools/run_sensor_capture_batch.py run out/recipe/capture.json `
 `run` and `resume` print JSON progress records as each sample starts and
 commits. Use `inspect` from a second terminal for the latest saved status.
 Add `--samples` to include the state, split, frame directory and log path
-for each sample. Add `--validation` to a capture command to enable Vulkan
-validation and check the renderer log for errors.
+for each sample. Add `--validation` to a single or batch capture to require
+Khronos validation on the Vulkan instance and device. An error or missing
+layer activation stops publication of the affected sample. A single capture
+replays the renderer output when the process exits and prints the path to
+the retained temporary log on failure. The batch records the failed sample's
+log path in `progress.json`.
 
 ```powershell
 python tools/run_sensor_capture_batch.py inspect out/assembly-batch --samples

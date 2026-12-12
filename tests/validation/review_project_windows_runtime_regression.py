@@ -12,6 +12,7 @@ import shutil
 import subprocess
 from xml.etree import ElementTree
 
+from display_capture_test_support import capture_environment, require_validation as verify_validation
 from keyboard_review_windows_runtime_regression import (
     Editor as KeyboardEditor, compile_copy, replace_once, split_windows_tool,
 )
@@ -318,12 +319,6 @@ def verify_serialized_view(project):
     return ElementTree.canonicalize(native, strip_text=True)
 
 
-def verify_validation(log):
-    messages = log.read_bytes().decode('utf-8', errors='replace')
-    assert 'Inserted device layer "VK_LAYER_KHRONOS_validation"' in messages, log
-    assert not re.search(r'VUID-|SYNC-HAZARD|Validation Error|\bhazard detected\b', messages, re.I), log
-
-
 def release_capture(exe, work, environment, options, project, resaved):
     image = work / 'reopened-review.png'
     log = work / 'reopened-review.log'
@@ -332,15 +327,16 @@ def release_capture(exe, work, environment, options, project, resaved):
                                  '--save-review-project', str(resaved), '--warmup-frames', '3',
                                  '--capture-frame', '4', '--screenshot', str(image)], cwd=work,
                                 env=environment, stdout=stream, stderr=subprocess.STDOUT, timeout=180)
-    assert result.returncode == 0 and image.is_file(), log
+    if result.returncode:
+        raise RuntimeError(f'Review capture exited with status {result.returncode}, see {log}')
     verify_validation(log)
+    assert image.is_file(), log
     return manifest(image.with_suffix('.telemetry.json'))
 
 
 def exercise(probe, production, work):
     (work / 'vk_layer_settings.txt').write_text('khronos_validation.validate_sync = true\n', encoding='ascii')
-    environment = {**os.environ, 'VK_LAYER_SETTINGS_PATH': str(work), 'VK_LOADER_DEBUG': 'layer',
-                   'VK_LOADER_LAYERS_DISABLE': '~implicit~'}
+    environment = {**capture_environment(work), 'VK_LOADER_LAYERS_DISABLE': '~implicit~'}
     environment.pop('CONTAINER_TRUSTED_METADATA', None)
     options = ['--hidden', '--validation', '--width', '900', '--height', '640', '--msaa', '1',
                '--no-taa', '--no-bloom', '--no-ddgi', '--no-ray-query', '--no-native-ray-cache',

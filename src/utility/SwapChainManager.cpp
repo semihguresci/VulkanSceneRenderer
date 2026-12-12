@@ -41,7 +41,7 @@ VkResult drainFence(VkDevice device, VkFence fence) {
 
 }  // namespace
 
-SwapChainManager::SwapChainManager(GLFWwindow* window,
+SwapChainManager::SwapChainManager(const PresentationWindow* window,
                                    VkPhysicalDevice physicalDevice,
                                    VkDevice device, VkSurfaceKHR surface,
                                    QueueFamilyIndices queueFamilies,
@@ -74,6 +74,7 @@ void SwapChainManager::initialize() {
     resizeOffscreen(offscreenExtent_);
     return;
   }
+  requirePresentationWindow();
   VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
   for (auto& slot : acquires_) {
     if (slot.fence == VK_NULL_HANDLE &&
@@ -87,6 +88,7 @@ void SwapChainManager::initialize() {
 bool SwapChainManager::recreate(std::optional<VkFormat> requestedFormat) {
   if (offscreen())
     throw std::logic_error("Offscreen capture targets must be resized with an explicit extent");
+  requirePresentationWindow();
   if (!waitForNonZeroFramebufferExtent())
     return false;
   // Resize callers have drained graphics work. Complete acquire signals before
@@ -278,15 +280,20 @@ void SwapChainManager::destroyImageViews() {
   swapChainImageViews_.clear();
 }
 
+void SwapChainManager::requirePresentationWindow() const {
+  if (!window_)
+    throw std::invalid_argument("Windowed swapchain requires a presentation window");
+}
+
 bool SwapChainManager::waitForNonZeroFramebufferExtent() const {
   int width = 0;
   int height = 0;
-  glfwGetFramebufferSize(window_, &width, &height);
-  while (!glfwWindowShouldClose(window_) && (width == 0 || height == 0)) {
-    glfwWaitEvents();
-    glfwGetFramebufferSize(window_, &width, &height);
+  window_->getFramebufferSize(width, height);
+  while (!window_->shouldClose() && (width == 0 || height == 0)) {
+    window_->waitForEvents();
+    window_->getFramebufferSize(width, height);
   }
-  return !glfwWindowShouldClose(window_);
+  return !window_->shouldClose();
 }
 
 void SwapChainManager::createSwapChain(std::optional<VkFormat> requestedFormat) {
@@ -701,7 +708,7 @@ VkExtent2D SwapChainManager::chooseSwapExtent(
 
   int width = 0;
   int height = 0;
-  glfwGetFramebufferSize(window_, &width, &height);
+  window_->getFramebufferSize(width, height);
 
   VkExtent2D actualExtent{static_cast<uint32_t>(width),
                           static_cast<uint32_t>(height)};

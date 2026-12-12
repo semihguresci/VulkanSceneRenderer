@@ -1,5 +1,18 @@
 option(CONTAINER_CPU_ONLY "Build the foundation, review project and CPU robotics components only" OFF)
+option(CONTAINER_VULKAN_CONTEXT_ONLY "Build the Vulkan context and offscreen host without the desktop" OFF)
 option(ENABLE_TESTS "Enable building and running tests" ON)
+if(CONTAINER_CPU_ONLY AND CONTAINER_VULKAN_CONTEXT_ONLY)
+    message(FATAL_ERROR "Choose only one of CONTAINER_CPU_ONLY and CONTAINER_VULKAN_CONTEXT_ONLY")
+endif()
+if(CONTAINER_VULKAN_CONTEXT_ONLY)
+    # This profile does not discover optional desktop SDKs. Ignore results
+    # cached by an earlier desktop configure in this directory.
+    set(CONTAINER_FSR_AVAILABLE OFF)
+    set(CONTAINER_DLSS_AVAILABLE OFF)
+    set(CONTAINER_DLSS_RR_AVAILABLE OFF)
+    set(CONTAINER_VK_OIDN_AVAILABLE OFF)
+    return()
+endif()
 if(CONTAINER_CPU_ONLY)
     foreach(_option IN ITEMS ENABLE_PHYSICS ENABLE_ROBOTICS_URDF ENABLE_TWIN_HISTORY ENABLE_OPENVDB)
         if(${_option})

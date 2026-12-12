@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 from bim_sensor_camera_runtime_regression import HEIGHT, INTRINSICS, WIDTH, read_exr, write_json
-from display_capture_test_support import validation_log_error
+from display_capture_test_support import capture_environment, require_validation
 
 
 BACKGROUND = (0, 0)
@@ -269,16 +269,15 @@ def run_validated(renderer, work, arguments, name, failure=None):
     log = work / f"{name}.log"
     with log.open("w", encoding="utf-8") as stream:
         result = subprocess.run([str(renderer), *arguments], cwd=renderer.parent, stdout=stream, stderr=subprocess.STDOUT,
-                                env=dict(os.environ, VK_LAYER_SETTINGS_PATH=str(work), VK_LOADER_DEBUG="layer"),
+                                env=capture_environment(work),
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=150)
-    contents = log.read_text(encoding="utf-8", errors="replace")
-    assert not validation_log_error(contents), f"Vulkan validation failed in {log}"
+    if not failure and result.returncode:
+        raise RuntimeError(f"Renderer exited with status {result.returncode}, see {log}")
+    require_validation(log, require_layers=not failure)
     if failure:
-        assert result.returncode != 0 and failure.lower() in contents.lower(), log
-    else:
-        assert result.returncode == 0, log
-        assert 'Insert instance layer "VK_LAYER_KHRONOS_validation"' in contents, log
-        assert 'Inserted device layer "VK_LAYER_KHRONOS_validation"' in contents, log
+        contents = log.read_text(encoding="utf-8", errors="replace")
+        if not result.returncode or failure.lower() not in contents.lower():
+            raise RuntimeError(f"Expected renderer rejection {failure!r}, see {log}")
 
 
 def capture(renderer, work, model, sidecar, settings, name, *, normals=False,

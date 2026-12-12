@@ -4,13 +4,12 @@ import argparse
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import subprocess
 
 from PIL import Image, ImageChops
 
-from display_capture_test_support import Asset, validation_log_error
+from display_capture_test_support import Asset, capture_environment, require_validation
 
 
 WIDTH, HEIGHT = 320, 240
@@ -176,9 +175,10 @@ def capture(renderer, output, model, technique, case, options):
     ]
     with log.open("w", encoding="utf-8") as stream:
         process = subprocess.run(command, cwd=renderer.parent, stdout=stream, stderr=subprocess.STDOUT,
-                                 timeout=120, env=dict(os.environ, VK_LAYER_SETTINGS_PATH=str(output)))
-    if process.returncode or validation_log_error(log.read_text(encoding="utf-8", errors="replace")):
-        raise RuntimeError(f"Vulkan capture failed, see {log}")
+                                 timeout=120, env=capture_environment(output))
+    if process.returncode:
+        raise RuntimeError(f"Vulkan capture failed ({process.returncode}), see {log}")
+    require_validation(log)
     RECORDS.append(dict(image=str(screenshot), log=str(log), command=command))
     with Image.open(screenshot) as image:
         return image.convert("RGB")

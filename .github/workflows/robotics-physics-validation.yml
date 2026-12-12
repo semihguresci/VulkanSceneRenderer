@@ -152,6 +152,26 @@ jobs:
           cmake --preset windows-release @options
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          if ('${{ matrix.profile }}' -eq 'minimal') {
+            # Check both generated graphs and link the host without editor
+            # packages. Executing Vulkan commands requires a separate GPU job.
+            $context = 'out/build/vulkan-context-release'
+            cmake --preset vulkan-context-release "-DVulkan_INCLUDE_DIR=$env:VULKAN_SDK/Include" `
+                "-DVulkan_LIBRARY=$env:VULKAN_SDK/Lib/vulkan-1.lib"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($package in 'glfw3', 'imgui', 'shader-slang') {
+              if (Test-Path -LiteralPath "$context/vcpkg_installed/x64-windows/share/$package") {
+                throw "The standalone Vulkan context installed an unexpected package: $package"
+              }
+            }
+            cmake --build $context --target vulkan_context_lifecycle --parallel 4
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($tree in $context, 'out/build/windows-release') {
+              ctest --test-dir $tree -R '^vulkan_context_boundaries$' --no-tests=error --output-on-failure
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+
           & ./tests/robotics/run_validation.ps1 -BuildDirectory out/build/windows-release `
               -Profile '${{ matrix.profile }}' -Phase Build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

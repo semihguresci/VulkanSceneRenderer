@@ -19,7 +19,6 @@ import base64
 import copy
 import json
 import math
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -28,6 +27,7 @@ import tempfile
 import numpy as np
 
 import gltf_extended_materials_runtime_regression as shared
+from display_capture_test_support import capture_environment, require_validation
 from gltf_accessor_runtime_regression import Asset, load_asset, require
 from gltf_tangent_uv_runtime_regression import finite_json
 from gltf_texture_formats_runtime_regression import verify_manifest
@@ -47,6 +47,8 @@ TECHNIQUES = ('deferred-raster', 'forward-raster')
 
 def dependency_hashes():
     scripts = [Path(__file__), Path(shared.__file__),
+        Path(__file__).with_name('display_capture_test_support.py'),
+        Path(__file__).resolve().parents[2] / 'tools' / 'vulkan_diagnostics.py',
         Path(__file__).with_name('gltf_accessor_runtime_regression.py'),
         Path(__file__).with_name('gltf_tangent_uv_runtime_regression.py'),
         Path(__file__).with_name('gltf_texture_formats_runtime_regression.py')]
@@ -232,15 +234,14 @@ def capture(renderer, output, requested, document, technique, timeout, report):
     try:
         with log.open('w', encoding='utf-8') as stream:
             process = subprocess.run(command, cwd=renderer.parent, stdout=stream, stderr=subprocess.STDOUT,
-                timeout=timeout, env=dict(os.environ, VK_LAYER_SETTINGS_PATH=str(output)),
+                timeout=timeout, env=capture_environment(output),
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         attempt.update(returnCode=process.returncode, status='process-completed')
     except Exception as error:
         attempt.update(status='process-failed', failure=str(error))
         raise
-    text = log.read_text(encoding='utf-8', errors='replace')
     require(process.returncode == 0, 'DDGI native process failed: '+str(log))
-    require(not shared.validation_log_error(text), 'Vulkan validation failed: '+str(log))
+    require_validation(log)
     require(image.is_file() and telemetry.is_file(), 'Missing fresh DDGI image/telemetry: '+str(log))
     state = json.loads(telemetry.read_text(encoding='utf-8'))
     require(state['technique'] == technique, 'Wrong DDGI raster technique')
