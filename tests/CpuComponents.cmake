@@ -27,6 +27,12 @@ add_custom_test(review_project_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/review_project_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_review_project)
 set_tests_properties(review_project_tests PROPERTIES LABELS "cpu;editor;project")
+if(Python3_Interpreter_FOUND)
+    add_test(NAME review_project_validator_tests COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_SOURCE_DIR}/tests/validation/review_project_validator_tests.py"
+        --validator "$<TARGET_FILE:ReviewProjectValidator>")
+    set_tests_properties(review_project_validator_tests PROPERTIES LABELS "cpu;project;cli" TIMEOUT 120)
+endif()
 
 add_custom_test(bim_construction_schedule_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/bim_construction_schedule_tests.cpp "" ${TEST_RESULTS_DIR}

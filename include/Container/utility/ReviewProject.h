@@ -356,6 +356,35 @@ struct ReviewProjectSourceInspection {
 // Output fingerprints cover the exact successfully read or published bytes.
 [[nodiscard]] ReviewProject LoadReviewProject(const std::filesystem::path &path,
                                               ContentFingerprint *fileFingerprint = nullptr);
+
+enum class ReviewProjectLocalStatus { Identical, Changed, Missing, Unreadable, Available, Unresolved };
+
+struct ReviewProjectLocalCheck {
+  std::string pointer;
+  ReviewProjectLocalStatus status;
+  std::filesystem::path path;
+  std::string message;
+};
+
+enum class ReviewProjectValidationStage { Input, Structure, Semantic, Valid };
+
+struct ReviewProjectValidation {
+  std::optional<uint32_t> projectVersion;
+  ReviewProjectValidationStage stage{ReviewProjectValidationStage::Input};
+  // JSON Pointer to the affected field or enclosing record. Empty means root.
+  std::string pointer;
+  std::string message;
+  bool inspected{};
+  std::vector<ReviewProjectLocalCheck> checks;
+
+  [[nodiscard]] bool manifestValid() const { return stage == ReviewProjectValidationStage::Valid; }
+};
+
+// Reads the manifest through the native loader. Only inspectLocal enables
+// probing referenced files, and their state never changes manifest validity.
+[[nodiscard]] ReviewProjectValidation ValidateReviewProjectFile(
+    const std::filesystem::path &path, bool inspectLocal = false);
+
 void SaveReviewProject(const std::filesystem::path &path, const ReviewProject &project,
                        ContentFingerprint *fileFingerprint = nullptr);
 // Use the same portable representation for in-memory dirty comparisons.

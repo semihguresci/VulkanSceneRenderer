@@ -3,11 +3,13 @@
 #include <Container/robotics/SimClock.h>
 #include <Container/utility/ContentFingerprint.h>
 #include <Container/utility/ReviewProject.h>
+#include <nlohmann/json.hpp>
 
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -19,18 +21,38 @@ void reviewCamera() {
   using namespace container::util;
   const std::filesystem::path directory = "cpu-sdk-data";
   const auto projectFile = directory / "inspection.vsrproject";
+  // Persist the native glTF edit first. This example changes a camera in a
+  // self-contained fixture and leaves the original source untouched.
+  const auto original = directory / "inspection.gltf";
+  const auto edited = directory / "raised-camera.gltf";
+  const auto originalBytes = FingerprintFileContent(original);
+  auto scene = nlohmann::json::parse(std::ifstream(original));
+  scene.at("nodes").at(0).at("translation").at(1) = 2.25;
+  {
+    std::ofstream output(edited, std::ios::binary);
+    output.exceptions(std::ios::failbit | std::ios::badbit);
+    output << scene.dump(2) << '\n';
+    output.close();
+  }
   ReviewProject project;
-  project.sources.push_back({.key = "inspection", .path = "inspection.gltf",
-      .fingerprint = FingerprintFileContent(directory / "inspection.gltf"), .gltfScene = 0});
+  project.sources.push_back({.key = "inspection", .path = edited.filename(),
+      .fingerprint = FingerprintFileContent(edited), .gltfScene = 0});
   project.selection = ReviewProjectSelection{.sourceKey = "inspection",
       .fingerprint = ReviewProjectSourceRevision(project.sources.front()), .gltfSourceNode = 0, .gltfScene = 0};
 
   ContentFingerprint saved;
   SaveReviewProject(projectFile, project, &saved);
+  const auto report = ValidateReviewProjectFile(projectFile, true);
+  if (!report.manifestValid() || report.checks.size() != 1 ||
+      report.checks.front().status != ReviewProjectLocalStatus::Identical)
+    throw std::runtime_error("The project or its native file failed validation");
   const auto loaded = LoadReviewProject(projectFile);
   if (loaded.sources.size() != 1 || loaded.selection != project.selection ||
       InspectReviewProjectSource(loaded.sources.front()).status != ReviewProjectSourceStatus::Identical)
     throw std::runtime_error("The saved camera selection or source revision changed");
+  const auto reopened = nlohmann::json::parse(std::ifstream(loaded.sources.front().path));
+  if (reopened.at("nodes").at(0).at("translation").at(1) != 2.25 || FingerprintFileContent(original) != originalBytes)
+    throw std::runtime_error("The native camera edit did not round-trip independently");
 
   // An invalid edit must leave the last successful save intact.
   project.sources.front().importScale = 0;

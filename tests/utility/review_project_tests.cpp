@@ -325,9 +325,47 @@ TEST_F(ReviewProjectTest, RejectsDuplicateFieldsAndUnsupportedVersion) {
   auto future = bytes;
   const auto version = future.find("\"version\": 3");
   ASSERT_NE(version, std::string::npos);
-  future.replace(version + std::string_view("\"version\": ").size(), 1, "14");
+  future.replace(version + std::string_view("\"version\": ").size(), 1, "15");
   writeFileAtomically(manifest, future);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
+  const auto report = ValidateReviewProjectFile(manifest, true);
+  EXPECT_EQ(report.projectVersion, 15u);
+  EXPECT_EQ(report.stage, ReviewProjectValidationStage::Structure);
+  EXPECT_EQ(report.pointer, "/version");
+  EXPECT_FALSE(report.inspected);
+}
+
+TEST_F(ReviewProjectTest, ValidationScopesAttachmentsToTheirRecordedModelAndRevision) {
+  auto project = Project();
+  project.sceneObjects = SceneObjects();
+  // A base BIM source and a placed glTF asset can share the same spelling.
+  project.sources[1].key = project.selection->sourceKey = "plant";
+  auto &note = project.sceneObjects.nodes.back();
+  note.parent.reset();
+  note.attachment = ReviewSceneAttachment{
+      .instance = 222, .sourceKey = "plant", .revision = ReviewSceneAssetRevision(project.sceneObjects.assets.front()),
+      .occurrence = "mesh/2[9]"};
+  SaveReviewProject(manifest, project);
+  const auto bytes = ReadText(manifest);
+  const auto check = [&](ReviewProjectLocalStatus expected) {
+    const auto report = ValidateReviewProjectFile(manifest, true);
+    ASSERT_TRUE(report.manifestValid()) << report.message;
+    EXPECT_EQ(report.projectVersion, 11u);
+    const auto found = std::ranges::find(report.checks, "/sceneObjects/nodes/7/attachment",
+                                         &ReviewProjectLocalCheck::pointer);
+    ASSERT_NE(found, report.checks.end());
+    EXPECT_EQ(found->status, expected);
+    EXPECT_EQ(found->path, primary);
+    EXPECT_EQ(ReadText(manifest), bytes);
+  };
+  check(ReviewProjectLocalStatus::Identical);
+  writeFileAtomically(bim, "another BIM revision");
+  check(ReviewProjectLocalStatus::Identical);
+  writeFileAtomically(dependency, "new mesh revision");
+  check(ReviewProjectLocalStatus::Changed);
+  fs::remove(primary);
+  check(ReviewProjectLocalStatus::Unresolved);
+  EXPECT_EQ(LoadReviewProject(manifest).sceneObjects, project.sceneObjects);
 }
 
 TEST_F(ReviewProjectTest, AuthoredObjectsTravelWithPortableAssetsAndStableNodeIdentity) {
@@ -546,6 +584,11 @@ TEST_F(ReviewProjectTest, CameraLayoutAndAttachedVideoSurviveRelativeRelocation)
   fs::rename(folder, moved);
   const auto movedManifest = moved / manifest.filename();
   const auto loaded = LoadReviewProject(movedManifest);
+  const auto report = ValidateReviewProjectFile(movedManifest, true);
+  EXPECT_TRUE(report.manifestValid()) << report.message;
+  EXPECT_EQ(report.projectVersion, 14u);
+  EXPECT_TRUE(report.inspected);
+  EXPECT_EQ(ReadText(movedManifest), bytes);
   for (auto &asset : project.sceneObjects.assets) asset.path = moved / asset.path.lexically_relative(folder);
   EXPECT_EQ(loaded.cameraLayout, project.cameraLayout);
   EXPECT_EQ(loaded.sceneObjects, project.sceneObjects);
@@ -1126,6 +1169,11 @@ TEST_F(ReviewProjectTest, InspectionEvidencePreservesExplicitClockAndRevisionAcr
   EXPECT_EQ(loaded.inspectionEvidence, project.inspectionEvidence);
   EXPECT_EQ(loaded.sceneObjects.assets.front().path, moved / "recordings" / "session.json");
   EXPECT_NE(ReviewSceneAssetRevision(loaded.sceneObjects.assets.front()), loaded.inspectionEvidence.front().revision);
+  const auto report = ValidateReviewProjectFile(movedManifest, true);
+  ASSERT_TRUE(report.manifestValid()) << report.message;
+  const auto stale = std::ranges::find(report.checks, "/inspectionEvidence/0", &ReviewProjectLocalCheck::pointer);
+  ASSERT_NE(stale, report.checks.end());
+  EXPECT_EQ(stale->status, ReviewProjectLocalStatus::Changed);
   SaveReviewProject(movedManifest, loaded);
   EXPECT_EQ(ReadText(movedManifest), staleBytes);
 }

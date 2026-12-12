@@ -71,6 +71,7 @@ assets, sample models or desktop runtime libraries are staged.
 | `VulkanSceneRenderer_robotics_scene`, `VulkanSceneRenderer_robotics_collision_geometry`, `VulkanSceneRenderer_robotics_usd` | Semantic entities and manifests from in-memory models, collision recipes, walkability and USD export |
 | `VulkanSceneRenderer_robotics_sensors`, `VulkanSceneRenderer_robotics_dataset`, `VulkanSceneRenderer_robotics_twin` | Sensor calculations, dataset I/O, telemetry ingestion and replay |
 | `BimRoboticsDataset` | Dataset command-line operations |
+| [`ReviewProjectValidator`](review-project-format.md#read-only-validator) | Read-only native project validation and optional local file inspection |
 
 The test build compiles public headers separately, links a consumer that
 round-trips an in-memory scene and checks the transitive CMake target graph.

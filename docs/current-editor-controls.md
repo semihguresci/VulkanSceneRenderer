@@ -205,6 +205,9 @@ The same section has read-only **glTF asset metadata** and **glTF scene metadata
 
 ### Review projects
 
+See the [review project format and read-only validator](review-project-format.md)
+for supported versions, file checks and a mixed-model reopen example.
+
 Use **File → Save Project As…** to save a `.vsrproject` and **File → Open
 Project…** to reopen it. The project records source files, import scales,
 placements, active glTF scene, camera, section settings, selection, and review

@@ -4,6 +4,7 @@
 #include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/ReviewScenePlacement.h"
+#include "ReviewProjectLocalInspection.h"
 
 #include <nlohmann/json.hpp>
 
@@ -85,6 +86,24 @@ constexpr std::array kInspectionReasons{"none"sv, "invalidRule"sv, "missingObser
 [[noreturn]] void Invalid(std::string_view reason) {
   throw std::invalid_argument("Review project: " + std::string(reason));
 }
+
+// Keep locations in the native reader. Normal load/save calls leave the
+// report null and never have to allocate diagnostic strings.
+struct ProjectLocation {
+  ReviewProjectValidation *report{};
+
+  void at(std::string_view pointer, std::optional<size_t> index = {}) const {
+    if (!report) return;
+    report->pointer = pointer;
+    if (index) report->pointer += "/" + std::to_string(*index);
+  }
+
+  void start(ReviewProjectValidationStage stage) const {
+    if (!report) return;
+    report->stage = stage;
+    report->pointer.clear();
+  }
+};
 
 bool SafeText(std::string_view text, size_t limit) {
   return !text.empty() && text.size() <= limit &&
@@ -200,7 +219,9 @@ Json WriteOptional(std::optional<T> number) {
 
 ContentFingerprint ReadFingerprint(const Json &value) {
   Fields(value, 2, "fingerprint");
-  return {value.at("sha256").get<std::string>(), ReadUnsigned<uint64_t>(value.at("byteSize"))};
+  ContentFingerprint fingerprint{value.at("sha256").get<std::string>(), ReadUnsigned<uint64_t>(value.at("byteSize"))};
+  ValidateFingerprint(fingerprint);
+  return fingerprint;
 }
 
 Json WriteFingerprint(const ContentFingerprint &fingerprint) {
@@ -318,7 +339,7 @@ ReviewSceneVideo ReadSceneVideo(const Json &value) {
 }
 
 ReviewSceneObjects ReadSceneObjects(const Json &value, const fs::path &directory, size_t &remainingDeps,
-                                   uint32_t version) {
+                                   uint32_t version, ProjectLocation location) {
   Fields(value, 2, "authored scene objects");
   const auto &assets = value.at("assets");
   const auto &nodes = value.at("nodes");
@@ -329,6 +350,7 @@ ReviewSceneObjects ReadSceneObjects(const Json &value, const fs::path &directory
   objects.assets.reserve(assets.size());
   objects.nodes.reserve(nodes.size());
   for (const auto &asset : assets) {
+    location.at("/sceneObjects/assets", objects.assets.size());
     Fields(asset, 9, "authored asset");
     objects.assets.push_back({
         .id = asset.at("id").get<std::string>(),
@@ -343,6 +365,7 @@ ReviewSceneObjects ReadSceneObjects(const Json &value, const fs::path &directory
   }
   size_t remainingVertices = kMaxReviewSceneVertices;
   for (const auto &node : nodes) {
+    location.at("/sceneObjects/nodes", objects.nodes.size());
     const bool hasAttachment = version >= kSceneAttachmentsVersion && node.contains("attachment");
     const bool hasVideo = version >= kCameraProjectsVersion && node.contains("video");
     Fields(node, 10 + hasAttachment + hasVideo, "authored node");
@@ -1304,12 +1327,13 @@ void ValidateRecordingAsset(const ReviewSceneAsset &asset) {
   }
 }
 
-void ValidateSceneObjects(const ReviewSceneObjects &objects, size_t &remainingDeps) {
+void ValidateSceneObjects(const ReviewSceneObjects &objects, size_t &remainingDeps, ProjectLocation location = {}) {
   if (objects.assets.size() > kMaxReviewSceneAssets || objects.nodes.size() > kMaxReviewSceneNodes)
     Invalid("too many authored assets or nodes");
   std::unordered_map<std::string_view, ReviewSceneAssetKind> assets;
   assets.reserve(objects.assets.size());
   for (const auto &asset : objects.assets) {
+    location.at("/sceneObjects/assets", assets.size());
     (void)EnumName(asset.kind, kSceneAssetKinds);
     if (!SafeText(asset.id, 128) || !ValidSceneUtf8(asset.id, false) || !assets.emplace(asset.id, asset.kind).second)
       Invalid("authored asset IDs must be unique nonempty text");
@@ -1337,6 +1361,7 @@ void ValidateSceneObjects(const ReviewSceneObjects &objects, size_t &remainingDe
   std::unordered_map<uint64_t, size_t> indices;
   indices.reserve(objects.nodes.size());
   for (size_t i = 0; i < objects.nodes.size(); ++i) {
+    location.at("/sceneObjects/nodes", i);
     const auto &node = objects.nodes[i];
     using Kind = ReviewSceneNodeKind;
     (void)EnumName(node.kind, kSceneNodeKinds);
@@ -1408,6 +1433,7 @@ void ValidateSceneObjects(const ReviewSceneObjects &objects, size_t &remainingDe
     chain.clear();
     auto current = i;
     while (!depth[current]) {
+      location.at("/sceneObjects/nodes", current);
       if (visiting[current]) Invalid("authored node hierarchy contains a cycle");
       visiting[current] = true;
       chain.push_back(current);
@@ -1496,12 +1522,14 @@ void ValidateInspectionEvidence(const ReviewProject &project) {
   }
 }
 
-void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes = false) {
+void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes = false,
+                     ProjectLocation location = {}) {
   if (project.sources.size() > kMaxSources || project.annotationPaths.size() > kMaxAnnotations)
     Invalid("too many sources or annotation references");
   size_t remainingDeps = kMaxDependencies;
   std::unordered_map<std::string_view, ReviewProjectSourceKind> sourceKinds;
   for (const auto &source : project.sources) {
+    location.at("/sources", sourceKinds.size());
     (void)KindName(source.kind);
     if (!SafeText(source.key, 128) || !sourceKinds.emplace(source.key, source.kind).second)
       Invalid("source keys must be unique and nonempty");
@@ -1522,16 +1550,26 @@ void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes 
     }
     ValidateDependencies(source.dependencies, remainingDeps);
   }
-  ValidateSceneObjects(project.sceneObjects, remainingDeps);
+  location.at("/sceneObjects");
+  ValidateSceneObjects(project.sceneObjects, remainingDeps, location);
+  location.at("/cameraLayout");
   if (project.cameraLayout) ValidateCameraLayout(*project.cameraLayout, project.sceneObjects);
+  location.at("/annotationPaths");
   for (const auto &annotation : project.annotationPaths) ValidatePath(annotation);
+  location.at("/measurements");
   ValidateMeasurements(project.measurements, legacyMeasurementShapes);
+  location.at("/inspectionEvidence");
   ValidateInspectionEvidence(project);
+  location.at("/inspectionChecks");
   ValidateInspectionCharacteristics(project.inspectionChecks);
+  location.at("/explosionViews");
   ValidateExplosionViews(project.explosionViews, sourceKinds);
+  location.at("/assemblyParts");
   ValidateAssemblyParts(project.assemblyParts, sourceKinds);
+  location.at("/constructionSchedule");
   if (project.constructionSchedule) ValidateConstructionSchedule(*project.constructionSchedule, sourceKinds);
   if (!project.selection) return;
+  location.at("/selection");
   const auto &selection = *project.selection;
   const auto source = sourceKinds.find(selection.sourceKey);
   if (source == sourceKinds.end()) Invalid("selection references an unknown source key");
@@ -1577,24 +1615,31 @@ ContentFingerprint FingerprintBytes(std::string_view bytes) {
   return FingerprintContent({reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size()});
 }
 
-Json ReadDocument(const fs::path &path, ContentFingerprint *fingerprint) {
+Json ReadDocument(const fs::path &path, ContentFingerprint *fingerprint, ProjectLocation location) {
   std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) Invalid("the file could not be opened");
   const auto size = file.tellg();
-  if (size < 0 || size > static_cast<std::streamoff>(kMaxProjectBytes)) Invalid("the file exceeds the 32 MiB size limit");
+  if (size < 0) Invalid("the file size could not be read");
+  if (size > static_cast<std::streamoff>(kMaxProjectBytes)) {
+    location.start(ReviewProjectValidationStage::Structure);
+    Invalid("the file exceeds the 32 MiB size limit");
+  }
   std::string bytes(static_cast<size_t>(size), '\0');
   file.seekg(0);
   if (!file.read(bytes.data(), static_cast<std::streamsize>(bytes.size())) || file.peek() != std::char_traits<char>::eof())
     Invalid("the file could not be read completely");
   if (fingerprint) *fingerprint = FingerprintBytes(bytes);
+  location.start(ReviewProjectValidationStage::Structure);
+  if (bytes.find('\0') != std::string::npos) Invalid("unexpected NUL byte in project JSON");
   std::array<std::unordered_set<std::string>, 12> keys;
   return Json::parse(bytes, [&](int depth, Json::parse_event_t event, Json &value) {
     if (depth < 0 || static_cast<size_t>(depth + 1) >= keys.size()) Invalid("unexpected project nesting");
     if (event == Json::parse_event_t::object_start) keys[depth + 1].clear();
     if (event == Json::parse_event_t::key) {
       const auto &key = value.get_ref<const std::string &>();
-      if (key.size() > 64 || keys[depth].size() >= 17 || !keys[depth].insert(key).second)
-        Invalid("duplicate or unexpected project field");
+      if (key.size() > 64) Invalid("project field name exceeds 64 bytes");
+      if (!keys[depth].insert(key).second) Invalid("duplicate project field: " + key);
+      if (keys[depth].size() > 17) Invalid("too many project fields");
     }
     return true;
   });
@@ -1759,15 +1804,24 @@ ReviewProjectSourceInspection InspectReviewProjectSource(const ReviewProjectSour
   return inspection;
 }
 
-ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFingerprint) {
+namespace {
+
+ReviewProject ReadReviewProject(const fs::path &path, ContentFingerprint *fileFingerprint,
+                                ProjectLocation location) {
   const auto file = ProjectFile(path);
   try {
     ContentFingerprint observed;
-    const auto root = ReadDocument(file, fileFingerprint ? &observed : nullptr);
+    const auto root = ReadDocument(file, fileFingerprint ? &observed : nullptr, location);
     if (!root.is_object()) Invalid("invalid manifest fields");
+    location.at("/version");
     const auto version = ReadUnsigned<uint32_t>(root.at("version"));
-    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kArchiveEndVersion)
-      Invalid("unsupported project format or version");
+    if (location.report) location.report->projectVersion = version;
+    if (version < 1 || version > kArchiveEndVersion)
+      Invalid("unsupported project version, expected 1 through " + std::to_string(kArchiveEndVersion));
+    location.at("/format");
+    if (root.at("format").get_ref<const std::string &>() != kFormat)
+      Invalid("expected the VulkanSceneRendererReviewProject format marker");
+    location.at("");
     const bool hasSceneObjects = version >= kCameraProjectsVersion ? root.contains("sceneObjects") : version >= kSceneObjectsVersion;
     const bool hasCameraLayout = version >= kCameraProjectsVersion && root.contains("cameraLayout");
     const bool hasInspectionEvidence = version == kInspectionEvidenceVersion ||
@@ -1777,33 +1831,50 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     Fields(root, 7 + (version >= 2) + (version >= kInspectionVersion) +
            (version >= kExplosionVersion) + (version >= kAssemblyPartsVersion) +
            hasSchedule + hasSceneObjects + hasCameraLayout + hasInspectionEvidence, "manifest");
-    const auto &sources = root.at("sources");
-    const auto &annotations = root.at("annotationPaths");
-    if (!sources.is_array() || sources.size() > kMaxSources || !annotations.is_array() || annotations.size() > kMaxAnnotations)
-      Invalid("too many source or annotation entries");
     ReviewProject project;
+    location.at("/viewpointXml");
     project.viewpointXml = root.at("viewpointXml").get<std::string>();
+    location.at("/viewpointStateXml");
     project.viewpointStateXml = root.at("viewpointStateXml").get<std::string>();
+    location.at("/selection");
     const auto &selection = root.at("selection");
     if (!selection.is_null()) project.selection = ReadSelection(selection);
     size_t remainingDeps = kMaxDependencies;
-    for (const auto &source : sources) project.sources.push_back(ReadSource(source, file.parent_path(), remainingDeps));
-    for (const auto &annotation : annotations) project.annotationPaths.push_back(ResolvePath(ReadPath(annotation), file.parent_path()));
+    location.at("/sources");
+    const auto &sources = root.at("sources");
+    if (!sources.is_array() || sources.size() > kMaxSources) Invalid("expected an array of up to 1024 sources");
+    for (const auto &source : sources) {
+      location.at("/sources", project.sources.size());
+      project.sources.push_back(ReadSource(source, file.parent_path(), remainingDeps));
+    }
+    location.at("/annotationPaths");
+    const auto &annotations = root.at("annotationPaths");
+    if (!annotations.is_array() || annotations.size() > kMaxAnnotations)
+      Invalid("expected an array of up to 4096 annotation paths");
+    for (const auto &annotation : annotations) {
+      location.at("/annotationPaths", project.annotationPaths.size());
+      project.annotationPaths.push_back(ResolvePath(ReadPath(annotation), file.parent_path()));
+    }
     if (version >= 2) {
+      location.at("/measurements");
       const auto &measurements = root.at("measurements");
       if (!measurements.is_array() || measurements.size() > kMaxMeasurements) Invalid("too many measurement annotations");
       size_t remainingAnchors = kMaxMeasurementAnchors;
       project.measurements.reserve(measurements.size());
-      for (const auto &measurement : measurements)
+      for (const auto &measurement : measurements) {
+        location.at("/measurements", project.measurements.size());
         project.measurements.push_back(ReadMeasurement(measurement, remainingAnchors, version));
+      }
     }
     if (version >= kInspectionVersion) {
+      location.at("/inspectionChecks");
       const auto &checks = root.at("inspectionChecks");
       if (!checks.is_array() || checks.size() > kMaxInspectionChecks) Invalid("too many inspection characteristics");
       project.inspectionChecks.reserve(checks.size());
       for (const auto &check : checks) project.inspectionChecks.push_back(ReadInspectionCharacteristic(check));
     }
     if (version >= kExplosionVersion) {
+      location.at("/explosionViews");
       const auto &views = root.at("explosionViews");
       if (!views.is_array() || views.size() > kMaxReviewExplosionViews) Invalid("too many named exploded views");
       project.explosionViews.reserve(views.size());
@@ -1811,6 +1882,7 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
       for (const auto &view : views) project.explosionViews.push_back(ReadExplosionView(view, remainingRules));
     }
     if (version >= kAssemblyPartsVersion) {
+      location.at("/assemblyParts");
       const auto &scopes = root.at("assemblyParts");
       if (!scopes.is_array() || scopes.size() > kMaxReviewAssemblyPartsScopes)
         Invalid("too many assembly parts scopes");
@@ -1820,24 +1892,61 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
       for (const auto &scope : scopes)
         project.assemblyParts.push_back(ReadAssemblyParts(scope, remainingMappings, remainingItems));
     }
+    location.at("/constructionSchedule");
     if (hasSchedule)
       project.constructionSchedule = ReadConstructionSchedule(root.at("constructionSchedule"));
+    location.at("/sceneObjects");
     if (hasSceneObjects)
-      project.sceneObjects = ReadSceneObjects(root.at("sceneObjects"), file.parent_path(), remainingDeps, version);
+      project.sceneObjects = ReadSceneObjects(root.at("sceneObjects"), file.parent_path(), remainingDeps, version, location);
+    location.at("/cameraLayout");
     if (hasCameraLayout)
       project.cameraLayout = ReadCameraLayout(root.at("cameraLayout"), version);
     if (version == kCameraProjectsVersion && !hasCameraLayout && !HasSceneMedia(project.sceneObjects))
       Invalid("project version 12 requires camera or video content");
     if (version == kArchiveEndVersion && (!project.cameraLayout || !HasHeldArchiveEnd(*project.cameraLayout)))
       Invalid("project version 14 requires a camera tile holding the archive end");
+    location.at("/inspectionEvidence");
     if (hasInspectionEvidence)
       project.inspectionEvidence = ReadInspectionEvidence(root.at("inspectionEvidence"));
-    ValidateProject(project, version == 2);
+    location.start(ReviewProjectValidationStage::Semantic);
+    ValidateProject(project, version == 2, location);
     if (fileFingerprint) *fileFingerprint = std::move(observed);
+    location.start(ReviewProjectValidationStage::Valid);
     return project;
   } catch (const Json::exception &error) {
     Invalid(error.what());
   }
+}
+
+}  // namespace
+
+ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFingerprint) {
+  return ReadReviewProject(path, fileFingerprint, {});
+}
+
+ReviewProjectValidation ValidateReviewProjectFile(const fs::path &path, bool inspectLocal) {
+  ReviewProjectValidation report;
+  ReviewProject project;
+  try {
+    const auto file = fs::absolute(path);
+    if (!detail::IsLocalReviewPath(file))
+      Invalid("choose a local project file without redirected paths");
+    std::error_code error;
+    if (!fs::is_regular_file(file.lexically_normal(), error))
+      Invalid("choose an existing, readable project file");
+    project = ReadReviewProject(file, nullptr, {&report});
+  } catch (const std::invalid_argument &error) {
+    report.message = error.what();
+    return report;
+  } catch (const std::system_error &error) {
+    report.message = error.what();
+    return report;
+  }
+  if (inspectLocal) {
+    report.checks = detail::InspectLocalReviewFiles(project);
+    report.inspected = true;
+  }
+  return report;
 }
 
 void ValidateReviewSceneObjects(const ReviewSceneObjects &objects) {
