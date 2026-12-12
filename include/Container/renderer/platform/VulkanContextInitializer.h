@@ -8,13 +8,24 @@
 #include <memory>
 #include <vector>
 
-namespace container::app {
-struct AppConfig;
+namespace container::gpu {
+class PresentationWindow;
 }
 
-struct GLFWwindow;
-
 namespace container::renderer {
+
+// Name strings are borrowed until initialize() returns. A window always
+// requests scene display features, as can an offscreen scene capture.
+struct VulkanContextOptions {
+  bool enableValidationLayers{};
+  bool enableRayQueries{};
+  bool experimentalOpacityMicromaps{};
+  bool sceneDisplay{};
+  std::vector<const char*> validationLayers{"VK_LAYER_KHRONOS_validation"};
+  std::vector<const char*> additionalLayers;
+  std::vector<const char*> deviceExtensions;
+  std::vector<const char*> optionalDeviceExtensions;
+};
 
 // Output produced by VulkanContextInitializer::initialize().
 struct VulkanContextResult {
@@ -31,17 +42,16 @@ struct VulkanContextResult {
 };
 
 // Handles Vulkan instance + device creation, debug messenger, surface.
-// Stateless: all output returned via VulkanContextResult.
 class VulkanContextInitializer {
  public:
-  explicit VulkanContextInitializer(const container::app::AppConfig& config);
+  explicit VulkanContextInitializer(VulkanContextOptions config = {});
 
-  // Creates the instance, debug messenger and logical device. A GLFW window
+  // Creates the instance, debug messenger and logical device. A window
   // selects the surface-backed path. Pass an empty extension list and a null
   // window to initialize an offscreen device without presentation support.
   VulkanContextResult initialize(
       const std::vector<const char*>& requiredWindowExtensions,
-      GLFWwindow* nativeWindow) const;
+      const container::gpu::PresentationWindow* window) const;
 
   // Utility: find the first supported format from candidates.
   [[nodiscard]] static VkFormat findSupportedFormat(
@@ -54,7 +64,7 @@ class VulkanContextInitializer {
       VkPhysicalDevice physicalDevice);
 
  private:
-  const container::app::AppConfig& config_;
+  VulkanContextOptions config_;
 };
 
 }  // namespace container::renderer

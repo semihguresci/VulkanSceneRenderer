@@ -3,7 +3,7 @@
 
 #include "Container/renderer/core/RendererBuildMetadata.h"
 #include "Container/renderer/core/RendererFrontend.h"
-#include "Container/renderer/platform/VulkanContextInitializer.h"
+#include "Container/app/VulkanContextOptions.h"
 #include "Container/robotics/SensorCamera.h"
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/Platform.h"
@@ -31,7 +31,7 @@ int writeDatasetDiagnostics(const AppConfig& config, const std::filesystem::path
   auto& capabilities = result["backends"];
   std::string stage = "vulkan-device";
   try {
-    const auto context = renderer::VulkanContextInitializer(config).initialize({}, nullptr);
+    const auto context = renderer::VulkanContextInitializer(makeVulkanContextOptions(config)).initialize({}, nullptr);
     const auto& device = *context.deviceWrapper;
     VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
     VkPhysicalDeviceProperties2 queried{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};

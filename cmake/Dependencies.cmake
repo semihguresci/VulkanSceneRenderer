@@ -12,9 +12,11 @@ endif()
 include(cmake/DependenciesSettings.cmake)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
 
-include(FetchContent)
-include("${CMAKE_CURRENT_LIST_DIR}/OpenVdbDependencies.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/NanoVdbDependencies.cmake")
+if(NOT CONTAINER_VULKAN_CONTEXT_ONLY)
+    include(FetchContent)
+    include("${CMAKE_CURRENT_LIST_DIR}/OpenVdbDependencies.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/NanoVdbDependencies.cmake")
+endif()
 
 # ── Find Vulkan SDK ──────────────────────────────────────────────────────────
 include("${CMAKE_CURRENT_LIST_DIR}/VulkanSdkCore.cmake")
@@ -30,6 +32,31 @@ endif()
 # ── Pinned GLM and Vulkan Memory Allocator ───────────────────────────────────
 include("${CMAKE_CURRENT_LIST_DIR}/CoreLibraryDependencies.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/ActiveLibraryDependencies.cmake")
+
+# -- Dep_VulkanCore: Vulkan SDK + VMA ----------------------------------------
+add_library(Dep_VulkanCore INTERFACE)
+target_include_directories(Dep_VulkanCore BEFORE INTERFACE
+    "${CONTAINER_GLM_INCLUDE_DIR}" "${CONTAINER_VMA_INCLUDE_DIR}" ${Vulkan_INCLUDE_DIRS})
+target_link_libraries(Dep_VulkanCore INTERFACE
+    Vulkan::Vulkan
+    $<IF:$<TARGET_EXISTS:Vulkan::Headers>,Vulkan::Headers,>
+    ${VMA_TARGET}
+)
+# NOMINMAX prevents Windows.h min/max macros from clashing with std::min/max.
+# WIN32_LEAN_AND_MEAN reduces the Windows.h include footprint.
+# Previously provided by Vulkan::CompilerConfiguration.
+target_compile_definitions(Dep_VulkanCore INTERFACE
+    $<$<PLATFORM_ID:Windows>:NOMINMAX>
+    $<$<PLATFORM_ID:Windows>:WIN32_LEAN_AND_MEAN>
+)
+
+# -- Dep_Logging: spdlog + fmt -----------------------------------------------
+add_library(Dep_Logging INTERFACE)
+target_link_libraries(Dep_Logging INTERFACE spdlog::spdlog fmt::fmt)
+
+if(CONTAINER_VULKAN_CONTEXT_ONLY)
+    return()
+endif()
 
 # ── Validation layers ────────────────────────────────────────────────────────
 option(ENABLE_VULKAN_VALIDATION_LAYERS "Enable Vulkan validation layers" ON)
@@ -238,23 +265,6 @@ endif()
 # targets link only the groups they actually need.
 # ─────────────────────────────────────────────────────────────────────────────
 
-# -- Dep_VulkanCore: Vulkan SDK + VMA ----------------------------------------
-add_library(Dep_VulkanCore INTERFACE)
-target_include_directories(Dep_VulkanCore BEFORE INTERFACE
-    "${CONTAINER_GLM_INCLUDE_DIR}" "${CONTAINER_VMA_INCLUDE_DIR}" ${Vulkan_INCLUDE_DIRS})
-target_link_libraries(Dep_VulkanCore INTERFACE
-    Vulkan::Vulkan
-    $<IF:$<TARGET_EXISTS:Vulkan::Headers>,Vulkan::Headers,>
-    ${VMA_TARGET}
-)
-# NOMINMAX prevents Windows.h min/max macros from clashing with std::min/max.
-# WIN32_LEAN_AND_MEAN reduces the Windows.h include footprint.
-# Previously provided by Vulkan::CompilerConfiguration.
-target_compile_definitions(Dep_VulkanCore INTERFACE
-    $<$<PLATFORM_ID:Windows>:NOMINMAX>
-    $<$<PLATFORM_ID:Windows>:WIN32_LEAN_AND_MEAN>
-)
-
 # -- Dep_Windowing: GLFW ----------------------------------------------------
 add_library(Dep_Windowing INTERFACE)
 target_link_libraries(Dep_Windowing INTERFACE glfw)
@@ -263,10 +273,6 @@ target_link_libraries(Dep_Windowing INTERFACE glfw)
 add_library(Dep_UI INTERFACE)
 target_include_directories(Dep_UI INTERFACE "$<BUILD_INTERFACE:${CONTAINER_IMGUI_HEADER_DIR}>")
 target_link_libraries(Dep_UI INTERFACE imgui::imgui)
-
-# -- Dep_Logging: spdlog + fmt -----------------------------------------------
-add_library(Dep_Logging INTERFACE)
-target_link_libraries(Dep_Logging INTERFACE spdlog::spdlog fmt::fmt)
 
 # -- Dep_SceneIO: Model/texture loading (tinygltf, stb) ---------------------
 add_library(Dep_SceneIO INTERFACE)

@@ -1,4 +1,5 @@
 #include "Container/renderer/core/RendererFrontend.h"
+#include "Container/common/CommonGLFW.h"
 #include "Container/renderer/core/ComfyUiFrontendState.h"
 #include "Container/renderer/core/RendererBuildMetadata.h"
 #if CONTAINER_HAS_JOLT

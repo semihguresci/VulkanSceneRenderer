@@ -168,6 +168,10 @@ container_stage_core_notice("${CONTAINER_VMA_INCLUDE_DIR}" vulkan-memory-allocat
 set(CONTAINER_VMA_VERSION "3.5.0" CACHE INTERNAL "Verified selected VMA release" FORCE)
 message(STATUS "Verified VMA ${CONTAINER_VMA_VERSION}: ${CONTAINER_VMA_INCLUDE_DIR}")
 
+if(CONTAINER_VULKAN_CONTEXT_ONLY)
+    return()
+endif()
+
 find_package(EnTT 4.0.0 EXACT CONFIG REQUIRED)
 container_core_include(EnTT::EnTT entt/config/version.h CONTAINER_ENTT_INCLUDE_DIR)
 set(_container_entt_pins

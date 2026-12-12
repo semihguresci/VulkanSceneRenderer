@@ -84,6 +84,14 @@ build, `ENABLE_PHYSICS` and `ENABLE_ROBOTICS_URDF` independently select
 Jolt simulation and TinyXML2-based URDF support. Enabling both adds
 URDF physics bindings. The importer fixtures remain in the desktop suite.
 
+## Vulkan context without desktop dependencies
+
+The [Vulkan host example](../tests/platform/vulkan_context_lifecycle.cpp)
+submits offscreen frames with the desktop renderer's context and command
+buffers. See [ADR 0002](adr/0002-vulkan-runtime-boundary.md) for the build,
+GPU checks, supported scope and lifetime rules. This profile requires Vulkan
+1.4 and omits the editor, shader compiler and model importers.
+
 ## Requirements
 
 The following requirements apply to the desktop build.

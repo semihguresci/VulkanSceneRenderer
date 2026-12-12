@@ -9,7 +9,10 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 
 # vcpkg resolves manifest features during project(), before dependencies load.
 include(cmake/Options.cmake)
-if(CONTAINER_CPU_ONLY)
+if(CONTAINER_VULKAN_CONTEXT_ONLY)
+    set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON)
+    list(APPEND VCPKG_MANIFEST_FEATURES vulkan-context)
+elseif(CONTAINER_CPU_ONLY)
     set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON)
     if(ENABLE_TESTS)
         list(APPEND VCPKG_MANIFEST_FEATURES tests)
@@ -46,8 +49,19 @@ endif()
 
 # Include third-party dependencies
 include(cmake/Dependencies.cmake)
+if(CONTAINER_VULKAN_CONTEXT_ONLY AND MSVC)
+    add_compile_options(/utf-8 /bigobj)
+endif()
 
 add_subdirectory(src)
+if(CONTAINER_VULKAN_CONTEXT_ONLY)
+    if(ENABLE_TESTS)
+        enable_testing()
+        find_package(Python3 3.10 COMPONENTS Interpreter REQUIRED)
+        include(tests/platform/VulkanContext.cmake)
+    endif()
+    return()
+endif()
 
 # Shader compilation and asset generation (modular includes)
 include(cmake/Shaders.cmake)
