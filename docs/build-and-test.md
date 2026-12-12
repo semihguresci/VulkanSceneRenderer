@@ -77,6 +77,10 @@ round-trips an in-memory scene and checks the transitive CMake target graph.
 Negative controls inject a renderer dependency and a Vulkan link into a
 copy of that graph. The original source and build files stay unchanged.
 
+The [CPU SDK](cpu-sdk.md) exports a selected subset for external projects.
+The `installed_cpu_sdk` test installs it into a temporary directory, moves it
+and builds the example with the same compiler as the producer.
+
 Use the desktop presets for native IFC/IFCX and glTF import, asset
 preprocessing, rendered sensors, the editor, OpenVDB and SQLite twin
 history. The CPU profile excludes Jolt and URDF. In a separate desktop

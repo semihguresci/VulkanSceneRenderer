@@ -2,7 +2,8 @@ add_library(VulkanSceneRenderer_fingerprint
     utility/ContentFingerprint.cpp utility/DerivedAssetCache.cpp
     utility/PersistentPipelineCache.cpp)
 target_compile_features(VulkanSceneRenderer_fingerprint PUBLIC cxx_std_23)
-target_include_directories(VulkanSceneRenderer_fingerprint PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_include_directories(VulkanSceneRenderer_fingerprint PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>")
 
 add_library(VulkanSceneRenderer_review_project
     utility/BimConstructionSchedule.cpp
