@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Container/common/CommonVulkan.h"
 #include "Container/geometry/Vertex.h"
 #include "Container/scene/SceneAssetIdentity.h"
 #include "Container/scene/SceneProvider.h"

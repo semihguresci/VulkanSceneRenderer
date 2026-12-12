@@ -1,7 +1,7 @@
 #include "Container/renderer/pipeline/PreparedGraphicsPipelines.h"
 #include <Container/renderer/scene/PbrAuxiliaryPass.h>
 
-#include <Container/geometry/Vertex.h>
+#include <Container/renderer/pipeline/VertexInput.h>
 #include <Container/utility/AllocationManager.h>
 #include <Container/utility/FileLoader.h>
 #include <Container/utility/PipelineManager.h>
@@ -236,8 +236,8 @@ struct PbrAuxiliaryPass::Impl {
       stages[index].module = modules.modules[index];
       stages[index].pName = index == 0 ? "vertMain" : "fragMain";
     }
-    const auto binding = geometry::Vertex::bindingDescription();
-    const auto attributes = geometry::Vertex::attributeDescriptions();
+    const auto binding = vertexBindingDescription();
+    const auto attributes = vertexAttributeDescriptions();
     VkPipelineVertexInputStateCreateInfo vertexInput{
         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vertexInput.vertexBindingDescriptionCount = 1;

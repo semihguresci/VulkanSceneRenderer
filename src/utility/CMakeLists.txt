@@ -51,6 +51,7 @@ add_library(VulkanSceneRenderer_gpu_resource
     GeometryUploadBatch.cpp
     TextureMipUpload.cpp
     VulkanMemoryManager.cpp
+    vma_impl.cpp
     TextureManager.cpp
     MaterialSamplerKey.cpp
     TextureSamplingPlan.cpp

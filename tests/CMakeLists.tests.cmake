@@ -1,11 +1,5 @@
 enable_testing()
 
-add_executable(container_version_consumer tests/core/version_consumer.cpp)
-target_include_directories(container_version_consumer PRIVATE "${CMAKE_SOURCE_DIR}/include")
-target_compile_features(container_version_consumer PRIVATE cxx_std_23)
-add_test(NAME container_version_consumer COMMAND container_version_consumer)
-set_tests_properties(container_version_consumer PROPERTIES LABELS "cpu;core")
-
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(NAME render_queue_tests COMMAND "${Python3_EXECUTABLE}" -B
@@ -248,48 +242,8 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(gfx_capture_replay_smoke PROPERTIES
         LABELS "requires-vulkan;requires-display;gfxreconstruct" SKIP_RETURN_CODE 77)
 endif()
-find_package(GTest 1.18.0 EXACT CONFIG REQUIRED)
-container_core_include(GTest::gtest gtest/gtest.h CONTAINER_GTEST_INCLUDE_DIR)
-set(_container_googletest_pins
-    "gtest/gtest-assertion-result.h|c6264d766e880c30452da03c1cf783230f7152233612f13cebff6177f6527cec"
-    "gtest/gtest-death-test.h|d70139e593088f79c9f25ba528ce212fab3cdf9c350fb3cceaa91e1e94d6af00"
-    "gtest/gtest-matchers.h|7116aca6c9c224d8015bf74866e21994231f972a1af3bfceb6dc88e13e48690f"
-    "gtest/gtest-message.h|26f2e9ea9dc21b63eb78d4d3eed423ed00f28bdc6fccc735cff94da0e9c8c55f"
-    "gtest/gtest-param-test.h|7a246e017cb84010ae4bad5b6f789fb16941b4e46a130ffb8de9f328fa19ee78"
-    "gtest/gtest-printers.h|69428a5fa909fd7f8f3bfe1d4f1a8be9a260375bceab738b8813fa4c2f5c9ff4"
-    "gtest/gtest-spi.h|490f165098688c18d053a4ba57b2812bd97535b90af514f5a916116a230374ef"
-    "gtest/gtest-test-part.h|2ba7bcb638f82889a619d52a5e28d4f9dc0aefd718a590beabd35cce8c27550a"
-    "gtest/gtest-typed-test.h|d5c7a2853a4f250cd172f7d4218298f6aa9aa2df219210231e4877cd91bc7790"
-    "gtest/gtest.h|c6f886e33c2e426d6f634112b12b0041aa0bad85b9f897be853b083c14aea169"
-    "gtest/gtest_pred_impl.h|85e850e735a42ebb5f9a01a018708c1c0b9b7d83c94b14b7d5d29512c00b6ffd"
-    "gtest/gtest_prod.h|3c6301ef533db8686e474dd5a0de4d98a31cbb630e2273f712472d1be25aa261"
-    "gtest/internal/custom/gtest-port.h|5e06747c9e8b86e9d841fabd61c2f045b2bb1133716f127be4a963ced1c44e01"
-    "gtest/internal/custom/gtest-printers.h|b95afda2426e8c4f09c11d3296d522fb336b248c0da7e078388db4bb072c2166"
-    "gtest/internal/custom/gtest.h|21d20a1c64ea38c20c4b12337c261a1a18989d2a30710a83dfb5cd9a3bb3c55e"
-    "gtest/internal/custom/README.md|608ec5ac574a6e64e4fc2f4bce2cfc7ff753a04d6822d6ff96e43fff51c6ccc1"
-    "gtest/internal/gtest-death-test-internal.h|5a81ad35daf1049940c677b38c908945040cc25f07366b3ddf577ce72d8c44f1"
-    "gtest/internal/gtest-filepath.h|584be91365316bf97fa7e3fd9f21f595919c48691f0c87071d2b7f739aaabcc0"
-    "gtest/internal/gtest-internal.h|57b904e1b1763a9ac5f381db3717a92e285e707adf093d0f17c5cfc9603a6f34"
-    "gtest/internal/gtest-param-util.h|869ec29efd36f14b75446b06de5bd58491da2b77575d092e67cab3583bb10e7a"
-    "gtest/internal/gtest-port-arch.h|58ca63b3540d7752466cd34b6c87f9fb5605f5aa620fdabe0179e82f0c12e556"
-    "gtest/internal/gtest-port.h|19d5e5bfcba9fb952e46352218d626f6e1778ed5f6186cc6770bcfc7d8a672d0"
-    "gtest/internal/gtest-string.h|794b59f7afd2fbfb9fdfd133244903b4904e39d16d45253a85f1b89c196285ac"
-    "gtest/internal/gtest-type-util.h|94336b1703807db6d9d2b729b5a30cf53016fd236b14774af118467d27f94ad8"
-)
-foreach(_pin IN LISTS _container_googletest_pins)
-    string(REPLACE "|" ";" _pair "${_pin}")
-    list(GET _pair 0 _relative)
-    list(GET _pair 1 _expected)
-    container_check_core_file("${CONTAINER_GTEST_INCLUDE_DIR}/${_relative}" "${_expected}")
-endforeach()
-container_stage_selected_cpp_notice("${CONTAINER_GTEST_INCLUDE_DIR}" gtest GTest-1.18.0-LICENSE.txt
-    "9702de7e4117a8e2b20dafab11ffda58c198aede066406496bef670d40a22138")
-set(CONTAINER_GTEST_VERSION "1.18.0" CACHE INTERNAL "Verified test-only GoogleTest release" FORCE)
-file(SHA256 "${CMAKE_BINARY_DIR}/third_party_licenses/GTest-1.18.0-LICENSE.txt" _gtest_raw)
-file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/selected-test-dependencies.json"
-    CONTENT "{\"libraries\":[{\"name\":\"gtest\",\"version\":\"1.18.0\",\"notice\":\"GTest-1.18.0-LICENSE.txt\",\"sha256\":\"${_gtest_raw}\"}]}\n" @ONLY)
-
-find_package(Threads REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/TestDependencies.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/CpuComponents.cmake")
 
 add_executable(asl_pose_replay_tests ${CMAKE_SOURCE_DIR}/tests/asl/pose_replay_tests.cpp)
 target_link_libraries(asl_pose_replay_tests PRIVATE VulkanSceneRenderer_asl_pose GTest::gtest)
@@ -325,10 +279,6 @@ target_link_libraries(spz_gaussian_splat_tests PRIVATE
     VulkanSceneRenderer_geometry miniz::miniz ${CONTAINER_SPZ_ZSTD_TARGET} GTest::gtest_main)
 container_stage_runtime_dlls(spz_gaussian_splat_tests)
 add_test(NAME spz_gaussian_splat_tests COMMAND spz_gaussian_splat_tests)
-
-set(TESTS_DIR "${CMAKE_SOURCE_DIR}/tests")
-set(TEST_RESULTS_DIR "${CMAKE_BINARY_DIR}/test_results")
-file(MAKE_DIRECTORY ${TEST_RESULTS_DIR})
 
 if(Python3_Interpreter_FOUND AND ENABLE_PHYSICS)
     add_test(NAME physics_runtime_regression
@@ -523,71 +473,6 @@ add_test(
 set_tests_properties(physics_dependencies_config_tests PROPERTIES
     LABELS "physics;cpu;cmake" TIMEOUT 60)
 
-# ── Helper function ──────────────────────────────────────────────────────────
-# add_custom_test(TARGET_NAME SOURCE_FILE SHADER_DIR TEST_RESULTS_DIR [deps...])
-#
-# Creates a GTest executable with consistent properties.  Dependencies are
-# passed as additional arguments after TEST_RESULTS_DIR.
-# If SHADER_DIR is empty (""), the post-build shader copy step is skipped.
-function(add_custom_test TARGET_NAME SOURCE_FILE SHADER_DIR TEST_RESULTS_DIR)
-    set(extra_deps ${ARGN})
-
-    add_executable(${TARGET_NAME} ${SOURCE_FILE})
-
-    target_link_libraries(${TARGET_NAME} PRIVATE
-        ${extra_deps}
-        GTest::gtest
-        GTest::gtest_main
-    )
-    container_stage_runtime_dlls(${TARGET_NAME})
-
-    target_include_directories(${TARGET_NAME} PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
-    )
-
-    set_target_properties(${TARGET_NAME} PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests
-        RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_BINARY_DIR}/tests
-        RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/tests
-        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_BINARY_DIR}/tests
-        RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL ${CMAKE_BINARY_DIR}/tests
-        CXX_STANDARD 23
-        CXX_STANDARD_REQUIRED ON
-        CXX_EXTENSIONS OFF
-    )
-
-    add_test(
-        NAME ${TARGET_NAME}
-        COMMAND ${TARGET_NAME} --gtest_output=xml:${TEST_RESULTS_DIR}/${TARGET_NAME}.xml
-    )
-
-    # Copy shaders only when a shader directory is provided.
-    if(NOT "${SHADER_DIR}" STREQUAL "")
-        add_custom_command(
-            TARGET ${TARGET_NAME} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                ${SHADER_DIR}
-                $<TARGET_FILE_DIR:${TARGET_NAME}>/shaders
-            COMMENT "Copying shaders to output directory for ${TARGET_NAME}"
-        )
-    endif()
-endfunction()
-
-add_custom_test(async_model_preparation_tests
-    ${CMAKE_SOURCE_DIR}/tests/utility/async_model_preparation_tests.cpp "" ${TEST_RESULTS_DIR}
-    Threads::Threads)
-
-# ── CPU-only tests (no shaders needed) ───────────────────────────────────────
-
-add_custom_test(scene_asset_budget_tests
-    ${CMAKE_SOURCE_DIR}/tests/utility/scene_asset_budget_tests.cpp "" ${TEST_RESULTS_DIR})
-set_tests_properties(scene_asset_budget_tests PROPERTIES LABELS "cpu;scene;assets")
-
-add_custom_test(persistent_pipeline_cache_tests
-    ${CMAKE_SOURCE_DIR}/tests/utility/persistent_pipeline_cache_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_fingerprint Threads::Threads)
-set_tests_properties(persistent_pipeline_cache_tests PROPERTIES LABELS "cpu;vulkan")
-
 add_custom_test(a2ui_surface_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/a2ui_surface_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_a2ui)
@@ -626,28 +511,6 @@ if(ENABLE_VIDEO_ENCODER)
     set_target_properties(video_export_cancellation_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
     container_stage_runtime_dlls(video_export_cancellation_probe)
 endif()
-
-add_custom_test(review_project_tests
-    ${CMAKE_SOURCE_DIR}/tests/utility/review_project_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_review_project)
-set_tests_properties(review_project_tests PROPERTIES LABELS "cpu;editor;project")
-
-add_custom_test(bim_construction_schedule_tests
-    ${CMAKE_SOURCE_DIR}/tests/utility/bim_construction_schedule_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_review_project)
-target_compile_definitions(bim_construction_schedule_tests PRIVATE
-    CONTAINER_SCHEDULE_FIXTURES="${CMAKE_SOURCE_DIR}/tests/fixtures/measurement")
-set_tests_properties(bim_construction_schedule_tests PROPERTIES LABELS "cpu;editor;bim;project")
-
-add_custom_test(inspection_characteristics_tests
-    ${CMAKE_SOURCE_DIR}/tests/utility/inspection_characteristics_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_review_project)
-set_tests_properties(inspection_characteristics_tests PROPERTIES LABELS "cpu;editor;project")
-
-add_custom_test(review_project_recovery_tests
-    ${CMAKE_SOURCE_DIR}/tests/utility/review_project_recovery_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_review_project)
-set_tests_properties(review_project_recovery_tests PROPERTIES LABELS "cpu;editor;project")
 
 add_custom_test(geometry_upload_plan_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/geometry_upload_plan_tests.cpp "" ${TEST_RESULTS_DIR}
@@ -2136,10 +1999,6 @@ add_custom_test(material_references_tests
 )
 set_tests_properties(material_references_tests PROPERTIES LABELS "editor;gltf;material;cpu" TIMEOUT 60)
 
-add_custom_test(edit_history_tests
-    ${CMAKE_SOURCE_DIR}/tests/utility/edit_history_tests.cpp "" ${TEST_RESULTS_DIR}
-    Dep_Math
-)
 add_custom_test(scene_edit_history_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/scene_edit_history_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_scene
@@ -2179,7 +2038,7 @@ add_custom_test(camera_projection_controls_tests
     VulkanSceneRenderer_ui
 )
 set_tests_properties(camera_projection_controls_tests PROPERTIES LABELS "editor;cpu;gltf;camera" TIMEOUT 120)
-set_tests_properties(edit_history_tests scene_edit_history_tests scene_graph_edit_tests
+set_tests_properties(scene_edit_history_tests scene_graph_edit_tests
     PROPERTIES LABELS "editor;cpu" TIMEOUT 60)
 
 if(ENABLE_PHYSICS)
@@ -3801,10 +3660,8 @@ target_sources(renderer_mcp_measurement_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/renderer/core/RendererMcpMeasurement.cpp
 )
 
-add_custom_test(bim_robotics_scene_tests
-    ${TESTS_DIR}/robotics/bim_robotics_scene_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_robotics_scene VulkanSceneRenderer_geometry
-)
+# Extend the shared semantic scene cases with the native IFC/IFCX importers.
+target_link_libraries(bim_robotics_scene_tests PRIVATE VulkanSceneRenderer_geometry)
 target_sources(bim_robotics_scene_tests PRIVATE
     ${TESTS_DIR}/robotics/bim_robotics_sample_tests.cpp
     ${TESTS_DIR}/robotics/bim_robotics_units_tests.cpp
@@ -3818,11 +3675,6 @@ target_compile_definitions(bim_robotics_usd_tests PRIVATE
     CONTAINER_ROBOTICS_FIXTURES="${TESTS_DIR}/fixtures/robotics")
 set_tests_properties(bim_robotics_usd_tests PROPERTIES
     LABELS "robotics;cpu" TIMEOUT 30)
-
-add_custom_test(bim_sensor_label_tests
-    ${TESTS_DIR}/robotics/bim_sensor_label_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_robotics_scene Vulkan::Headers nlohmann_json::nlohmann_json
-)
 
 add_custom_test(sensor_camera_tests
     ${TESTS_DIR}/robotics/sensor_camera_tests.cpp "" ${TEST_RESULTS_DIR}
@@ -3902,33 +3754,8 @@ add_custom_test(bop_model_geometry_tests
 target_sources(bop_model_geometry_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/renderer/core/BopModelGeometry.cpp)
 set_tests_properties(bop_model_geometry_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
-set_tests_properties(bim_sensor_label_tests sensor_camera_tests collision_sensor_camera_tests sensor_camera_dataset_tests
+set_tests_properties(sensor_camera_tests collision_sensor_camera_tests sensor_camera_dataset_tests
     PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
-
-add_custom_test(dataset_simulation_report_tests
-    ${TESTS_DIR}/robotics/dataset_simulation_report_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_robotics_dataset VulkanSceneRenderer_robotics_sensors
-)
-target_include_directories(dataset_simulation_report_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/robotics)
-
-add_custom_test(robotics_dataset_reader_tests
-    ${TESTS_DIR}/robotics/robotics_dataset_reader_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_robotics_dataset VulkanSceneRenderer_fingerprint
-)
-set_tests_properties(dataset_simulation_report_tests robotics_dataset_reader_tests
-    PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
-
-add_custom_test(twin_replay_tests
-    ${TESTS_DIR}/robotics/twin_replay_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_robotics_twin
-)
-set_tests_properties(twin_replay_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
-
-add_custom_test(twin_ingest_tests
-    ${TESTS_DIR}/robotics/twin_ingest_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_robotics_twin
-)
-set_tests_properties(twin_ingest_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
 
 if(Python3_Interpreter_FOUND)
     add_test(NAME sensor_annotation_formats_tests
@@ -4197,11 +4024,8 @@ if(Python3_Interpreter_FOUND)
     endif()
 endif()
 
-add_custom_test(bim_collision_geometry_tests
-    ${TESTS_DIR}/robotics/bim_collision_geometry_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_robotics_collision_geometry VulkanSceneRenderer_robotics_scene VulkanSceneRenderer_geometry
-)
-target_sources(bim_collision_geometry_tests PRIVATE ${TESTS_DIR}/robotics/bim_walkability_tests.cpp)
+target_link_libraries(bim_collision_geometry_tests PRIVATE VulkanSceneRenderer_geometry)
+target_sources(bim_collision_geometry_tests PRIVATE ${TESTS_DIR}/robotics/bim_ifc_collision_tests.cpp)
 
 add_custom_test(bim_asset_cache_tests
     ${TESTS_DIR}/robotics/bim_asset_cache_tests.cpp "" ${TEST_RESULTS_DIR}
@@ -4209,21 +4033,6 @@ add_custom_test(bim_asset_cache_tests
 )
 target_compile_definitions(bim_asset_cache_tests PRIVATE
     CONTAINER_ROBOTICS_FIXTURES="${TESTS_DIR}/fixtures/robotics")
-
-add_custom_test(raycast_lidar_tests
-    ${TESTS_DIR}/robotics/raycast_lidar_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_robotics_sensors
-)
-
-add_custom_test(drive_sensor_tests
-    ${TESTS_DIR}/robotics/drive_sensor_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_robotics_sensors
-)
-
-add_custom_test(drive_actuation_tests
-    ${TESTS_DIR}/robotics/drive_actuation_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_robotics_drive
-)
 
 if(ENABLE_ROBOTICS_URDF)
     add_custom_test(urdf_runtime_tests

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the generated CMake dependency graph for the headless robotics modules."""
+"""Check the generated CMake dependency graph for robotics and the CPU profile."""
 
 import argparse
 from collections import deque
@@ -22,6 +22,7 @@ CORE = {
     "robotics_collision_geometry": {"robotics_scene"},
     "robotics_usd": {"robotics_scene", "robotics_collision_geometry", "fingerprint"},
 }
+FOUNDATION = {"fingerprint": set(), "review_project": {"fingerprint"}}
 PHYSICS = {
     "physics_world": set(),
     "robotics_collision": {"physics_world", "robotics_collision_geometry", "robotics_scene"},
@@ -43,6 +44,12 @@ SDK_LIBRARY = re.compile(
     r'(?:^|[\s"/\\])(?:-l|lib)?'
     r'(?:rclcpp|rcl|rosidl[\w_]*|rmw[\w_]*|tf2_ros|isaac_?(?:sim|lab)|omni\.isaac[\w.]*)'
     r'(?:$|[\s".-])',
+    re.IGNORECASE,
+)
+GRAPHICS_LIBRARY = re.compile(
+    r'(?:^|[\s"/\\])(?:-l|lib)?'
+    r'(?:vulkan(?:-1)?|vulkanmemoryallocator|vma|vk_mem_alloc|glfw(?:3(?:dll)?)?|imgui|slang(?:-compiler)?)'
+    r'(?:$|[\s".:-])',
     re.IGNORECASE,
 )
 
@@ -82,12 +89,35 @@ def paths_from(start, graph):
     return paths
 
 
-def check(build, config, physics, urdf):
-    targets = load_targets(build, config)
+def check_cpu_surface(targets, expected):
+    for module in expected:
+        name = "cpu_headers_" + module
+        if targets.get(name, {}).get("type") != "OBJECT_LIBRARY":
+            raise ValueError(f"Missing standalone public header checks for {module}.")
+    disabled = EDITOR | {"Jolt", "Dep_VulkanCore", "Dep_Windowing",
+                         "shaders", "generate_models", "copy_materials", "copy_hdr", "stage_runtime_assets",
+                         "ContainerCapture", "ContainerCaptureClient", "OpenVdbTool", "OpenVdbTransportRender"}
+    for name, target in targets.items():
+        if (name in disabled or GRAPHICS_LIBRARY.search(name)
+                or (name.startswith(PREFIX) and name.removeprefix(PREFIX) not in expected)
+                or (name.startswith("BimRobotics") and name != "BimRoboticsDataset")):
+            raise ValueError(f"Unexpected target in the CPU profile: {name}.")
+        # Imported libraries are not always nodes in the codemodel. Check the
+        # resolved link lines, including cpu_header_consumer's full static closure.
+        for fragment in target.get("link", {}).get("commandFragments", []):
+            if fragment["role"] == "libraries" and GRAPHICS_LIBRARY.search(fragment["fragment"]):
+                raise ValueError(f"{name} links a graphics dependency: {fragment['fragment']}.")
+
+
+def check_targets(targets, physics, urdf, cpu_only=False):
     names = {target["id"]: name for name, target in targets.items()}
     graph = {name: [names[edge["id"]] for edge in target.get("dependencies", [])]
              for name, target in targets.items()}
     expected = dict(CORE)
+    if cpu_only:
+        if physics or urdf:
+            raise ValueError("The CPU profile does not include physics or URDF.")
+        expected.update(FOUNDATION)
     if physics:
         expected.update(PHYSICS)
     if urdf:
@@ -113,6 +143,17 @@ def check(build, config, physics, urdf):
         if suffix == "physics_world" and "Jolt" not in paths:
             raise ValueError(f"{name} must link the Jolt backend.")
         print(f"{name}: {', '.join(sorted(project_deps)) or '(no project-library dependencies)'}")
+
+    if cpu_only:
+        check_cpu_surface(targets, expected)
+    else:
+        owners = [name for name, target in targets.items()
+                  for source in target.get("sources", [])
+                  if Path(source["path"]).name == "vma_impl.cpp"]
+        if owners != [PREFIX + "gpu_resource"]:
+            raise ValueError(f"Expected a single VMA implementation in GPU resources, found: {owners}.")
+        if PREFIX + "gpu_resource" not in paths_from(PREFIX + "renderer", graph):
+            raise ValueError("The renderer does not link the GPU resource library.")
 
     optional = {
         "BimRoboticsCollision": physics,
@@ -141,12 +182,25 @@ def check(build, config, physics, urdf):
                         "twin_ingest_tests": "robotics_twin"}
     if physics:
         standalone_tests["physics_world_tests"] = "physics_world"
-    executables = {"BimRoboticsAssets": {"robotics_assets"},
-                   "BimRoboticsScene": {"robotics_scene"},
-                   "BimRoboticsUsd": {"robotics_usd"},
-                   "BimRoboticsDataset": {"robotics_dataset"},
-                   "BimRoboticsTwin": {"robotics_twin", "robotics_sensors", "geometry"},
-                   **{name: {module} for name, module in standalone_tests.items()}}
+    executables = {"BimRoboticsDataset": {"robotics_dataset"}}
+    if cpu_only:
+        standalone_tests.update({
+            "persistent_pipeline_cache_tests": "fingerprint",
+            "review_project_tests": "review_project",
+            "review_project_recovery_tests": "review_project",
+            "inspection_characteristics_tests": "review_project",
+            "bim_construction_schedule_tests": "review_project",
+            "bim_robotics_scene_tests": "robotics_scene",
+            "bim_sensor_label_tests": "robotics_scene",
+            "bim_collision_geometry_tests": "robotics_collision_geometry",
+        })
+        executables["cpu_header_consumer"] = set(expected)
+    else:
+        executables.update({"BimRoboticsAssets": {"robotics_assets"},
+                            "BimRoboticsScene": {"robotics_scene"},
+                            "BimRoboticsUsd": {"robotics_usd"},
+                            "BimRoboticsTwin": {"robotics_twin", "robotics_sensors", "geometry"}})
+    executables.update({name: {module} for name, module in standalone_tests.items()})
     if physics:
         executables["BimRoboticsCollision"] = {"robotics_assets", "robotics_collision", "robotics_diagnostics"}
         executables["BimRoboticsSim"] = {"robotics_assets", "robotics_sensors", "robotics_simulation"}
@@ -183,9 +237,10 @@ def main():
     parser.add_argument("--config", required=True)
     parser.add_argument("--physics", choices=("0", "1"), required=True)
     parser.add_argument("--urdf", choices=("0", "1"), required=True)
+    parser.add_argument("--cpu-only", action="store_true", help="Check the CPU profile and its public consumers")
     args = parser.parse_args()
     try:
-        check(args.build, args.config, args.physics == "1", args.urdf == "1")
+        check_targets(load_targets(args.build, args.config), args.physics == "1", args.urdf == "1", args.cpu_only)
     except (KeyError, OSError, ValueError) as error:
         parser.exit(1, f"Robotics module boundary check failed: {error}\n")
 

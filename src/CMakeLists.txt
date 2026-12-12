@@ -1,3 +1,23 @@
+add_library(VulkanSceneRenderer_fingerprint
+    utility/ContentFingerprint.cpp utility/DerivedAssetCache.cpp
+    utility/PersistentPipelineCache.cpp)
+target_compile_features(VulkanSceneRenderer_fingerprint PUBLIC cxx_std_23)
+target_include_directories(VulkanSceneRenderer_fingerprint PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+
+add_library(VulkanSceneRenderer_review_project
+    utility/BimConstructionSchedule.cpp
+    utility/InspectionCharacteristics.cpp
+    utility/ReviewProject.cpp
+    utility/ReviewProjectRecovery.cpp)
+target_compile_features(VulkanSceneRenderer_review_project PUBLIC cxx_std_23)
+target_link_libraries(VulkanSceneRenderer_review_project PUBLIC VulkanSceneRenderer_fingerprint
+    PRIVATE nlohmann_json::nlohmann_json)
+
+if(CONTAINER_CPU_ONLY)
+    add_subdirectory(robotics)
+    return()
+endif()
+
 add_library(VulkanSceneRenderer_Core
     ContainerCore.cpp
     app/Application.cpp
@@ -7,24 +27,9 @@ if(WIN32)
     target_link_libraries(VulkanSceneRenderer_Core PRIVATE dwmapi)
 endif()
 
-add_library(VulkanSceneRenderer_fingerprint
-    utility/ContentFingerprint.cpp utility/DerivedAssetCache.cpp
-    utility/PersistentPipelineCache.cpp)
-target_compile_features(VulkanSceneRenderer_fingerprint PUBLIC cxx_std_23)
-target_include_directories(VulkanSceneRenderer_fingerprint PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-
 add_library(VulkanSceneRenderer_render_setup renderer/scene/RenderSetup.cpp)
 target_compile_features(VulkanSceneRenderer_render_setup PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_render_setup PUBLIC VulkanSceneRenderer_fingerprint
-    PRIVATE nlohmann_json::nlohmann_json)
-
-add_library(VulkanSceneRenderer_review_project
-    utility/BimConstructionSchedule.cpp
-    utility/InspectionCharacteristics.cpp
-    utility/ReviewProject.cpp
-    utility/ReviewProjectRecovery.cpp)
-target_compile_features(VulkanSceneRenderer_review_project PUBLIC cxx_std_23)
-target_link_libraries(VulkanSceneRenderer_review_project PUBLIC VulkanSceneRenderer_fingerprint
     PRIVATE nlohmann_json::nlohmann_json)
 
 add_library(VulkanSceneRenderer_ifc_federation

@@ -18,7 +18,7 @@ Use the following targets. The robotics suffixes are under the
 | Target or suffix | Owns | Dependencies |
 | --- | --- | --- |
 | `clock` | Fixed ticks, fractional elapsed time and queued whole ticks. | C++ standard library. |
-| `scene` | Semantic entities and relationships, unit evidence, affine frame conversion and manifest I/O. | GLM. The implementation uses Vulkan headers for the CPU import model and nlohmann/json for the manifest. |
+| `scene` | Semantic entities and relationships, unit evidence, affine frame conversion and manifest I/O. | GLM, the CPU import model and nlohmann/json. |
 | `collision_geometry` | Immutable collision recipes, shared triangle data, support surfaces and walkability algorithms. | `scene`. The implementation reads the CPU import model. Walkability uses caller-supplied queries. |
 | `assets` | IFC/IFCX preprocessing and derived cache, source digests, semantic and collision data, and CPU render payload with optional GLB preview. | `scene`, `collision_geometry` and Vulkan headers for the public CPU render model. The implementation links geometry import, fingerprints, TinyGLTF and miniz. |
 | `drive` | Differential-drive kinematics, shaft/ground actuation and planar odometry covariance. | GLM. |
@@ -38,13 +38,13 @@ linking the scan or noise models. The renderer's `VulkanSceneRenderer_physics`
 target owns editor scene bindings and uses `VulkanSceneRenderer_physics_world`.
 There is no dependency from the robotics targets on the renderer frontend.
 
-The shared CMake configure requires the Vulkan SDK and Slang. Some CPU import
-types carry Vulkan declarations, so their compilation also needs Vulkan
-headers. The headless targets run on the CPU and build separately from the
-renderer executable and shaders. The outward adapter layer owns any ROS,
-Isaac or training dependency. The URDF option controls its CMake targets
-independently of Jolt. The shared vcpkg manifest may still provision TinyXML2
-when the option is off.
+The [CPU profile](../build-and-test.md#cpu-components) builds the
+computational subset without the graphics SDK. The vertex value type owns
+the packed layout. The renderer adapter owns Vulkan input declarations.
+The desktop profile still requires Vulkan and Slang to configure the
+importer-backed tools. It selects URDF independently of Jolt and also
+uses TinyXML2 for BIM validation. The outward adapter layer owns any ROS,
+Isaac or training dependency.
 
 ## Coordinate and unit contract
 

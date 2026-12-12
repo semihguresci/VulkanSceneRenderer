@@ -111,8 +111,7 @@ add_library(VulkanSceneRenderer_geometry
     ParametricCurve.cpp
     SweptDiskGeometry.cpp
     UsdLoader.cpp
-    tinygltf_impl.cpp
-    vma_impl.cpp)
+    tinygltf_impl.cpp)
 
 target_compile_features(VulkanSceneRenderer_geometry PUBLIC cxx_std_23 PRIVATE c_std_11)
 

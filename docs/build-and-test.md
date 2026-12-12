@@ -43,7 +43,50 @@ c++ -std=c++23 -I include tests/core/version_consumer.cpp -o version_consumer
 ./version_consumer
 ```
 
+## CPU components
+
+The `cpu-release` preset builds project persistence, a dataset CLI and
+selected robotics libraries on a host without a Vulkan SDK, Slang, GLFW,
+ImGui or a display. Use a fresh build directory. Set `VCPKG_ROOT` to a
+bootstrapped vcpkg checkout and use a C++23 compiler, Ninja, CMake 3.27+
+and Python 3.10+. On Windows use the Visual Studio developer shell.
+
+```sh
+cmake --preset cpu-release
+cmake --build out/build/cpu-release --parallel 4
+ctest --test-dir out/build/cpu-release --output-on-failure --no-tests=error
+```
+
+The preset sets `CONTAINER_CPU_ONLY=ON` before vcpkg runs. Its manifest
+selects GLM 1.0.3 and nlohmann/json 3.12.0. Tests add GoogleTest 1.18.0
+and use system threads. Add `-DENABLE_TESTS=OFF` at configure time to omit
+GoogleTest and the Python and CMake File API checks. No shaders, renderer
+assets, sample models or desktop runtime libraries are staged.
+
+| Targets | Supported operations |
+| --- | --- |
+| `VulkanSceneRenderer_fingerprint` | Content fingerprints, derived asset and pipeline cache records |
+| `VulkanSceneRenderer_review_project` | Review files and recovery, construction schedules, inspection characteristics |
+| `VulkanSceneRenderer_robotics_clock`, `VulkanSceneRenderer_robotics_drive` | Fixed ticks, kinematics and actuation |
+| `VulkanSceneRenderer_robotics_scene`, `VulkanSceneRenderer_robotics_collision_geometry`, `VulkanSceneRenderer_robotics_usd` | Semantic entities and manifests from in-memory models, collision recipes, walkability and USD export |
+| `VulkanSceneRenderer_robotics_sensors`, `VulkanSceneRenderer_robotics_dataset`, `VulkanSceneRenderer_robotics_twin` | Sensor calculations, dataset I/O, telemetry ingestion and replay |
+| `BimRoboticsDataset` | Dataset command-line operations |
+
+The test build compiles public headers separately, links a consumer that
+round-trips an in-memory scene and checks the transitive CMake target graph.
+Negative controls inject a renderer dependency and a Vulkan link into a
+copy of that graph. The original source and build files stay unchanged.
+
+Use the desktop presets for native IFC/IFCX and glTF import, asset
+preprocessing, rendered sensors, the editor, OpenVDB and SQLite twin
+history. The CPU profile excludes Jolt and URDF. In a separate desktop
+build, `ENABLE_PHYSICS` and `ENABLE_ROBOTICS_URDF` independently select
+Jolt simulation and TinyXML2-based URDF support. Enabling both adds
+URDF physics bindings. The importer fixtures remain in the desktop suite.
+
 ## Requirements
+
+The following requirements apply to the desktop build.
 
 - CMake 3.23 or newer.
 - Ninja on `PATH`, or an explicit `CMAKE_MAKE_PROGRAM`.

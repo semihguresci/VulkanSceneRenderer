@@ -255,16 +255,6 @@ target_compile_definitions(Dep_VulkanCore INTERFACE
     $<$<PLATFORM_ID:Windows>:WIN32_LEAN_AND_MEAN>
 )
 
-# -- Dep_Math: GLM with project-wide defines --------------------------------
-add_library(Dep_Math INTERFACE)
-target_include_directories(Dep_Math BEFORE INTERFACE "${CONTAINER_GLM_INCLUDE_DIR}")
-target_link_libraries(Dep_Math INTERFACE glm::glm-header-only)
-target_compile_definitions(Dep_Math INTERFACE
-    GLM_FORCE_COLUMN_MAJOR
-    GLM_FORCE_DEPTH_ZERO_TO_ONE
-    GLM_FORCE_RADIANS
-)
-
 # -- Dep_Windowing: GLFW ----------------------------------------------------
 add_library(Dep_Windowing INTERFACE)
 target_link_libraries(Dep_Windowing INTERFACE glfw)

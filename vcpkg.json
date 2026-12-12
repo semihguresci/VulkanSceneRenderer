@@ -1,44 +1,58 @@
 {
   "dependencies": [
-    "gtest",
-    "fmt",
-    "nlohmann-json",
-    "tinyxml2",
     "glm",
-    "earcut-hpp",
-    "manifold",
-    "glfw3",
-    {
-      "name": "imgui",
-      "features": [
-        "glfw-binding",
-        "vulkan-binding"
-      ]
-    },
-    "vulkan-memory-allocator",
-    "shader-slang",
-    {
-      "name": "tinygltf",
-      "default-features": false,
-      "features": [
-        "legacy-cpp"
-      ]
-    },
-    {
-      "name": "tinyexr",
-      "default-features": false,
-      "features": [
-        "legacy-cpp"
-      ]
-    },
-    "stb",
-    "mikktspace",
-    "spdlog",
-    "entt",
-    "materialx",
-    "zstd"
+    "nlohmann-json"
+  ],
+  "default-features": [
+    "desktop",
+    "tests"
   ],
   "features": {
+    "desktop": {
+      "description": "Renderer, importers, editor and desktop tools",
+      "dependencies": [
+        "fmt",
+        "tinyxml2",
+        "earcut-hpp",
+        "manifold",
+        "glfw3",
+        {
+          "name": "imgui",
+          "features": [
+            "glfw-binding",
+            "vulkan-binding"
+          ]
+        },
+        "vulkan-memory-allocator",
+        "shader-slang",
+        {
+          "name": "tinygltf",
+          "default-features": false,
+          "features": [
+            "legacy-cpp"
+          ]
+        },
+        {
+          "name": "tinyexr",
+          "default-features": false,
+          "features": [
+            "legacy-cpp"
+          ]
+        },
+        "stb",
+        "mikktspace",
+        "spdlog",
+        "entt",
+        "materialx",
+        "zstd"
+      ]
+    },
+    "tests": {
+      "description": "GoogleTest for the native test suites",
+      "dependencies": [
+        "gtest"
+      ]
+    },
     "openvdb": {
       "description": "OpenVDB volume import, rendering and voxel/SDF processing",
       "dependencies": [

@@ -1,5 +1,4 @@
 #include "Container/renderer/pipeline/GraphicsPipelineBuilder.h"
-#include "Container/geometry/Model.h"
 #include "Container/renderer/bim/BimLightingOverlayRecorder.h"
 #include "Container/renderer/bim/BimSunHoursOverlay.h"
 #include "Container/renderer/debug/DebugOverlayRenderer.h"
@@ -8,6 +7,7 @@
 #include "Container/renderer/forward/ForwardRasterPipelineBridge.h"
 #include "Container/renderer/lighting/DdgiDeviceSupport.h"
 #include "Container/renderer/lighting/LightPushConstants.h"
+#include "Container/renderer/pipeline/VertexInput.h"
 #include "Container/utility/FileLoader.h"
 #include "Container/utility/Logger.h"
 #include "Container/utility/PipelineManager.h"
@@ -278,8 +278,8 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
       makeStage(tlFrag, VK_SHADER_STAGE_FRAGMENT_BIT)};
 
   // ---- vertex input states --------------------------------------------------
-  const auto bindingDesc = container::geometry::Vertex::bindingDescription();
-  const auto attribDescs = container::geometry::Vertex::attributeDescriptions();
+  const auto bindingDesc = vertexBindingDescription();
+  const auto attribDescs = vertexAttributeDescriptions();
 
   // Pipeline variants intentionally use the smallest vertex layout each shader
   // needs. Depth and shadow passes skip normal/tangent attributes, while the

@@ -1,0 +1,60 @@
+name: CPU components
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-only:
+    name: CPU libraries without graphics development packages
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install only the native build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build python3 ca-certificates curl git pkg-config zip unzip tar
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/vcpkg
+          ref: 5f8c424e267b7360d451df406eeefb3767985b17
+          path: out/cpu-vcpkg
+          filter: blob:none
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Configure, build and test in a clean container
+        run: |
+          export VCPKG_ROOT="$PWD/out/cpu-vcpkg"
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+          cmake --preset cpu-release
+          build=out/build/cpu-release
+          for include in /usr/include "$build/vcpkg_installed/x64-linux/include"; do
+            for header in vulkan/vulkan.h vk_mem_alloc.h GLFW/glfw3.h imgui.h slang.h; do
+              if [[ -e "$include/$header" ]]; then
+                echo "Unexpected graphics development file $include/$header" >&2
+                exit 1
+              fi
+            done
+          done
+          if command -v slangc || [[ -e "$build/vcpkg_installed/x64-linux/tools/shader-slang/slangc" ]]; then
+            echo "Unexpected Slang compiler" >&2
+            exit 1
+          fi
+          cmake --build "$build" --parallel 4
+          ctest --test-dir "$build" --output-on-failure --no-tests=error
