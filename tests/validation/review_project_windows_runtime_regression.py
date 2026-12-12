@@ -169,7 +169,12 @@ def build_probe(build, work):
         '    auto request = std::exchange(review_project_test::recoveryRequest, std::nullopt);\n'
         '    if (!request) request = gui.consumeReviewRecoveryRequest();\n    if (request) {')
     atomic = (REPO / 'include/Container/utility/AtomicFile.h').read_text(encoding='utf-8')
-    function = atomic[atomic.index('inline void writeFileAtomically('):atomic.index('} // namespace container::util')]
+    # The string convenience wrapper delegates to the streaming writer. Keep both
+    # private so only recovery descriptor writes hit the interruption barrier.
+    start = atomic.rindex('template <', 0, atomic.index('inline void streamFileAtomically('))
+    function = atomic[start:atomic.index('} // namespace container::util')]
+    function = replace_once(function, 'inline void streamFileAtomically(', 'inline void streamTestDescriptor(')
+    function = replace_once(function, '  streamFileAtomically(path,', '  streamTestDescriptor(path,')
     function = replace_once(function, 'inline void writeFileAtomically(', 'inline void publishTestDescriptor(')
     boundary = '    file = INVALID_HANDLE_VALUE;\n    if (publication == AtomicFilePublication::CreateNew) {'
     function = replace_once(function, boundary, '    file = INVALID_HANDLE_VALUE;\n' + CRASH_BARRIER +
