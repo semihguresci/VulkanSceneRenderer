@@ -84,10 +84,30 @@ VulkanSceneRenderer.exe --auto-exposure --capture-frame 32 --screenshot viewport
 VulkanSceneRenderer.exe --render-technique path-tracing --path-spp 8 --path-sample-series 4,16,64 --screenshot reference.exr
 ```
 
+Use `--screenshot-offscreen` for batch export without a window or Vulkan
+presentation surface. The command renders at the requested window dimensions
+into a regular Vulkan image and defaults to Lit. PNG uses the viewport
+composition with tone mapping and grading. EXR preserves the scene-linear
+export behavior. Both sidecars record `"captureTarget": "offscreen"`.
+The editor and windowed CLI remain available for PNGs that include the UI.
+
+```text
+VulkanSceneRenderer.exe --model room.glb --width 1600 --height 900 --screenshot-offscreen --screenshot viewport.png
+VulkanSceneRenderer.exe --model room.glb --render-technique path-tracing --path-sample-series 4,16,64 --screenshot-offscreen --screenshot reference.exr
+```
+
 With `--capture-sequence`, schedule images and telemetry on frames that render.
 If the sequence skips a requested frame or leaves the window minimized at that
 frame, the command reports the frame and exits with an error. Earlier captures
-stay available.
+stay available. An offscreen sequence can resize its target using `resize`.
+Window minimization and swapchain events require a windowed capture.
+
+Run `screenshot_offscreen_gpu_regression` with
+`CONTAINER_RUN_GPU_SCREENSHOT_OFFSCREEN=1` and the Khronos Vulkan validation
+layer to check full-frame PNG and EXR output before and after a target resize
+and reuse of both frame slots. The test runs without a desktop session.
+Use `--compare-windowed` when running the script directly to also check
+parity with windowed exports and UI-inclusive PNG on a machine with a desktop.
 
 `--capture-data` writes `scene.data.exr` and `scene.data.json` alongside the
 regular `scene.exr` from the same frame. It requires a primary glTF or GLB

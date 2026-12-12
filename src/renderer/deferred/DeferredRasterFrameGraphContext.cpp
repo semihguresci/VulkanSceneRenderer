@@ -250,7 +250,8 @@ void DeferredRasterFrameGraphContext::afterGraphExecution(
   recordScreenshotCaptureCopy({.commandBuffer = cmd,
                                .sourceImage = p.screenshot.sourceImage,
                                .readbackBuffer = p.screenshot.readbackBuffer,
-                               .extent = p.screenshot.extent});
+                               .extent = p.screenshot.extent,
+                               .sourceLayout = p.screenshot.sourceLayout});
 }
 
 } // namespace container::renderer

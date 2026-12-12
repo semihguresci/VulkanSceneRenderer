@@ -5368,31 +5368,48 @@ bool RendererFrontend::gfxCaptureComplete() const {
 }
 
 void RendererFrontend::handleResize(std::optional<VkFormat> requestedFormat) {
-  recreateSwapchain(requestedFormat, false);
+  recreateRenderTargets(requestedFormat, false);
 }
 
-void RendererFrontend::recreateSwapchain(std::optional<VkFormat> requestedFormat,
-                                         bool rebuildSceneResources) {
+void RendererFrontend::resizeOffscreen(VkExtent2D extent) {
+  recreateRenderTargets(std::nullopt, false, extent);
+}
+
+void RendererFrontend::recreateRenderTargets(std::optional<VkFormat> requestedFormat,
+                                              bool rebuildSceneResources,
+                                              std::optional<VkExtent2D> offscreenExtent) {
+  auto& swapchain = svc_.swapChainManager;
+  const VkExtent2D previousExtent = swapchain.extent();
+  const bool offscreen = swapchain.offscreen();
+  const bool offscreenSizeChanged = offscreenExtent &&
+      (offscreenExtent->width != previousExtent.width || offscreenExtent->height != previousExtent.height);
+  if (offscreen && !offscreenSizeChanged && !rebuildSceneResources)
+    return;
+
   gpu::requireVkSuccess(vkDeviceWaitIdle(svc_.ctx.deviceWrapper->device()),
-                        "Could not retire frames before recreating the swapchain");
+                        "Could not retire frames before recreating render targets");
   if (subs_.rendererTelemetry)
     subs_.rendererTelemetry->noteDeviceWaitIdle();
 
-  auto& swapchain = svc_.swapChainManager;
   const VkFormat previousFormat = swapchain.imageFormat();
-  const VkExtent2D previousExtent = swapchain.extent();
   const size_t previousImageCount = swapchain.imageCount();
   if (subs_.gaussianSplatPass) {
     for (uint32_t image = 0; image < previousImageCount; ++image)
       (void)subs_.gaussianSplatPass->captureFrame(image, {});
   }
-  if (!swapchain.recreate(requestedFormat))
-    return;
-  if (subs_.rendererTelemetry)
-    subs_.rendererTelemetry->noteSwapchainRecreate();
-
-  updateSwapchainRendering(previousFormat);
-  swapchain.createFramebuffers(resources_.renderPasses.postProcess);
+  if (offscreen) {
+    if (offscreenSizeChanged)
+      swapchain.resizeOffscreen(*offscreenExtent);
+  } else {
+    if (!swapchain.recreate(requestedFormat))
+      return;
+    if (subs_.rendererTelemetry)
+      subs_.rendererTelemetry->noteSwapchainRecreate();
+  }
+  if (!offscreen || offscreenSizeChanged) {
+    updateSwapchainRendering(previousFormat);
+    swapchain.createFramebuffers(resources_.renderPasses.postProcess);
+  }
   frame_.imagesInFlight.assign(swapchain.imageCount(), VK_NULL_HANDLE);
   invalidateDepthVisibilityFrames();
 
@@ -5457,20 +5474,22 @@ void RendererFrontend::recoverFsrFrame(uint32_t imageIndex, std::string_view rea
   if (subs_.bimManager)
     subs_.bimManager->discardViewportCulling(imageIndex);
 
-  // Retire the acquire signal without submitting the incomplete scene frame.
-  // Swapchain recreation waits for this operation before retiring the image.
-  VkSemaphoreSubmitInfo acquireWait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-  acquireWait.semaphore = subs_.frameSyncManager->imageAvailable(frame_.currentFrame);
-  acquireWait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-  VkSubmitInfo2 release{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-  release.waitSemaphoreInfoCount = 1;
-  release.pWaitSemaphoreInfos = &acquireWait;
-  if (vkQueueSubmit2(svc_.ctx.deviceWrapper->graphicsQueue(), 1, &release, VK_NULL_HANDLE) != VK_SUCCESS)
-    throw std::runtime_error("Failed to retire the acquired image after an FSR failure");
+  if (!svc_.swapChainManager.offscreen()) {
+    // Retire the acquire signal without submitting the incomplete scene frame.
+    // Swapchain recreation waits for this operation before retiring the image.
+    VkSemaphoreSubmitInfo acquireWait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    acquireWait.semaphore = subs_.frameSyncManager->imageAvailable(frame_.currentFrame);
+    acquireWait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkSubmitInfo2 release{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    release.waitSemaphoreInfoCount = 1;
+    release.pWaitSemaphoreInfos = &acquireWait;
+    if (vkQueueSubmit2(svc_.ctx.deviceWrapper->graphicsQueue(), 1, &release, VK_NULL_HANDLE) != VK_SUCCESS)
+      throw std::runtime_error("Failed to retire the acquired image after an FSR failure");
+  }
 
   fsrNativeFallback_ = FsrNativeFallback{upscaleResourceRequest_.selection, std::string(reason)};
   container::log::ContainerLogger::instance().renderer()->warn("{}; restoring native rendering", reason);
-  recreateSwapchain(std::nullopt, true);
+  recreateRenderTargets(std::nullopt, true);
 }
 
 void RendererFrontend::updateOpenVdbSequence() {
@@ -10411,6 +10430,8 @@ void RendererFrontend::writePendingScreenshot(uint32_t frameSlot, const FrameRec
                           {"build", rendererBuildMetadata()},
                           {"sceneRevisions", captureSceneRevisions()},
                           {"includesUi", !screenshot_.sceneLinear && !screenshot_.viewportOnly && subs_.guiManager != nullptr}};
+  if (svc_.swapChainManager.offscreen())
+    metadata["captureTarget"] = "offscreen";
   appendBimFloorPlanTelemetry(metadata, &params);
   appendBimServiceRouteTelemetry(metadata, &params);
   appendRecordedBimFloorPlanTelemetry(metadata);
@@ -13922,6 +13943,8 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
     p.screenshot.viewportOnly = screenshot_.viewportOnly;
     p.screenshot.sceneLinear = screenshot_.sceneLinear;
     p.screenshot.sourceImage = svc_.swapChainManager.image(imageIndex);
+    if (svc_.swapChainManager.offscreen())
+      p.screenshot.sourceLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     if (frame_.currentFrame < screenshot_.readbacks.size()) {
       p.screenshot.readbackBuffer =
           screenshot_.readbacks[frame_.currentFrame].readbackBuffer.buffer;

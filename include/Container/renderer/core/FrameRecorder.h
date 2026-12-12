@@ -400,6 +400,7 @@ struct FrameScreenshotCapture {
   VkExtent2D extent{};
   FrameSensorTimestamps sensorTimestamps{};
   FrameBimFloorPlanRecording *bimFloorPlanRecording{nullptr};
+  VkImageLayout sourceLayout{VK_IMAGE_LAYOUT_PRESENT_SRC_KHR};
 };
 
 struct FramePassServices {

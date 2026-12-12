@@ -80,10 +80,11 @@ Application::~Application() {
 }
 
 void Application::run() {
-  if (config_.sensorHeadless) {
-    if ((!config_.sensorCameraPlayback && config_.sensorGltfLabelTemplate.empty()) ||
-        config_.enableGui || config_.gfxrecon.enabled())
-      throw std::invalid_argument("Offscreen Vulkan capture requires a sensor job with no editor UI or live GPU recording");
+  if (config_.offscreenCapture) {
+    const bool captureRequested = config_.sensorCameraPlayback ||
+        !config_.sensorGltfLabelTemplate.empty() || !config_.screenshotCapturePath.empty();
+    if (!captureRequested || config_.enableGui || config_.gfxrecon.enabled())
+      throw std::invalid_argument("Offscreen Vulkan capture requires an export job with no editor UI or live GPU recording");
     inputManager_ = std::make_unique<container::window::InputManager>();
   } else {
     initWindow();
@@ -178,7 +179,7 @@ void Application::initVulkan() {
   pipelineManager_ = std::make_unique<container::gpu::PipelineManager>(
       ctx.deviceWrapper->device());
 
-  if (config_.sensorHeadless) {
+  if (config_.offscreenCapture) {
     swapChainManager_ = std::make_unique<container::gpu::SwapChainManager>(
         ctx.deviceWrapper->physicalDevice(), ctx.deviceWrapper->device(),
         VkExtent2D{config_.windowWidth, config_.windowHeight}, config_.maxFramesInFlight);
@@ -290,10 +291,11 @@ void Application::screenshotCaptureLoop() {
   // desktop cursor. Explicit capture events still drive viewport interaction.
   const bool useLiveViewportInput = config_.windowVisible && config_.enableGui && !scriptedViewport;
 
-  for (uint32_t frameNumber = 1; !window_->shouldClose() &&
+  for (uint32_t frameNumber = 1; (!window_ || !window_->shouldClose()) &&
        (captureSampleSeries ? checkpoint != sampleSeries.end() : frameNumber <= captureFrame);
        ++frameNumber) {
-    window_->pollEvents();
+    if (window_)
+      window_->pollEvents();
     renderer_->processInput(captureSampleSeries ? 0.0f : fixedDt, useLiveViewportInput);
     bool skip = false;
     bool waitForComfyUi = false;
@@ -303,6 +305,9 @@ void Application::screenshotCaptureLoop() {
     const bool telemetryThisFrame = sequence && sequence->capturesTelemetry(frameNumber);
     if (sequence) {
       const auto sample = sequence->sample(frameNumber);
+      if (!window_ && (sample.event.minimized || sample.event.swapchainFormat ||
+                       sample.event.acquireOutOfDate || sample.event.presentSuboptimal))
+        throw std::invalid_argument("Window and swapchain events require a windowed capture");
       const bool minimizedThisFrame = sample.event.minimized.value_or(minimized);
       skip = sample.event.skip || minimizedThisFrame;
       if (skip && !config_.screenshotCapturePath.empty() && (sequenceImageThisFrame || telemetryThisFrame)) {
@@ -321,10 +326,14 @@ void Application::screenshotCaptureLoop() {
           window_->restore();
       }
       if (sample.event.resize) {
-        window_->setSize(static_cast<int>(sample.event.resize->x),
-                         static_cast<int>(sample.event.resize->y));
-        window_->pollEvents();
-        resizePending = true;
+        if (window_) {
+          window_->setSize(static_cast<int>(sample.event.resize->x),
+                           static_cast<int>(sample.event.resize->y));
+          window_->pollEvents();
+          resizePending = true;
+        } else {
+          renderer_->resizeOffscreen({sample.event.resize->x, sample.event.resize->y});
+        }
       }
       if (sample.event.swapchainFormat)
         requestedSwapchainFormat = captureSwapchainFormat(*sample.event.swapchainFormat);
@@ -342,8 +351,9 @@ void Application::screenshotCaptureLoop() {
       if (skip) throw std::runtime_error("Cannot wait for ComfyUI on a skipped capture frame");
       const auto deadline = std::chrono::steady_clock::now() + 30s;
       while (renderer_->comfyUiCapturePending()) {
-        window_->pollEvents();
-        if (window_->shouldClose() || std::chrono::steady_clock::now() >= deadline)
+        if (window_)
+          window_->pollEvents();
+        if ((window_ && window_->shouldClose()) || std::chrono::steady_clock::now() >= deadline)
           throw std::runtime_error("Capture timed out waiting for ComfyUI");
         renderer_->drawFrame(framebufferResized_);
         std::this_thread::sleep_for(10ms);

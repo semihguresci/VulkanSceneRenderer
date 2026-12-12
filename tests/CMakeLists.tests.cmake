@@ -4395,6 +4395,15 @@ if((WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND Python3_Interpreter_FOUND)
     set_tests_properties(swapchain_capture_clipping_gpu_regression PROPERTIES
         LABELS "requires-vulkan;requires-display;visual-regression"
         RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 1200)
+
+    add_test(NAME screenshot_offscreen_gpu_regression
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${TEST_VALIDATION_DIR}/screenshot_offscreen_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+            --output "${TEST_RESULTS_DIR}/screenshot-offscreen")
+    set_tests_properties(screenshot_offscreen_gpu_regression PROPERTIES
+        LABELS "requires-vulkan;visual-regression"
+        RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
 
 if(WIN32 AND Python3_Interpreter_FOUND)

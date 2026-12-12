@@ -17,7 +17,7 @@ void recordScreenshotCaptureCopy(const ScreenshotCopyInputs& inputs) {
   VkImageMemoryBarrier toTransfer{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
   toTransfer.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
   toTransfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-  toTransfer.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  toTransfer.oldLayout = inputs.sourceLayout;
   toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
   toTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -48,14 +48,16 @@ void recordScreenshotCaptureCopy(const ScreenshotCopyInputs& inputs) {
                        VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &hostRead,
                        0, nullptr);
 
-  VkImageMemoryBarrier toPresent = toTransfer;
-  toPresent.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-  toPresent.dstAccessMask = 0;
-  toPresent.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-  toPresent.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  const bool colorTarget = inputs.sourceLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  VkImageMemoryBarrier toSource = toTransfer;
+  toSource.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+  toSource.dstAccessMask = colorTarget ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0;
+  toSource.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  toSource.newLayout = inputs.sourceLayout;
   vkCmdPipelineBarrier(inputs.commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0,
-                       nullptr, 1, &toPresent);
+                       colorTarget ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                                   : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                       0, 0, nullptr, 0, nullptr, 1, &toSource);
 }
 
 void recordLinearCaptureHostBarrier(VkCommandBuffer commandBuffer, VkBuffer readbackBuffer) {
