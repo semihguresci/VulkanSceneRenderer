@@ -1,0 +1,77 @@
+#include <Container/ContainerCore.h>
+#include <Container/robotics/DifferentialDrive.h>
+#include <Container/robotics/SimClock.h>
+#include <Container/utility/ContentFingerprint.h>
+#include <Container/utility/ReviewProject.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <stdexcept>
+
+container::Version runtimeVersion(const container::ContainerCore& core) noexcept;
+
+namespace {
+
+void reviewCamera() {
+  using namespace container::util;
+  const std::filesystem::path directory = "cpu-sdk-data";
+  const auto projectFile = directory / "inspection.vsrproject";
+  ReviewProject project;
+  project.sources.push_back({.key = "inspection", .path = "inspection.gltf",
+      .fingerprint = FingerprintFileContent(directory / "inspection.gltf"), .gltfScene = 0});
+  project.selection = ReviewProjectSelection{.sourceKey = "inspection",
+      .fingerprint = ReviewProjectSourceRevision(project.sources.front()), .gltfSourceNode = 0, .gltfScene = 0};
+
+  ContentFingerprint saved;
+  SaveReviewProject(projectFile, project, &saved);
+  const auto loaded = LoadReviewProject(projectFile);
+  if (loaded.sources.size() != 1 || loaded.selection != project.selection ||
+      InspectReviewProjectSource(loaded.sources.front()).status != ReviewProjectSourceStatus::Identical)
+    throw std::runtime_error("The saved camera selection or source revision changed");
+
+  // An invalid edit must leave the last successful save intact.
+  project.sources.front().importScale = 0;
+  try {
+    SaveReviewProject(projectFile, project);
+    throw std::runtime_error("An invalid import scale was accepted");
+  } catch (const std::invalid_argument&) {
+    if (FingerprintFileContent(projectFile) != saved)
+      throw std::runtime_error("The rejected edit changed the project file");
+  }
+  std::cout << "Reopened the selected camera and rejected an invalid edit.\n";
+}
+
+void driveOneMetre() {
+  using namespace container::robotics;
+  SimClock clock(4);
+  const DifferentialDriveSettings settings;
+  const auto rates = differentialWheelRates(settings, {.linear = 1.0});
+  DrivePose pose;
+  clock.advance(std::chrono::seconds(1), [&](std::uint64_t, double seconds) {
+    const double leftMetres = rates.left * settings.wheelRadius * seconds;
+    const double rightMetres = rates.right * settings.wheelRadius * seconds;
+    pose = integrateWheelTravel(pose, settings.trackWidth, {leftMetres, rightMetres});
+  });
+  if (clock.tick() != 4 || std::abs(pose.position.x - 1.0) > 1e-9)
+    throw std::runtime_error("Unexpected simulated travel");
+  std::cout << "Drove " << pose.position.x << " m in " << clock.tick() << " ticks.\n";
+}
+
+} // namespace
+
+int main() try {
+  const auto version = runtimeVersion(container::ContainerCore{});
+  constexpr auto expected = container::kLibraryVersion;
+  if (version.major != expected.major || version.minor != expected.minor || version.patch != expected.patch)
+    throw std::runtime_error("Version mismatch between translation units");
+  std::cout << version.major << '.' << version.minor << '.' << version.patch << '\n';
+  reviewCamera();
+  driveOneMetre();
+  return 0;
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\n';
+  return 1;
+}

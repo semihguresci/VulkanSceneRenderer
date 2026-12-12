@@ -1,0 +1,7 @@
+{
+  "asset": { "version": "2.0" },
+  "scene": 0,
+  "scenes": [{ "nodes": [0] }],
+  "nodes": [{ "name": "Inspection camera", "camera": 0, "translation": [0, 1.5, 0] }],
+  "cameras": [{ "type": "perspective", "perspective": { "yfov": 0.8, "znear": 0.1 } }]
+}

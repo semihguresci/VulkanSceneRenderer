@@ -49,7 +49,7 @@ foreach(target IN ITEMS
         VulkanSceneRenderer_robotics_dataset
         VulkanSceneRenderer_robotics_twin)
     target_compile_features(${target} PUBLIC cxx_std_23)
-    target_include_directories(${target} PUBLIC ${CMAKE_SOURCE_DIR}/include)
+    target_include_directories(${target} PUBLIC "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>")
 endforeach()
 
 add_executable(BimRoboticsDataset ${CMAKE_SOURCE_DIR}/tools/bim_robotics_dataset.cpp)

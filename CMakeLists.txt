@@ -28,18 +28,28 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
 
 if(CONTAINER_CPU_ONLY)
+    if(BUILD_SHARED_LIBS)
+        message(FATAL_ERROR "The CPU SDK supports static libraries. Configure with -DBUILD_SHARED_LIBS=OFF.")
+    endif()
     include(cmake/CoreLibraryDependencies.cmake)
     if(MSVC)
         add_compile_options(/utf-8 /bigobj)
         add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
     endif()
     add_subdirectory(src)
+    include(cmake/CpuSdk.cmake)
     if(ENABLE_TESTS)
         enable_testing()
         find_package(Python3 3.10 COMPONENTS Interpreter REQUIRED)
         include(tests/TestDependencies.cmake)
         include(tests/CpuComponents.cmake)
         include(tests/robotics/CpuBoundaries.cmake)
+        add_test(NAME installed_cpu_sdk
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/validation/installed_cpu_sdk.py"
+                --build "${CMAKE_BINARY_DIR}" "--config=$<CONFIG>"
+                --cmake "${CMAKE_COMMAND}" --ctest "${CMAKE_CTEST_COMMAND}"
+                --glm-dir "${glm_DIR}" --json-dir "${nlohmann_json_DIR}")
+        set_tests_properties(installed_cpu_sdk PROPERTIES LABELS "cpu;sdk" TIMEOUT 600)
     endif()
     return()
 endif()

@@ -58,3 +58,45 @@ jobs:
           fi
           cmake --build "$build" --parallel 4
           ctest --test-dir "$build" --output-on-failure --no-tests=error
+
+      - name: Stage installed components and their public dependencies
+        run: |
+          build=out/build/cpu-release
+          cmake --install "$build" --component CpuSdk --prefix "$PWD/out/staged/sdk"
+          # Only the two public, header-only dependency installations travel.
+          mkdir -p out/staged/deps/{include,share}
+          deps="$build/vcpkg_installed/x64-linux"
+          cp -R "$deps"/include/{glm,nlohmann} out/staged/deps/include/
+          cp -R "$deps"/share/{glm,nlohmann_json,nlohmann-json} out/staged/deps/share/
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cpu-sdk-consumer-input
+          path: out/staged
+          if-no-files-found: error
+          retention-days: 1
+
+  external-consumer:
+    name: Relocated SDK without producer sources or build files
+    needs: cpu-only
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    timeout-minutes: 10
+    steps:
+      - name: Install consumer build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build ca-certificates
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cpu-sdk-consumer-input
+          path: relocated
+
+      - name: Build and run the installed example without a checkout
+        run: |
+          cmake -G Ninja -S relocated/sdk/share/VulkanSceneRenderer/examples/cpu-sdk -B consumer \
+            -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$PWD/relocated/sdk;$PWD/relocated/deps"
+          cmake --build consumer --parallel 2
+          ctest --test-dir consumer --output-on-failure --no-tests=error

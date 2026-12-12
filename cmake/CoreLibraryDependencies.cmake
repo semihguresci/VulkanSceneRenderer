@@ -68,7 +68,7 @@ message(STATUS "Verified GLM ${CONTAINER_GLM_VERSION}: ${CONTAINER_GLM_INCLUDE_D
 
 # -- Dep_Math: GLM with project-wide defines --------------------------------
 add_library(Dep_Math INTERFACE)
-target_include_directories(Dep_Math BEFORE INTERFACE "${CONTAINER_GLM_INCLUDE_DIR}")
+target_include_directories(Dep_Math BEFORE INTERFACE "$<BUILD_INTERFACE:${CONTAINER_GLM_INCLUDE_DIR}>")
 target_link_libraries(Dep_Math INTERFACE glm::glm-header-only)
 target_compile_definitions(Dep_Math INTERFACE
     GLM_FORCE_COLUMN_MAJOR
