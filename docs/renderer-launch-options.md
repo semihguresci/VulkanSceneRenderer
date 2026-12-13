@@ -39,7 +39,9 @@ rasterization at native resolution with one sample and TAA off.
 
 The parser rejects unknown technique names that previously fell back to
 deferred rendering. The forward aliases remain valid. Recognition of a
-technique does not guarantee a backend or device can run it.
+technique does not guarantee a backend or device can run it. The deferred
+renderer can draw site splats and radiance fields. The standalone names
+`gaussian-splatting` and `radiance-field` remain reserved in the registry.
 
 Path values must be nonempty except for the explicit empty model. A token
 starting with `--` cannot serve as a value. Prefix a relative filename that

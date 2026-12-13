@@ -89,6 +89,8 @@ TEST(RenderTechniqueRegistry, ParsesStableTechniqueNames) {
             RenderTechniqueId::ForwardRaster);
   EXPECT_EQ(container::renderer::renderTechniqueIdFromName("realtime-rendering"),
             RenderTechniqueId::ForwardRaster);
+  EXPECT_EQ(container::renderer::renderTechniqueIdFromName("real-time"),
+            RenderTechniqueId::ForwardRaster);
   EXPECT_EQ(container::renderer::renderTechniqueIdFromName("ray-tracing"),
             RenderTechniqueId::RayTracing);
   EXPECT_EQ(container::renderer::renderTechniqueIdFromName("path-tracing"),
@@ -135,6 +137,13 @@ TEST(RenderTechniqueRegistry,
   ASSERT_NE(pathTracing, descriptors.end());
   EXPECT_TRUE(pathTracing->implemented);
   EXPECT_TRUE(pathTracing->requiresPathTracing);
+
+  for (const auto id : {RenderTechniqueId::GaussianSplatting, RenderTechniqueId::RadianceField}) {
+    const auto descriptor = findDescriptor(id);
+    ASSERT_NE(descriptor, descriptors.end());
+    EXPECT_FALSE(descriptor->implemented);
+    EXPECT_EQ(container::renderer::renderTechniqueIdFromName(descriptor->name), id);
+  }
 
   container::renderer::RenderTechniqueRegistry registry =
       container::renderer::createDefaultRenderTechniqueRegistry();
@@ -409,7 +418,7 @@ TEST(RenderTechniqueGuardrails, FrameRecorderDoesNotRegrowTechniqueCommandHubs) 
 }
 
 TEST(RenderTechniqueGuardrails,
-     FutureTechniquePassesStayOutOfDeferredRasterGraph) {
+     DeferredRasterOwnsSitePassesWithoutSelectingStandaloneTechniques) {
   const std::filesystem::path techniquePath =
       std::filesystem::path(CONTAINER_SOURCE_DIR) / "src" / "renderer" /
       "deferred" / "DeferredRasterTechnique.cpp";
@@ -426,7 +435,13 @@ TEST(RenderTechniqueGuardrails,
   EXPECT_FALSE(contains(source, "deferred.recordPostProcessPass"));
   EXPECT_FALSE(contains(source, "RayTracing"));
   EXPECT_FALSE(contains(source, "PathTracing"));
-  EXPECT_FALSE(contains(source, "Splat"));
-  EXPECT_FALSE(contains(source, "RadianceField"));
+  // The raster graph composites site content. The corresponding standalone
+  // launch names remain reserved in the technique registry.
+  EXPECT_TRUE(contains(source, "registerGaussianSplatPass(graph)"));
+  EXPECT_TRUE(contains(source, "registerRadianceFieldPass(graph)"));
+  EXPECT_FALSE(contains(source, "RenderTechniqueId::GaussianSplatting"));
+  EXPECT_FALSE(contains(source, "RenderTechniqueId::RadianceField"));
+  EXPECT_FALSE(contains(source, "GaussianSplattingTechnique"));
+  EXPECT_FALSE(contains(source, "RadianceFieldTechnique"));
   EXPECT_FALSE(contains(source, "NeRF"));
 }

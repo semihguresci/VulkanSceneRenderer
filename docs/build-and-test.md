@@ -583,10 +583,10 @@ packages and the installed SDK consumer.
 | Physics only | Robotics and optional preview packaging | The preview configuration remains independent of the test-only FFmpeg SDK. |
 
 The [product runner](../tests/validation/run_product_validation.ps1) lists
-the required targets and CTests. The baseline uses 25 registrations. The
+the required targets and CTests. The baseline uses 26 registrations. The
 [launch contract](renderer-launch-options.md) checks cover the CPU parser,
-the packaged option description, renderer and lighting CLI behavior and
-the Python render queue. glTF
+the packaged option description, render technique registry, renderer and
+lighting CLI behavior and the Python render queue. glTF
 scene selection, instancing and provider extraction cover import and scene
 handoff. Project persistence and recovery cover reopening work. History,
 graph changes and gestures exercise undoable edits. Material binding and
