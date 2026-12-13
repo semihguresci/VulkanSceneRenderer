@@ -42,6 +42,7 @@
 #include "Container/utility/GltfSourceMaterialExport.h"
 #include "Container/utility/SceneManager.h"
 #include "Container/renderer/lighting/LightLinkingGltf.h"
+#include "Container/renderer/pipeline/RasterShaderInterface.h"
 #include "Container/utility/SourceMaterialMapping.h"
 #include "Container/utility/SourcePrimitiveMapping.h"
 #include "Container/renderer/temporal/TemporalMaterialRevision.h"
@@ -3154,49 +3155,8 @@ bool SceneManager::isMaterialUnlit(uint32_t materialIndex) const {
 /* ---------- Vulkan setup ---------- */
 
 void SceneManager::createDescriptorSetLayout() {
-  std::array<VkDescriptorSetLayoutBinding, 7> bindings{};
-
-  bindings[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
-                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_GEOMETRY_BIT |
-                     VK_SHADER_STAGE_FRAGMENT_BIT,
-                 nullptr};
-
-  bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
-                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                 nullptr};
-
-  bindings[2] = {2, VK_DESCRIPTOR_TYPE_SAMPLER,
-                 materialSamplerDescriptorCapacity_,
-                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                 nullptr};
-
-  bindings[3] = {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
-                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
-                     VK_SHADER_STAGE_COMPUTE_BIT,
-                 nullptr};
-
-  bindings[4] = {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
-                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                 nullptr};
-
-  bindings[5] = {5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, textureDescriptorCapacity_,
-                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                 nullptr};
-
-  bindings[6] = {6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
-                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_GEOMETRY_BIT |
-                     VK_SHADER_STAGE_FRAGMENT_BIT,
-                 nullptr};
-
-  for (auto &binding : bindings)
-    binding.stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
-  if (deviceWrapper_->rayTracingPipelineSupported()) {
-    // Native raygen shades surfaces and any-hit evaluates masked materials.
-    for (size_t index = 2; index <= 5; ++index) {
-      bindings[index].stageFlags |= VK_SHADER_STAGE_RAYGEN_BIT_KHR |
-                                    VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
-    }
-  }
+  const auto bindings = container::renderer::raster::sceneBindings(
+      materialSamplerDescriptorCapacity_, deviceWrapper_->rayTracingPipelineSupported());
   std::array<VkDescriptorBindingFlags, 7> bindingFlags{
       0, 0, 0, 0, 0,
       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,

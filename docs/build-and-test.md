@@ -590,9 +590,11 @@ packages and the installed SDK consumer.
 | Physics only | Robotics and optional preview packaging | The preview configuration remains independent of the test-only FFmpeg SDK. |
 
 The [product runner](../tests/validation/run_product_validation.ps1) lists
-the required targets and CTests. The baseline uses 28 registrations,
+the required targets and CTests. The baseline uses 31 registrations,
 including the selected dependency inventory and Windows package preflight
-tests. The [launch contract](renderer-launch-options.md) checks cover the CPU parser,
+tests. Three [compiled shader interface checks](shader-interfaces.md) compare
+raster modules with the host layout, compile incompatible variants and reject
+stale evidence. The [launch contract](renderer-launch-options.md) checks cover the CPU parser,
 the packaged option description, render technique registry, renderer and
 lighting CLI behavior and the Python render queue. glTF
 scene selection, instancing and provider extraction cover import and scene
@@ -618,7 +620,8 @@ python -B tests/validation/video_pts_fixtures.py --encoder "$sdk/bin/ffmpeg.exe"
 
 Look in `product-validation/<profile>` under the build directory for the
 revision, CMake options, inventory, build log, JUnit and GoogleTest reports.
-The baseline adds hashes for the renderer and configured shaders. Media adds
+The baseline adds hashes for the renderer and configured shaders, plus
+`shader-abi/{inventory,host,coverage}.json` for the selected raster interfaces. Media adds
 the input manifest and runtime DLL hashes. CI uploads these files and the
 configure log as `product-validation-full` or `product-validation-urdf-only`.
 The runner rejects missing registrations, skips, empty selections and stale
