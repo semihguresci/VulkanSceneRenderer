@@ -33,17 +33,11 @@ endif()
 function(_container_verify_tiny_library name header out_row)
   container_selected_library("${name}" library)
   string(JSON target GET "${library}" target)
-  string(JSON version GET "${library}" version)
-  string(JSON interface GET "${library}" interfaceStatus)
   container_tiny_root("${target}" "${header}" prefix)
 
-  # The overlay exports a release version and a separate compatibility API
-  # identifier, optionally followed by a human-readable description.
   string(TOUPPER "${name}" upper)
-  string(REGEX REPLACE " .*" "" api "${CONTAINER_${upper}_COMPATIBILITY_API}")
-  if(NOT "${CONTAINER_${upper}_RELEASE_VERSION}" STREQUAL version OR NOT api STREQUAL interface)
-    message(FATAL_ERROR "Wrong selected ${name} release/interface metadata")
-  endif()
+  container_check_selected_compatibility("${name}"
+    "${CONTAINER_${upper}_RELEASE_VERSION}" "${CONTAINER_${upper}_COMPATIBILITY_API}")
   container_check_selected_headers("${name}" "${prefix}/include")
   container_stage_selected_notice("${name}" "${prefix}/share/${name}/copyright" row)
   set(${upper}_INCLUDE_DIRS "${prefix}/include" PARENT_SCOPE)

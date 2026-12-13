@@ -145,6 +145,9 @@ function(_selected_load)
         _selected_digest("${name}" archiveSha512 "${archiveSha512}" 128)
         _selected_digest("${name}" noticeSha256 "${noticeSha256}" 64)
         if(name STREQUAL "stb")
+            if(NOT package STREQUAL name OR NOT target STREQUAL "${name}::${name}")
+                _selected_error("stb: package and target disagree with the header-only adapter")
+            endif()
             if(NOT version STREQUAL "snapshot-${sourceCommit}" OR NOT portVersionField STREQUAL "version-date" OR
                NOT portVersion MATCHES "^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$" OR
                NOT interfaceStatus STREQUAL "snapshot" OR NOT headerApiFamily STREQUAL "snapshot")
@@ -202,6 +205,31 @@ function(container_selected_library name out)
 endfunction()
 
 _selected_load()
+
+# The checked-in export and the installed package must describe the same
+# compatibility interface, including TinyGLTF's separate header family.
+function(container_selected_compatibility_api name out)
+    container_selected_library("${name}" entry)
+    string(JSON status GET "${entry}" interfaceStatus)
+    if(name STREQUAL "tinygltf")
+        string(JSON family GET "${entry}" headerApiFamily)
+        set(api "${status} (header family ${family})")
+    elseif(name STREQUAL "tinyexr")
+        set(api "${status} (official root CMake interface)")
+    else()
+        _selected_error("${name}: no compatibility API adapter")
+    endif()
+    set(${out} "${api}" PARENT_SCOPE)
+endfunction()
+
+function(container_check_selected_compatibility name installed_version installed_api)
+    container_selected_library("${name}" entry)
+    string(JSON version GET "${entry}" version)
+    container_selected_compatibility_api("${name}" api)
+    if(NOT installed_version STREQUAL version OR NOT installed_api STREQUAL api)
+        _selected_error("Wrong selected ${name} release/interface metadata. Expected ${version} ${api}, found ${installed_version} ${installed_api}")
+    endif()
+endfunction()
 
 # Keep package variables and imported targets in the including directory.
 macro(container_find_selected_package library_name)

@@ -64,6 +64,7 @@ class SelectedCatalogTests(unittest.TestCase):
             (self.rows["fmt"], "notice", "../fmt.txt", "versioned basename"),
             (self.rows["fmt"], "headerApiFamily", "0.*", "header API family"),
             (self.rows["stb"], "sourceCommit", "e" * 40, "inconsistent snapshot"),
+            (self.rows["stb"], "target", "stb::typo", "header-only adapter"),
             (self.rows["tinyexr"], "interfaceStatus", "release", "interface and header"),
             (self.rows["entt"]["headers"][0], "path", "include/../abc", "invalid header path"),
             (self.rows["entt"]["headers"][0], "sha256", "abc", "invalid sha256"),
@@ -76,6 +77,12 @@ class SelectedCatalogTests(unittest.TestCase):
                 obj[key] = old
         del self.rows["fmt"]["target"]
         self.check(error="expected exactly these fields")
+
+    def test_installed_header_family(self):
+        row = self.rows["tinygltf"]
+        stale = f'{row["interfaceStatus"]} (header family 0.1.*)'
+        self.check(f'container_check_selected_compatibility(tinygltf "{row["version"]}" "{stale}")',
+                   "Wrong selected tinygltf release/interface metadata")
 
     def test_embedded_fonts(self):
         (self.root / self.rows["imgui"]["supplement"]).write_bytes(b"edited")

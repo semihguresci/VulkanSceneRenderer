@@ -165,15 +165,12 @@ container_merge_selected_dependency_indices(
     "${CMAKE_BINARY_DIR}/selected-ecs-json-dependencies.json"
     "${CMAKE_BINARY_DIR}/selected-import-dependencies.json")
 
-find_path(STB_INCLUDE_DIRS stb_image.h PATH_SUFFIXES stb)
-if(STB_INCLUDE_DIRS)
-    add_library(stb INTERFACE)
-    target_include_directories(stb INTERFACE "${STB_INCLUDE_DIRS}")
-    add_library(stb::stb ALIAS stb)
-    message(STATUS "✅ STB found (manual): ${STB_INCLUDE_DIRS}")
-else()
-    message(WARNING "⚠️ STB not found - some features may be disabled")
-endif()
+# Use the exact include directory already verified by ActiveLibraryDependencies.
+container_selected_library(stb _stb_library)
+string(JSON _stb_target GET "${_stb_library}" target)
+add_library(stb INTERFACE)
+target_include_directories(stb INTERFACE "${STB_INCLUDE_DIRS}")
+add_library("${_stb_target}" ALIAS stb)
 
 find_package(mikktspace CONFIG REQUIRED)
 
@@ -259,12 +256,12 @@ target_link_libraries(Dep_UI INTERFACE imgui::imgui)
 add_library(Dep_SceneIO INTERFACE)
 target_include_directories(Dep_SceneIO INTERFACE
     $<IF:$<TARGET_EXISTS:tinygltf::tinygltf>,${TINYGLTF_INCLUDE_DIRS},"">
-    $<IF:$<TARGET_EXISTS:stb::stb>,${STB_INCLUDE_DIRS},"">
+    "${STB_INCLUDE_DIRS}"
     $<IF:$<TARGET_EXISTS:tinyexr::tinyexr>,${TINYEXR_INCLUDE_DIRS},"">
 )
 target_link_libraries(Dep_SceneIO INTERFACE
     $<IF:$<TARGET_EXISTS:tinygltf::tinygltf>,tinygltf::tinygltf,"">
-    $<IF:$<TARGET_EXISTS:stb::stb>,stb::stb,"">
+    "${_stb_target}"
     $<IF:$<TARGET_EXISTS:tinyexr::tinyexr>,tinyexr::tinyexr,"">
     Dep_TinyUSDZ
     mikktspace::mikktspace
