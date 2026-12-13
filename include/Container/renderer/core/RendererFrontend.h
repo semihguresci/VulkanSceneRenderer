@@ -35,9 +35,8 @@
 #include "Container/app/SceneLightingDefaults.h"
 #include "Container/app/GfxCapture.h"
 #include "Container/renderer/bim/BimInspectionCache.h"
-#include "Container/renderer/bim/BimHardClash.h"
+#include "Container/renderer/bim/BimGeometryAnalysis.h"
 #include "Container/renderer/bim/BimServiceRouteOverlay.h"
-#include "Container/renderer/bim/BimSunHours.h"
 #include "Container/renderer/core/PushConstantBlock.h"
 #include "Container/renderer/core/RendererDeviceCapabilities.h"
 #include "Container/renderer/core/RendererMsaa.h"
@@ -78,6 +77,8 @@
 #include "Container/utility/CameraViewPoseTarget.h"
 
 struct GLFWwindow;
+
+namespace container::util::ids { struct BimIdsAnalysis; }
 
 namespace container::temporal {
 enum class CaptureFsrFailure : uint8_t;
@@ -995,34 +996,13 @@ private:
   struct DatasetCaptureSession;
   std::shared_ptr<DatasetCaptureSession> datasetCapture_;
   std::optional<geometry::gltf::AnimatedCameraState> photoRegistrationCamera_;
-  struct BimClashState {
-    enum class Status { Idle, Running, Complete, Cancelled, Failed };
-    const BimManager* model{};
-    uint64_t geometryRevision{}, metadataRevision{}, transformRevision{};
-    Status status{Status::Idle};
-    std::string message;
-    std::stop_source stop;
-    std::future<BimHardClashResult> job;
-    BimHardClashResult result;
-    std::optional<size_t> selected;
-    std::optional<double> minimumClearanceMeters;
-    double clearanceMetresPerWorldUnit{1.0};
-    bool guiDirty{};
-  } bimClash_;
+  BimClashAnalysis bimClash_;
   struct BimSunHoursState {
-    enum class Status { Idle, Running, Complete, Cancelled, Failed };
-    const BimManager* model{};
-    uint64_t geometryRevision{}, metadataRevision{}, transformRevision{};
-    Status status{Status::Idle};
-    std::string message;
-    std::stop_source stop;
-    std::future<BimSunHoursResult> job;
-    std::shared_ptr<const BimSunHoursResult> result, overlayResult;
-    std::optional<size_t> captureSelection;
+    BimSunHoursAnalysis analysis;
+    std::shared_ptr<const BimSunHoursResult> overlayResult;
     std::optional<bool> captureVisibility;
     container::gpu::AllocatedBuffer overlayVertices{};
     uint32_t overlayVertexCount{};
-    bool guiDirty{};
   } bimSunHours_;
   struct DdgiBimRoomPlanResult;
   struct DdgiBimRoomPlanning {
@@ -1820,8 +1800,7 @@ private:
   void drawBimRevisionComparison(const container::ui::GuiPanelBounds&, const glm::dmat4&);
   [[nodiscard]] std::shared_ptr<const std::vector<uint8_t>> bimRevisionVisibility(
       std::shared_ptr<const std::vector<uint8_t>> inherited, uint64_t revision) const;
-  struct BimIdsReview;
-  std::shared_ptr<BimIdsReview> bimIdsReview_;
+  std::shared_ptr<container::util::ids::BimIdsAnalysis> bimIdsReview_;
   void pollBimIdsValidation();
   void stopBimIdsValidation();
   void processBimIdsValidationUi();

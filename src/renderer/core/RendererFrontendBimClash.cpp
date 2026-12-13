@@ -1,6 +1,6 @@
 #include "Container/renderer/core/RendererFrontend.h"
 
-#include "Container/renderer/bim/BimManager.h"
+#include "BimAnalysisState.h"
 #include "Container/renderer/bim/BimClearance.h"
 #include "Container/renderer/scene/CameraController.h"
 #include "Container/renderer/temporal/TemporalCapture.h"
@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <format>
 #include <map>
@@ -174,132 +173,74 @@ std::vector<BimHardClashElement> snapshotClashElements(
 }  // namespace
 
 bool RendererFrontend::bimClashMatchesScene() const {
-  const auto* model = subs_.bimManager.get();
-  return model && model == bimClash_.model && model->hasScene() &&
-      model->geometryRevision() == bimClash_.geometryRevision &&
-      model->metadataRevision() == bimClash_.metadataRevision &&
-      model->transformRevision() == bimClash_.transformRevision;
+  return bimClash_.matches(bimAnalysisRevision(subs_.bimManager.get()));
 }
 
 void RendererFrontend::startBimClash(const container::ui::BimHardClashRunRequest& request) {
-  pollBimClash();
-  if (bimClash_.job.valid()) throw std::runtime_error("The previous clash check is still stopping");
-  if (!subs_.bimManager || !subs_.bimManager->hasScene())
+  const auto revision = bimAnalysisRevision(subs_.bimManager.get());
+  if (!revision) {
+    pollBimClash();
     throw std::runtime_error("Open a BIM model before checking for clashes");
-  const auto& model = *subs_.bimManager;
-  bimClash_.result = {};
-  bimClash_.selected.reset();
-  bimClash_.minimumClearanceMeters = request.minimumClearanceMeters;
-  bimClash_.clearanceMetresPerWorldUnit = 1.0;
-  bimClash_.guiDirty = true;
-  bimClash_.model = &model;
-  bimClash_.geometryRevision = model.geometryRevision();
-  bimClash_.metadataRevision = model.metadataRevision();
-  bimClash_.transformRevision = model.transformRevision();
-  try {
-    std::optional<double> thresholdWorld;
-    double toleranceWorld = 0.0;
-    if (const auto threshold = request.minimumClearanceMeters) {
-      if (!std::isfinite(*threshold) || *threshold <= 0.0)
-        throw std::runtime_error("Enter a positive finite minimum clearance.");
-      const auto scale = model.modelMetersPerRendererUnit();
-      if (!scale || !std::isfinite(*scale) || *scale <= 0.0)
-        throw std::runtime_error("Clearance requires a BIM source with verified length units.");
-      bimClash_.clearanceMetresPerWorldUnit = *scale;
-      thresholdWorld = *threshold / *scale;
-      toleranceWorld = std::min(1e-6, *threshold * 1e-3) / *scale;
-      if (!std::isfinite(*thresholdWorld) || *thresholdWorld <= 0.0)
-        throw std::runtime_error("The clearance is outside the range supported at this BIM scale.");
-    }
-    auto elements = snapshotClashElements(model, request);
-    bimClash_.stop = std::stop_source{};
-    bimClash_.job = std::async(std::launch::async,
-        [elements = std::move(elements), thresholdWorld, toleranceWorld, stop = bimClash_.stop.get_token()] {
-          if (thresholdWorld) return FindBimClearanceViolations(elements, *thresholdWorld, toleranceWorld, stop);
-          return FindBimHardClashes(elements, stop);
-        });
-    bimClash_.status = BimClashState::Status::Running;
-    bimClash_.message = thresholdWorld ? "Checking clearance" : "Checking for hard clashes";
-  } catch (const std::exception& error) {
-    bimClash_.status = BimClashState::Status::Failed;
-    bimClash_.message = error.what();
   }
+  const auto& model = *subs_.bimManager;
+  bimClash_.start(*revision, BimClashCheck{request.minimumClearanceMeters},
+      [&](BimClashCheck& check) {
+        std::optional<double> thresholdWorld;
+        double toleranceWorld = 0.0;
+        if (const auto threshold = request.minimumClearanceMeters) {
+          if (!std::isfinite(*threshold) || *threshold <= 0.0)
+            throw std::runtime_error("Enter a positive finite minimum clearance.");
+          const auto scale = model.modelMetersPerRendererUnit();
+          if (!scale || !std::isfinite(*scale) || *scale <= 0.0)
+            throw std::runtime_error("Clearance requires a BIM source with verified length units.");
+          check.clearanceMetresPerWorldUnit = *scale;
+          thresholdWorld = *threshold / *scale;
+          toleranceWorld = std::min(1e-6, *threshold * 1e-3) / *scale;
+          if (!std::isfinite(*thresholdWorld) || *thresholdWorld <= 0.0)
+            throw std::runtime_error("The clearance is outside the range supported at this BIM scale.");
+        }
+        return BimClashCheck::Input{snapshotClashElements(model, request), thresholdWorld, toleranceWorld};
+      },
+      [](const BimClashCheck::Input& input, std::stop_token stop) {
+        if (input.thresholdWorld)
+          return FindBimClearanceViolations(input.elements, *input.thresholdWorld, input.toleranceWorld, stop);
+        return FindBimHardClashes(input.elements, stop);
+      });
 }
 
 void RendererFrontend::cancelBimClash() {
-  bimClash_.stop.request_stop();
-  bimClash_.result = {};
-  bimClash_.selected.reset();
-  bimClash_.status = BimClashState::Status::Cancelled;
-  bimClash_.message = bimClash_.minimumClearanceMeters ? "Clearance check cancelled" : "Clash check cancelled";
-  bimClash_.guiDirty = true;
+  bimClash_.cancel();
 }
 
 void RendererFrontend::pollBimClash(bool wait) {
-  if (bimClash_.model && !bimClashMatchesScene()) {
-    bimClash_.stop.request_stop();
-    bimClash_.model = nullptr;
-    bimClash_.result = {};
-    bimClash_.selected.reset();
-    bimClash_.status = BimClashState::Status::Idle;
-    bimClash_.message = "Model geometry or placement changed";
-    bimClash_.guiDirty = true;
-  }
-  if (!bimClash_.job.valid() || (!wait &&
-      bimClash_.job.wait_for(std::chrono::seconds(0)) != std::future_status::ready)) return;
-  const bool publish = bimClash_.status == BimClashState::Status::Running && bimClashMatchesScene();
-  try {
-    auto result = bimClash_.job.get();
-    if (publish && !result.cancelled) {
-      bimClash_.result = std::move(result);
-      bimClash_.status = BimClashState::Status::Complete;
-      if (!bimClash_.minimumClearanceMeters) {
-        bimClash_.message = "Clash check complete";
-      } else if (bimClash_.result.pairLimitReached) {
-        bimClash_.message = "Clearance check stopped at the work limit. Results are partial.";
-      } else if (!bimClash_.result.failedPairs.empty() || !bimClash_.result.skipped.empty()) {
-        bimClash_.message = "Clearance results are partial. Review skipped geometry and failed pairs.";
-      } else {
-        bimClash_.message = "Clearance check complete";
-      }
-    } else if (publish) {
-      cancelBimClash();
-    }
-  } catch (const std::exception& error) {
-    if (publish) {
-      bimClash_.status = BimClashState::Status::Failed;
-      bimClash_.message = error.what();
-    }
-  }
-  bimClash_.guiDirty = true;
+  bimClash_.poll(bimAnalysisRevision(subs_.bimManager.get()), wait);
 }
 
 void RendererFrontend::publishBimClashUi() {
-  if (!subs_.guiManager || !std::exchange(bimClash_.guiDirty, false)) return;
+  if (!subs_.guiManager || !bimClash_.consumeChange()) return;
   container::ui::BimHardClashUiState state;
-  state.running = bimClash_.job.valid();
-  state.status = state.running && bimClash_.status != BimClashState::Status::Running
-      ? "Stopping clash check" : bimClash_.message;
-  state.scannedPairs = bimClash_.result.checkedPairs;
-  state.invalidElements = bimClash_.result.skipped.size();
-  state.failedPairs = bimClash_.result.failedPairs.size();
-  state.pairLimitReached = bimClash_.result.pairLimitReached;
-  state.minimumClearanceMeters = bimClash_.minimumClearanceMeters;
-  if (bimClashMatchesScene()) {
-    const auto& model = *bimClash_.model;
+  state.running = bimClash_.busy();
+  state.status = bimClash_.stopping() ? BimClashCheck::stoppingMessage : bimClash_.message();
+  state.minimumClearanceMeters = bimClash_.check().minimumClearanceMeters;
+  if (bimClash_.result() && bimClashMatchesScene()) {
+    state.scannedPairs = bimClash_.result()->checkedPairs;
+    state.invalidElements = bimClash_.result()->skipped.size();
+    state.failedPairs = bimClash_.result()->failedPairs.size();
+    state.pairLimitReached = bimClash_.result()->pairLimitReached;
+    const auto& model = *subs_.bimManager;
     const auto metadata = model.elementMetadata();
-    state.rows.reserve(bimClash_.result.hits.size());
-    for (const auto& hit : bimClash_.result.hits) {
+    state.rows.reserve(bimClash_.result()->hits.size());
+    for (const auto& hit : bimClash_.result()->hits) {
       auto& row = state.rows.emplace_back(ui::BimHardClashResultRow{hit.firstObjectIndex, hit.secondObjectIndex,
           bimElementId(metadata[hit.firstObjectIndex]),
           bimElementId(metadata[hit.secondObjectIndex]), cubicMetres(model, hit.volume)});
       if (hit.clearance) {
-        row.clearanceMeters = hit.clearance->distance * bimClash_.clearanceMetresPerWorldUnit;
+        row.clearanceMeters = hit.clearance->distance * bimClash_.check().clearanceMetresPerWorldUnit;
         row.clearanceRelation = clearanceRelationLabel(hit.clearance->relation);
       }
     }
-    state.skipped.reserve(bimClash_.result.skipped.size());
-    for (const auto& element : bimClash_.result.skipped) {
+    state.skipped.reserve(bimClash_.result()->skipped.size());
+    for (const auto& element : bimClash_.result()->skipped) {
       state.skipped.push_back({bimElementId(metadata[element.objectIndex]), element.reason});
     }
   }
@@ -324,14 +265,14 @@ void RendererFrontend::processBimClashUi() {
 }
 
 void RendererFrontend::selectBimClash(size_t row) {
-  if (!bimClashMatchesScene() || row >= bimClash_.result.hits.size() || !subs_.cameraController)
+  if (!bimClashMatchesScene() || !bimClash_.result() || row >= bimClash_.result()->hits.size() || !subs_.cameraController)
     throw std::runtime_error("The selected clash is no longer available");
   if (gltfAnimationCameraNode_) {
     if (renderSetupPreview_)
       throw std::invalid_argument("Deactivate the render setup before framing a clash or clearance result");
     (void)setGltfCameraNode(std::nullopt);
   }
-  const auto& hit = bimClash_.result.hits[row];
+  const auto& hit = bimClash_.result()->hits[row];
   const auto center = glm::vec3((hit.boundsMin + hit.boundsMax) * 0.5);
   const auto radius = static_cast<float>(glm::length(hit.boundsMax - hit.boundsMin) * 0.5);
   selectBimObject(hit.firstObjectIndex);
@@ -343,7 +284,7 @@ void RendererFrontend::selectBimClash(size_t row) {
 
 bool RendererFrontend::selectedBimClashMarker(BimCoordinationOverlayClashPair& marker) const {
   if (!bimClash_.selected || !bimClashMatchesScene()) return false;
-  const auto& hit = bimClash_.result.hits[*bimClash_.selected];
+  const auto& hit = bimClash_.result()->hits[*bimClash_.selected];
   marker = {.primaryObjectIndex = hit.firstObjectIndex, .secondaryObjectIndex = hit.secondObjectIndex,
             .hasPosition = true, .position = glm::vec3(hit.position),
             .label = hit.clearance ? "Clearance violation" : "Hard clash"};
@@ -354,11 +295,11 @@ void RendererFrontend::drawBimClearanceReview(const ui::GuiPanelBounds& viewport
                                              const glm::mat4& viewProjection) const {
   if (!bimClash_.selected || !bimClashMatchesScene() || captureBimAnnotations_ ||
       !subs_.guiManager->bimLayerVisibilityState().clashLayerVisible) return;
-  const auto& hit = bimClash_.result.hits[*bimClash_.selected];
+  const auto& hit = bimClash_.result()->hits[*bimClash_.selected];
   if (hit.clearance) {
     const auto& witness = *hit.clearance;
     subs_.guiManager->drawBimClearanceOverlay(viewport, viewProjection, glm::vec3(witness.first),
-        glm::vec3(witness.second), witness.distance * bimClash_.clearanceMetresPerWorldUnit,
+        glm::vec3(witness.second), witness.distance * bimClash_.check().clearanceMetresPerWorldUnit,
         clearanceRelationLabel(witness.relation));
   }
 }
@@ -366,9 +307,9 @@ void RendererFrontend::drawBimClearanceReview(const ui::GuiPanelBounds& viewport
 void RendererFrontend::saveBimClashViewpoint(size_t row, const std::filesystem::path& path) {
   if (!bimClashMatchesScene() || bimClash_.selected != row || path.empty())
     throw std::runtime_error("Select a clash and provide a BCF viewpoint path");
-  const auto& hit = bimClash_.result.hits[row];
-  const auto first = bimClash_.model->elementMetadata()[hit.firstObjectIndex];
-  const auto second = bimClash_.model->elementMetadata()[hit.secondObjectIndex];
+  const auto& hit = bimClash_.result()->hits[row];
+  const auto first = subs_.bimManager->elementMetadata()[hit.firstObjectIndex];
+  const auto second = subs_.bimManager->elementMetadata()[hit.secondObjectIndex];
   auto snapshot = currentViewpointSnapshot();
   snapshot.label = "Hard clash " + bimElementId(first) + " / " + bimElementId(second);
   snapshot.selectedBimObjectIndex = first.objectIndex;
@@ -380,8 +321,8 @@ void RendererFrontend::saveBimClashViewpoint(size_t row, const std::filesystem::
   if (hit.clearance) {
     const auto& witness = *hit.clearance;
     snapshot.label = std::format("Clearance {} / {} ({:.6g} mm, minimum {:.6g} mm, {})",
-        bimElementId(first), bimElementId(second), witness.distance * bimClash_.clearanceMetresPerWorldUnit * 1000.0,
-        *bimClash_.minimumClearanceMeters * 1000.0, clearanceRelationLabel(witness.relation));
+        bimElementId(first), bimElementId(second), witness.distance * bimClash_.check().clearanceMetresPerWorldUnit * 1000.0,
+        *bimClash_.check().minimumClearanceMeters * 1000.0, clearanceRelationLabel(witness.relation));
     markup.lines.push_back({.guid = container::ui::bcf::StablePinGuid(first.guid, first.sourceId, snapshot.label),
                             .start = glm::vec3(witness.first), .end = glm::vec3(witness.second),
                             .color = {0.35f, 0.8f, 1.0f}, .label = snapshot.label});
@@ -424,41 +365,34 @@ void RendererFrontend::applyCaptureBimClash(const container::temporal::CaptureBi
 }
 
 void RendererFrontend::appendBimClashTelemetry(nlohmann::json& json) const {
-  if (!bimClash_.model && bimClash_.message.empty() && (!subs_.bimManager || !subs_.bimManager->hasScene())) return;
-  const auto status = [&] {
-    switch (bimClash_.status) {
-    case BimClashState::Status::Running: return "running";
-    case BimClashState::Status::Complete: return "complete";
-    case BimClashState::Status::Cancelled: return "cancelled";
-    case BimClashState::Status::Failed: return "failed";
-    default: return "idle";
-    }
-  };
+  if (!bimClash_.source() && bimClash_.message().empty() && (!subs_.bimManager || !subs_.bimManager->hasScene())) return;
   auto& state = json["bimClash"];
-  state = {{"status", status()}, {"message", bimClash_.message},
-           {"checkedPairs", 0}, {"failedPairs", 0}, {"skippedElements", 0},
+  state = {{"checkedPairs", 0}, {"failedPairs", 0}, {"skippedElements", 0},
            {"pairLimitReached", false}, {"selected", nullptr}, {"markerDrawCount", 0},
            {"pairs", nlohmann::json::array()}};
+  appendBimAnalysisState(state, bimClash_);
   if (!bimClashMatchesScene()) return;
-  const auto& model = *bimClash_.model;
-  state["checkedPairs"] = bimClash_.result.checkedPairs;
-  state["failedPairs"] = bimClash_.result.failedPairs.size();
-  state["skippedElements"] = bimClash_.result.skipped.size();
-  state["pairLimitReached"] = bimClash_.result.pairLimitReached;
-  if (bimClash_.minimumClearanceMeters) {
-    state["minimumClearanceMeters"] = *bimClash_.minimumClearanceMeters;
-    state["candidateTests"] = bimClash_.result.candidateTests;
-    state["candidatePairs"] = bimClash_.result.candidatePairs;
-    state["bvhTests"] = bimClash_.result.clearanceBvhTests;
-    state["triangleTests"] = bimClash_.result.triangleTests;
-    state["booleanPairs"] = bimClash_.result.booleanPairs;
+  const auto& result = bimClash_.result();
+  if (bimClash_.check().minimumClearanceMeters) {
+    state["minimumClearanceMeters"] = *bimClash_.check().minimumClearanceMeters;
+    state["candidateTests"] = result ? result->candidateTests : 0;
+    state["candidatePairs"] = result ? result->candidatePairs : 0;
+    state["bvhTests"] = result ? result->clearanceBvhTests : 0;
+    state["triangleTests"] = result ? result->triangleTests : 0;
+    state["booleanPairs"] = result ? result->booleanPairs : 0;
   }
+  if (!result) return;
+  const auto& model = *subs_.bimManager;
+  state["checkedPairs"] = result->checkedPairs;
+  state["failedPairs"] = result->failedPairs.size();
+  state["skippedElements"] = result->skipped.size();
+  state["pairLimitReached"] = result->pairLimitReached;
   if (bimClash_.selected) {
     state["selected"] = *bimClash_.selected;
     if (!captureBimAnnotations_)
       state["markerDrawCount"] = model.coordinationMarkerDrawData().clashDrawCommands.size();
   }
-  for (const auto& hit : bimClash_.result.hits) {
+  for (const auto& hit : result->hits) {
     const auto first = model.elementMetadata()[hit.firstObjectIndex];
     const auto second = model.elementMetadata()[hit.secondObjectIndex];
     state["pairs"].push_back({{"objects", {bimElementId(first), bimElementId(second)}},
@@ -468,7 +402,7 @@ void RendererFrontend::appendBimClashTelemetry(nlohmann::json& json) const {
       const auto& witness = *hit.clearance;
       state["pairs"].back()["clearance"] = {
           {"relation", clearanceRelationLabel(witness.relation)},
-          {"distanceMeters", witness.distance * bimClash_.clearanceMetresPerWorldUnit},
+          {"distanceMeters", witness.distance * bimClash_.check().clearanceMetresPerWorldUnit},
           {"firstPoint", {witness.first.x, witness.first.y, witness.first.z}},
           {"secondPoint", {witness.second.x, witness.second.y, witness.second.z}},
           {"sourceIds", {std::string(first.sourceId), std::string(second.sourceId)}}};

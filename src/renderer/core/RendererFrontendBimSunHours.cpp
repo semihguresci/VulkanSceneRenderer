@@ -1,6 +1,6 @@
 #include "Container/renderer/core/RendererFrontend.h"
 
-#include "Container/renderer/bim/BimManager.h"
+#include "BimAnalysisState.h"
 #include "Container/renderer/bim/BimSunHoursOverlay.h"
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/scene/SceneViewport.h"
@@ -11,7 +11,6 @@
 
 #include <nlohmann/json.hpp>
 
-#include <chrono>
 #include <fstream>
 #include <iomanip>
 #include <locale>
@@ -84,90 +83,39 @@ nlohmann::json sunStudySettings(const BimSunHoursSettings& s) {
 } // namespace
 
 bool RendererFrontend::bimSunHoursMatchesScene() const {
-  const auto* model = subs_.bimManager.get();
-  return model && model == bimSunHours_.model && model->hasScene() &&
-      model->geometryRevision() == bimSunHours_.geometryRevision &&
-      model->metadataRevision() == bimSunHours_.metadataRevision &&
-      model->transformRevision() == bimSunHours_.transformRevision;
+  return bimSunHours_.analysis.matches(bimAnalysisRevision(subs_.bimManager.get()));
 }
 
 void RendererFrontend::startBimSunHours(const BimSunHoursSettings& settings) {
-  pollBimSunHours();
-  if (bimSunHours_.job.valid()) throw std::runtime_error("The previous sun study is still stopping");
-  if (!subs_.bimManager || !subs_.bimManager->hasScene()) throw std::runtime_error("Open a BIM model before running a sun study");
-  const auto& model = *subs_.bimManager;
-  auto& study = bimSunHours_;
-  study.model = &model;
-  study.geometryRevision = model.geometryRevision();
-  study.metadataRevision = model.metadataRevision();
-  study.transformRevision = model.transformRevision();
-  study.result.reset();
-  study.captureSelection.reset();
-  study.guiDirty = true;
-  try {
-    ValidateBimSunHoursSettings(settings);
-    auto triangles = snapshotBimSunHours(model);
-    study.stop = std::stop_source{};
-    study.job = std::async(std::launch::async,
-        [settings, triangles = std::move(triangles), stop = study.stop.get_token()] {
-          return RunBimSunHours(settings, triangles, stop);
-        });
-    study.status = BimSunHoursState::Status::Running;
-    study.message = "Calculating direct sun hours";
-  } catch (const std::exception& error) {
-    study.status = BimSunHoursState::Status::Failed;
-    study.message = error.what();
+  const auto revision = bimAnalysisRevision(subs_.bimManager.get());
+  if (!revision) {
+    pollBimSunHours();
+    throw std::runtime_error("Open a BIM model before running a sun study");
   }
+  bimSunHours_.analysis.start(*revision, {},
+      [&](const BimSunHoursCheck&) {
+        ValidateBimSunHoursSettings(settings);
+        return BimSunHoursCheck::Input{settings, snapshotBimSunHours(*subs_.bimManager)};
+      },
+      [](const BimSunHoursCheck::Input& input, std::stop_token stop) {
+        return RunBimSunHours(input.settings, input.triangles, stop);
+      });
 }
 
 void RendererFrontend::cancelBimSunHours() {
-  auto& study = bimSunHours_;
-  study.stop.request_stop();
-  study.result.reset();
-  study.captureSelection.reset();
-  study.status = BimSunHoursState::Status::Cancelled;
-  study.message = "Sun study cancelled";
-  study.guiDirty = true;
+  bimSunHours_.analysis.cancel();
 }
 
 void RendererFrontend::pollBimSunHours(bool wait) {
-  auto& study = bimSunHours_;
-  if (study.model && !bimSunHoursMatchesScene()) {
-    study.stop.request_stop();
-    study.model = nullptr;
-    study.result.reset();
-    study.captureSelection.reset();
-    study.status = BimSunHoursState::Status::Idle;
-    study.message = "Model geometry or placement changed";
-    study.guiDirty = true;
-  }
-  if (!study.job.valid() || (!wait && study.job.wait_for(std::chrono::seconds(0)) != std::future_status::ready)) return;
-  const bool publish = study.status == BimSunHoursState::Status::Running && bimSunHoursMatchesScene();
-  try {
-    auto result = study.job.get();
-    if (publish && !result.cancelled) {
-      study.result = std::make_shared<const BimSunHoursResult>(std::move(result));
-      study.status = BimSunHoursState::Status::Complete;
-      study.message = "Sun study complete";
-    } else if (publish) {
-      cancelBimSunHours();
-    }
-  } catch (const std::exception& error) {
-    if (publish) {
-      study.status = BimSunHoursState::Status::Failed;
-      study.message = error.what();
-    }
-  }
-  study.guiDirty = true;
+  bimSunHours_.analysis.poll(bimAnalysisRevision(subs_.bimManager.get()), wait);
 }
 
 void RendererFrontend::publishBimSunHoursUi() {
-  auto& study = bimSunHours_;
-  if (!subs_.guiManager || !std::exchange(study.guiDirty, false)) return;
-  const bool running = study.job.valid();
-  subs_.guiManager->setBimSunHoursState({.running = running,
-      .status = running && study.status != BimSunHoursState::Status::Running ? "Stopping sun study" : study.message,
-      .result = study.result});
+  auto& study = bimSunHours_.analysis;
+  if (!subs_.guiManager || !study.consumeChange()) return;
+  subs_.guiManager->setBimSunHoursState({.running = study.busy(),
+      .status = study.stopping() ? BimSunHoursCheck::stoppingMessage : study.message(),
+      .result = study.result()});
 }
 
 void RendererFrontend::processBimSunHoursUi() {
@@ -186,14 +134,14 @@ void RendererFrontend::processBimSunHoursUi() {
 }
 
 bool RendererFrontend::bimSunHoursOverlayVisible() const {
-  return bimSunHours_.result && bimSunHoursMatchesScene() &&
+  return bimSunHours_.analysis.result() && bimSunHoursMatchesScene() &&
       bimSunHours_.captureVisibility.value_or(!subs_.guiManager || subs_.guiManager->bimSunHoursViewportVisible());
 }
 
 void RendererFrontend::prepareBimSunHoursOverlay(BimSunHoursOverlay& overlay,
                                                 const std::function<void()>& retireReaders) {
   auto& study = bimSunHours_;
-  const auto result = bimSunHoursMatchesScene() ? study.result : nullptr;
+  const auto result = bimSunHoursMatchesScene() ? study.analysis.result() : nullptr;
   const bool visible = bimSunHoursOverlayVisible();
   if (study.overlayResult != result) {
     if (study.overlayVertices.buffer != VK_NULL_HANDLE) {
@@ -239,7 +187,7 @@ void recordBimSunHoursOverlay(VkCommandBuffer cmd, const FrameRecordParams& fram
 }
 
 void RendererFrontend::saveBimSunHours(const std::filesystem::path& path) const {
-  const auto& result = bimSunHours_.result;
+  const auto& result = bimSunHours_.analysis.result();
   if (!result || !bimSunHoursMatchesScene() || path.empty())
     throw std::runtime_error("Complete a sun study and provide a CSV path");
   const auto& s = result->settings;
@@ -274,10 +222,10 @@ void RendererFrontend::applyCaptureBimSunHours(const container::temporal::Captur
   case Action::Wait: pollBimSunHours(true); break;
   case Action::Overlay: bimSunHours_.captureVisibility = request.visible; break;
   case Action::Select: {
-    const auto& result = bimSunHours_.result;
+    const auto& result = bimSunHours_.analysis.result();
     if (!result || !bimSunHoursMatchesScene() || request.column >= result->settings.columns ||
         request.row >= result->settings.rows) throw std::runtime_error("The requested sun study cell is unavailable");
-    bimSunHours_.captureSelection = size_t(request.row) * result->settings.columns + request.column;
+    bimSunHours_.analysis.selected = size_t(request.row) * result->settings.columns + request.column;
     break;
   }
   case Action::Export: saveBimSunHours(container::util::pathFromUtf8(request.path)); break;
@@ -285,31 +233,22 @@ void RendererFrontend::applyCaptureBimSunHours(const container::temporal::Captur
 }
 
 void RendererFrontend::appendBimSunHoursTelemetry(nlohmann::json& json) const {
-  const auto& study = bimSunHours_;
-  if (!study.model && study.message.empty() && (!subs_.bimManager || !subs_.bimManager->hasScene())) return;
-  const auto status = [&] {
-    switch (study.status) {
-    case BimSunHoursState::Status::Running: return "running";
-    case BimSunHoursState::Status::Complete: return "complete";
-    case BimSunHoursState::Status::Cancelled: return "cancelled";
-    case BimSunHoursState::Status::Failed: return "failed";
-    default: return "idle";
-    }
-  };
+  const auto& study = bimSunHours_.analysis;
+  if (!study.source() && study.message().empty() && (!subs_.bimManager || !subs_.bimManager->hasScene())) return;
   auto& data = json["bimSunHours"];
-  data = {{"status", status()}, {"message", study.message}, {"settings", nullptr},
-          {"hours", nlohmann::json::array()}, {"selected", nullptr}, {"sampleCount", 0},
+  data = {{"settings", nullptr}, {"hours", nlohmann::json::array()}, {"selected", nullptr}, {"sampleCount", 0},
           {"daylightSampleCount", 0}, {"daylightHours", 0}, {"skippedTriangles", 0},
           {"overlayVisible", bimSunHoursOverlayVisible()}};
-  if (!study.result || !bimSunHoursMatchesScene()) return;
-  const auto& result = *study.result;
+  appendBimAnalysisState(data, study);
+  if (!study.result() || !bimSunHoursMatchesScene()) return;
+  const auto& result = *study.result();
   data["settings"] = sunStudySettings(result.settings);
   data["hours"] = result.hours;
   data["sampleCount"] = result.sampleCount;
   data["daylightSampleCount"] = result.daylightSampleCount;
   data["daylightHours"] = result.daylightHours;
   data["skippedTriangles"] = result.skippedTriangles;
-  auto selection = study.captureSelection;
+  auto selection = study.selected;
   if (!selection && subs_.guiManager) selection = subs_.guiManager->bimSunHoursSelectedCell();
   if (selection && *selection < result.hours.size()) {
     const auto at = BimSunHoursCellCenter(result.settings, *selection);

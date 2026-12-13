@@ -30,6 +30,18 @@ add_custom_test(async_model_preparation_tests
     Threads::Threads)
 set_tests_properties(async_model_preparation_tests PROPERTIES LABELS "cpu;assets")
 
+add_custom_test(bim_analysis_job_tests
+    ${TESTS_DIR}/utility/bim_analysis_job_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_bim_analysis)
+add_custom_test(bim_ids_analysis_tests
+    ${TESTS_DIR}/utility/bim_ids_analysis_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_bim_analysis)
+add_custom_test(bim_geometry_analysis_tests
+    ${TESTS_DIR}/renderer/bim/bim_geometry_analysis_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_bim_analysis)
+set_tests_properties(bim_analysis_job_tests bim_ids_analysis_tests bim_geometry_analysis_tests
+    PROPERTIES LABELS "cpu;bim" TIMEOUT 60)
+
 add_custom_test(scene_asset_budget_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/scene_asset_budget_tests.cpp "" ${TEST_RESULTS_DIR})
 set_tests_properties(scene_asset_budget_tests PROPERTIES LABELS "cpu;scene;assets")

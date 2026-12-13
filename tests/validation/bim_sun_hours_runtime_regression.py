@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from bim_hard_clash_runtime_regression import DotBimFixture
+from bim_hard_clash_runtime_regression import DotBimFixture, check_analysis_requests
 from display_capture_test_support import validation_log_error
 from physics_auxiliary_regression import cube
 
@@ -195,6 +195,12 @@ def check_readout_and_csv(study, state, path):
 
 def check_lifecycle(states, csv_files):
     results = {label: state["bimSunHours"] for label, state in states.items()}
+    check_analysis_requests(states, "bimSunHours", {
+        "day", "rotated", "night", "cancel_start", "before_reload", "replacement"})
+    require(results["drain"]["message"] == "Sun study cancelled", results["drain"])
+    check_study("day", results["before_reload"])
+    require(results["day"]["admittedSourceRevision"] == results["before_reload"]["admittedSourceRevision"] !=
+            results["replacement"]["admittedSourceRevision"], "Sun study did not track the replacement source")
     for study, path in csv_files.items():
         check_study(study, results[study])
         check_readout_and_csv(study, results[f"{study}_csv"], path)

@@ -820,9 +820,13 @@ python tests/validation/bim_revision_compare_windows_runtime_regression.py `
   --build-dir out/build/windows-release --output-dir out/bim-revision-compare
 ```
 
+See [BIM analysis ownership and cancellation](bim-analysis.md) for the CPU
+and Vulkan tests covering clash, clearance, direct sun and IDS job lifetimes.
+
 For IDS validation, build the renderer and `BimIdsValidator` in the same
-Windows Release build. The editor replay checks finding selection, BCF
-viewpoint export, and JSON parity with the CLI.
+Windows Release build. The editor replay checks cancellation, restart with
+a different IDS file, request and source identity, finding selection, BCF
+viewpoint export and JSON parity with the CLI.
 
 ```powershell
 python tests/validation/bim_ids_editor_windows_runtime_regression.py `

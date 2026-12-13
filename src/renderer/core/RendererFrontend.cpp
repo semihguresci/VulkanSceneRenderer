@@ -8903,16 +8903,8 @@ void RendererFrontend::shutdown() {
   stopBimIdsValidation();
   preparedNativePath_ = {};
   preparedInlinePath_ = {};
-  bimSunHours_.stop.request_stop();
-  if (bimSunHours_.job.valid()) {
-    bimSunHours_.job.wait();
-    bimSunHours_.job = {};
-  }
-  bimClash_.stop.request_stop();
-  if (bimClash_.job.valid()) {
-    bimClash_.job.wait();
-    bimClash_.job = {};
-  }
+  bimSunHours_.analysis.shutdown();
+  bimClash_.shutdown();
 #ifdef CONTAINER_ENABLE_RENDERER_MCP
   subs_.mcpServer.reset();
 #endif
