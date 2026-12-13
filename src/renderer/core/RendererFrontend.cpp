@@ -3469,6 +3469,8 @@ void RendererFrontend::applyTemporalCapture(
   if (event.frame != 0 || sample.objectTranslation || sample.objectScale ||
       sample.bimTranslation)
     subs_.frameSyncManager->waitForAllFrames();
+  if (event.reviewObject)
+    applyCaptureReviewObject(*event.reviewObject);
   if (event.gpuTransforms) {
     gpuHierarchyEnabled_ = *event.gpuTransforms;
     if (subs_.guiManager) subs_.guiManager->setGpuHierarchyTransforms(gpuHierarchyEnabled_);

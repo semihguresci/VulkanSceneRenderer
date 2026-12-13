@@ -15,6 +15,55 @@ namespace {
 using container::temporal::CaptureSequence;
 using nlohmann::json;
 
+TEST(TemporalCapture, ReviewCommandsRetainIdentityGuardsAndRequireTheirOwnFrame) {
+  using Action = container::temporal::CaptureReviewObject::Action;
+  const auto input = json::parse(R"({"schemaVersion":1,"frames":6,"events":[
+    {"frame":2,"reviewObject":{"action":"createNote","name":"Survey","text":"Station A"}},
+    {"frame":3,"reviewObject":{"action":"editNote","text":"Station B","viaControls":true,
+                               "expectedId":18446744073709551615,"expectedRevision":12}},
+    {"frame":4,"reviewObject":{"action":"update","parent":0,
+                               "localTransform":[1,0,0,0,0,1,0,0,0,0,1,0,12.5,0,0,1]}},
+    {"frame":5,"reviewObject":{"action":"saveProject"}}
+  ]})");
+  const CaptureSequence sequence(input);
+  EXPECT_FALSE(sequence.sample(1).event.reviewObject);
+  const auto create = sequence.sample(2).event.reviewObject;
+  ASSERT_TRUE(create);
+  EXPECT_EQ(create->action, Action::CreateNote);
+  EXPECT_EQ(create->name, "Survey");
+  EXPECT_FALSE(create->viaControls);
+  const auto edit = sequence.sample(3).event.reviewObject;
+  ASSERT_TRUE(edit);
+  EXPECT_EQ(edit->action, Action::EditNote);
+  EXPECT_TRUE(edit->viaControls);
+  EXPECT_EQ(edit->expectedId, UINT64_MAX);
+  EXPECT_EQ(edit->expectedRevision, 12u);
+  EXPECT_EQ(edit->text, "Station B");
+  const auto update = sequence.sample(4).event.reviewObject;
+  ASSERT_TRUE(update && update->localTransform);
+  EXPECT_EQ(update->parent, 0u);
+  EXPECT_EQ((*update->localTransform)[12], 12.5);
+  ASSERT_TRUE(sequence.sample(5).event.reviewObject);
+  EXPECT_EQ(sequence.sample(5).event.reviewObject->action, Action::SaveProject);
+  EXPECT_FALSE(sequence.sample(6).event.reviewObject);
+
+  const auto badCommands = json::parse(R"([
+    null, {}, {"action":"unknown"}, {"action":"undo","viaControls":1}, {"action":"redo","expectedId":5},
+    {"action":"createNote","name":"Empty"}, {"action":"editNote","text":"ok","expectedRevision":0},
+    {"action":"delete","expectedId":-1}, {"action":"detach","expectedId":1.5},
+    {"action":"rebind","graphNode":4}, {"action":"update"}, {"action":"update","localTransform":[1,2]},
+    {"action":"addRecording","path":"bad\u0000file.mp4"}, {"action":"saveProject","path":"arbitrary.vsrproject"}
+  ])");
+  for (const auto& command : badCommands) {
+    auto invalid = input;
+    invalid["events"][0]["reviewObject"] = command;
+    EXPECT_THROW((void)CaptureSequence(invalid), std::invalid_argument) << command;
+  }
+  auto combined = input;
+  combined["events"][0]["sceneHistory"] = "undo";
+  EXPECT_THROW((void)CaptureSequence(combined), std::invalid_argument);
+}
+
 TEST(TemporalCapture, GeometryUploadCheckpointRequiresAnUnpublishedModel) {
   const auto input = json::parse(R"({"schemaVersion":1,"frames":4,"events":[
     {"frame":2,"guiReload":"incoming.gltf","guiWaitForUploadChunks":2},

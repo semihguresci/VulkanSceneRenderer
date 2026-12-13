@@ -1,11 +1,99 @@
-# Scene edit history
+# Editor history and saving
 
-Scene Controls provides **Undo (Ctrl+Z)** and **Redo (Ctrl+Y)**. Ctrl+Shift+Z
-also redoes an edit. A focused text input keeps its ordinary text undo.
-Button tooltips name the next action, and rejected actions report their reason
-in the scene status.
+**Edit** and **Scene Controls** show which history **Undo (Ctrl+Z)** and
+**Redo (Ctrl+Y or Ctrl+Shift+Z)** will use. A focused text field handles its
+own undo first. Otherwise, focus in **Authored objects** or the dataset recipe
+editor selects that document's history. Other workspaces use the native scene.
+Opening a menu or pressing the history toolbar keeps the previous scope.
+An empty or busy history disables the action within that scope.
 
-The shared history covers scene-node transforms, flags, reparenting and
+| Indicator | What to save |
+| --- | --- |
+| **Review \*** | **File → Save Project** writes the review metadata, source references, authored objects and camera layout. |
+| **glTF \*** | **File → Save scene as...** exports the working model. The indicator tracks the native edit history and the default glTF scene selection. |
+
+Both indicators can be present at once. Saving one artifact leaves the other
+save point intact. For example, reopening a project that references the
+original glTF resolves its attached notes against that original model.
+Reopening the exported glTF shows the model edits. Export keeps the existing
+format-specific limits on properties that can round-trip.
+
+A successful native save ends gesture merging and records the history cursor.
+Undoing back to that cursor clears the marker. If a new branch or eviction
+removes the saved state, the marker stays until the next successful export
+or document replacement. Switching between glTF scenes discards commands
+specific to the previous view and preserves outstanding model changes.
+
+## Authored objects
+
+Edit properties in the inspector and use **Apply object edits** to commit one
+action. **Reset edits** or **Esc** outside a text field cancels the draft.
+Changing selection also discards it. Object history is disabled while editing.
+If validation fails the draft stays visible. Reset a stale draft to load the
+current object before editing again.
+
+The [CPU SDK](cpu-sdk.md#reviewproject) exposes `ReviewObjectSession`. The
+inspector and capture replay both send typed requests to this service. It
+checks the document revision and selected persistent node ID, validates a
+candidate document and its composed placements, then commits the change.
+Attaching or rebinding compares the queued source revision, occurrence, model
+instance, provider identity and transform with a fresh sample at dispatch.
+Only the renderer resolves live sources and publishes changed visuals.
+Assistant proposals still require the existing preview and approval flow.
+
+- Undo and redo restore the snapshot's selection. Reparenting alone preserves
+  world placement. Deleting a parent moves its children up a level and keeps
+  their world transforms. Detaching preserves the last resolved position.
+- A committed object change clears redo. Rejected, stale, canceled and
+  unchanged requests preserve both stacks, revision and saved-state comparison.
+  Each stack retains up to 24 snapshots with a 32 MiB estimated memory budget,
+  evicting the oldest first and always retaining the newest. This budget only
+  controls undo depth. Loading a project starts fresh histories.
+- The camera workspace commits verified recording additions and replacements
+  separately. Object undo and redo retain these assets, including a newer
+  recording with the same ID. Changing an object's asset only releases its
+  former image or model when the last reference disappears.
+- A successful project save records the authored state. Following a moving
+  occurrence changes the computed fallback position without creating an edit
+  or a recovery checkpoint. A checkpoint for real edits keeps that position.
+  Recovering an unsaved project leaves it pending a manual save.
+
+### Replay and verification
+
+In a `--capture-sequence` event, set `reviewObject` to an object containing
+`action`. For example, these events create a note, change it and undo the edit.
+
+```json
+[
+  {"frame": 3, "reviewObject": {"action": "createNote", "name": "Inspection", "text": "Check access"}},
+  {"frame": 5, "reviewObject": {"action": "editNote", "text": "Access verified", "viaControls": true}},
+  {"frame": 7, "reviewObject": {"action": "undo"}}
+]
+```
+
+`update` accepts a column-major `localTransform` or a `parent` ID (zero
+clears the parent). Use `duplicate`, `delete`, `attach`, `rebind`, `detach`,
+`undo` and `redo` for the other object operations. Optional `expectedId`
+and `expectedRevision` guard selected-object edits. Set `viaControls` to
+enqueue the request through the editor. `addRecording` takes a local `path`,
+and `saveProject` requires `--save-review-project`. These two actions use
+the camera and project services directly. Inspect `authoredSceneObjects`
+telemetry for the outcome, route, revision and dirty state.
+
+Run `review_project_tests` and `edit_history_tests` in the CPU build. On
+Windows, the following PowerShell commands run the Vulkan replay with FFmpeg
+on the path and the Khronos validation layer available. The second test
+drives the actual panel, menu and keyboard in a private MSVC/Ninja build.
+
+```powershell
+$env:CONTAINER_RUN_GPU_REVIEW_COMMANDS = "1"
+ctest --test-dir $build -C Release -R '^review_document_commands_gpu_regression$' --output-on-failure
+python tests/validation/review_scene_objects_windows_runtime_regression.py --build-dir $build --output-dir "$build/review-ui"
+```
+
+## Native scene
+
+The native history covers scene-node transforms, flags, reparenting and
 procedural primitives, along with node, material, light and resource authoring.
 It retains up to 128 committed actions and clears on scene replacement or
 unload. An inspector or viewport drag previews live and commits one action when

@@ -2034,6 +2034,17 @@ add_custom_test(scene_node_authoring_policy_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/scene_node_authoring_policy_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_scene
 )
+if(WIN32 AND Python3_Interpreter_FOUND)
+    add_test(NAME review_document_commands_gpu_regression
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/tests/validation/review_document_commands_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+            --output "${TEST_RESULTS_DIR}/review-document-commands")
+    set_tests_properties(review_document_commands_gpu_regression PROPERTIES
+        LABELS "editor;project;requires-vulkan;requires-display"
+        TIMEOUT 600 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+endif()
+
 add_custom_test(gui_scene_node_authoring_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/gui_scene_node_authoring_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_renderer

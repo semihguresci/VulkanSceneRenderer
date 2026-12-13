@@ -59,6 +59,7 @@ set_tests_properties(persistent_pipeline_cache_tests PROPERTIES LABELS "cpu;vulk
 
 add_custom_test(edit_history_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/edit_history_tests.cpp "" ${TEST_RESULTS_DIR})
+target_sources(edit_history_tests PRIVATE tests/utility/editor_history_scope_tests.cpp)
 set_tests_properties(edit_history_tests PROPERTIES LABELS "editor;cpu" TIMEOUT 60)
 
 add_custom_test(bounded_json_tests
@@ -70,6 +71,7 @@ set_tests_properties(bounded_json_tests PROPERTIES LABELS "cpu;documents")
 add_custom_test(review_project_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/review_project_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_review_project)
+target_sources(review_project_tests PRIVATE tests/utility/review_object_session_tests.cpp)
 set_tests_properties(review_project_tests PROPERTIES LABELS "cpu;editor;project")
 if(Python3_Interpreter_FOUND)
     foreach(check IN ITEMS selected_catalog_tests selected_overlay_tests)

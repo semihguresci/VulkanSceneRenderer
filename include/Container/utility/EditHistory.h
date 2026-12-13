@@ -49,8 +49,10 @@ public:
   // at capacity 0.
   bool record(Command command, std::optional<MergeId> mergeId = std::nullopt) {
     validate(command);
-    if (capacity_ == 0)
+    if (capacity_ == 0) {
+      savedCursor_.reset();
       return false;
+    }
 
     if (mergeId && activeMergeId_ == mergeId && cursor_ == commands_.size() &&
         cursor_ != 0 &&
@@ -60,9 +62,18 @@ public:
       return true;
     }
 
+    // A discarded redo branch may own the saved state. Reusing its numeric
+    // cursor on the new branch must never mark different content clean.
+    if (savedCursor_ && *savedCursor_ > cursor_)
+      savedCursor_.reset();
     commands_.erase(commands_.begin() + cursor_, commands_.end());
-    if (commands_.size() == capacity_)
+    if (commands_.size() == capacity_) {
+      if (savedCursor_ && *savedCursor_ != 0)
+        --*savedCursor_;
+      else
+        savedCursor_.reset();
       commands_.erase(commands_.begin());
+    }
     commands_.push_back(std::move(command));
     cursor_ = commands_.size();
     activeMergeId_ = mergeId;
@@ -122,11 +133,25 @@ public:
 
   void finishGesture() noexcept { activeMergeId_.reset(); }
 
+  [[nodiscard]] bool dirty() const noexcept { return savedCursor_ != cursor_; }
+  void markSaved() noexcept {
+    // A later edit must not merge across a save boundary.
+    finishGesture();
+    savedCursor_ = cursor_;
+  }
+
+  // Keep the current document, but release all commands tied to its old view.
+  void discardHistory() noexcept {
+    const bool wasDirty = dirty();
+    clear();
+    if (wasDirty) savedCursor_.reset();
+  }
+
   // Release all command captures, including redo entries, on scene replacement.
   void clear() noexcept {
     commands_.clear();
     cursor_ = 0;
-    finishGesture();
+    markSaved();
   }
 
 private:
@@ -139,6 +164,7 @@ private:
   std::size_t capacity_;
   std::vector<Command> commands_;
   std::size_t cursor_ = 0;
+  std::optional<std::size_t> savedCursor_{0};
   std::optional<MergeId> activeMergeId_;
 };
 

@@ -97,6 +97,54 @@ TEST(EditHistory, CompletedGesturesAndDistinctIdentitiesStaySeparate) {
   EXPECT_EQ(value, 4);
 }
 
+TEST(EditHistory, SavedStateSeparatesGesturesAndCannotBeReusedOnAnotherBranch) {
+  History history;
+  int value = 0;
+  ASSERT_FALSE(history.dirty());
+  ASSERT_TRUE(history.execute(change(value, 0, 1), 42));
+  ASSERT_TRUE(history.dirty());
+  history.markSaved();
+  EXPECT_FALSE(history.dirty());
+  ASSERT_TRUE(history.execute(change(value, 1, 2), 42));
+  EXPECT_TRUE(history.dirty());
+  ASSERT_TRUE(history.undo());
+  EXPECT_EQ(value, 1);
+  EXPECT_FALSE(history.dirty());
+  ASSERT_TRUE(history.undo());
+  EXPECT_TRUE(history.dirty());
+  ASSERT_TRUE(history.redo());
+  EXPECT_FALSE(history.dirty());
+
+  ASSERT_TRUE(history.undo());
+  ASSERT_TRUE(history.execute(change(value, 0, 3)));
+  EXPECT_EQ(history.undoCount(), 1u);
+  EXPECT_TRUE(history.dirty());
+  EXPECT_FALSE(history.canRedo());
+}
+
+TEST(EditHistory, SavedCursorFollowsEvictionAndBecomesUnreachableWithItsState) {
+  History history(2);
+  int value = 0;
+  ASSERT_TRUE(history.execute(change(value, 0, 1)));
+  history.markSaved();
+  ASSERT_TRUE(history.execute(change(value, 1, 2)));
+  ASSERT_TRUE(history.execute(change(value, 2, 3)));
+  ASSERT_TRUE(history.undo());
+  ASSERT_TRUE(history.undo());
+  EXPECT_EQ(value, 1);
+  EXPECT_FALSE(history.dirty());
+  ASSERT_TRUE(history.redo());
+  ASSERT_TRUE(history.redo());
+  ASSERT_TRUE(history.execute(change(value, 3, 4)));
+  ASSERT_TRUE(history.undo());
+  ASSERT_TRUE(history.undo());
+  EXPECT_EQ(value, 2);
+  EXPECT_TRUE(history.dirty());
+  EXPECT_FALSE(history.canUndo());
+  history.clear();
+  EXPECT_FALSE(history.dirty());
+}
+
 TEST(EditHistory, SuccessfulPlaybackEndsGesture) {
   History history;
   int value = 0;
@@ -193,7 +241,9 @@ TEST(EditHistory, FailedUndoAndRedoKeepCursorAndLabels) {
   bool allowRedo = true;
   ASSERT_TRUE(history.execute(
       {"Guarded", [&] { return allowUndo; }, [&] { return allowRedo; }}));
+  history.markSaved();
   EXPECT_FALSE(history.undo());
+  EXPECT_FALSE(history.dirty());
   EXPECT_EQ(history.undoCount(), 1u);
   EXPECT_EQ(history.undoLabel(), "Guarded");
   EXPECT_FALSE(history.canRedo());
@@ -201,11 +251,13 @@ TEST(EditHistory, FailedUndoAndRedoKeepCursorAndLabels) {
   ASSERT_TRUE(history.undo());
   allowRedo = false;
   EXPECT_FALSE(history.redo());
+  EXPECT_TRUE(history.dirty());
   EXPECT_EQ(history.redoCount(), 1u);
   EXPECT_EQ(history.redoLabel(), "Guarded");
   EXPECT_FALSE(history.canUndo());
   allowRedo = true;
   EXPECT_TRUE(history.redo());
+  EXPECT_FALSE(history.dirty());
 }
 
 TEST(EditHistory, ThrowingPlaybackKeepsCursorAndRemainsUsable) {
@@ -287,6 +339,9 @@ TEST(EditHistory, ZeroCapacityExecutesWithoutRetainingCommands) {
   EXPECT_FALSE(history.record(change(value, 0, 1)));
   ASSERT_TRUE(history.execute(change(value, 0, 2)));
   EXPECT_EQ(value, 2);
+  EXPECT_TRUE(history.dirty());
+  history.markSaved();
+  EXPECT_FALSE(history.dirty());
   EXPECT_EQ(history.size(), 0u);
   EXPECT_FALSE(history.canUndo());
 }

@@ -1402,6 +1402,7 @@ void RendererFrontend::saveReviewProject(const std::filesystem::path& path) {
   auto captured = captureReviewProjectSnapshot(true);
   util::ContentFingerprint fingerprint;
   util::SaveReviewProject(output, captured.project, &fingerprint);
+  markReviewObjectsSaved();
   if (!reviewProject_) reviewProject_ = std::make_shared<ReviewProjectSession>();
   reviewProject_->project = std::move(captured.project);
   reviewProject_->rows = std::move(captured.rows);

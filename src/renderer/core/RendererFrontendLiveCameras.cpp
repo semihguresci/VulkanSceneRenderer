@@ -1612,6 +1612,25 @@ bool RendererFrontend::hasReviewCameraLayout() const {
       (subs_.guiManager && subs_.guiManager->liveCamerasVisible() && !liveCameras_->evidenceOpenedPanel));
 }
 
+void RendererFrontend::addCaptureReviewRecording(const std::filesystem::path& path) {
+  if (!subs_.guiManager) throw std::invalid_argument("Capture addRecording requires the editor");
+  if (!liveCameras_) liveCameras_ = std::make_shared<LiveCamerasState>(svc_.config);
+  auto& state = *liveCameras_;
+  const auto before = state.tiles.size();
+  state.addFile(path);
+  if (state.tiles.size() == before) throw std::runtime_error("Capture addRecording needs a free camera tile");
+  // Only scripted capture waits here. The next scripted command must observe
+  // the same verified tile and asset that interactive Open publishes on poll.
+  auto& tile = *state.tiles.back();
+  tile.mediaJob->worker.join();
+  state.pollFiles(*this);
+  if (!tile.media) {
+    const auto message = tile.mediaError;
+    state.tiles.pop_back();
+    throw std::runtime_error("Capture could not commit the recording: " + message);
+  }
+}
+
 void RendererFrontend::captureReviewCameraLayout(util::ReviewProject& project, bool requireReady) const {
   project.cameraLayout.reset();
   std::set<std::string_view> used;

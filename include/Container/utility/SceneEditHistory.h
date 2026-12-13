@@ -299,6 +299,19 @@ public:
     return transformGesture_.has_value() && graphIdentity_ == graph_.identity();
   }
 
+  [[nodiscard]] bool dirty() const noexcept {
+    return graphIdentity_ == graph_.identity() &&
+        (history_.dirty() || (transformGesture_ && transformGesture_->before != transformGesture_->after));
+  }
+  void markSaved() noexcept {
+    finishGesture();
+    history_.markSaved();
+  }
+  void discardHistory() noexcept {
+    finishGesture();
+    history_.discardHistory();
+  }
+
   void finishGesture() noexcept {
     sync();
     history_.finishGesture();

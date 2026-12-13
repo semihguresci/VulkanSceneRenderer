@@ -64,6 +64,7 @@
 #include "Container/utility/PhotoRegistrationUi.h"
 #include "Container/utility/DatasetRecipeUi.h"
 #include "Container/utility/DatasetCaptureUi.h"
+#include "Container/utility/EditorHistoryScope.h"
 #include "Container/utility/BimEquipmentUi.h"
 #include "Container/utility/ContentFingerprint.h"
 #include "Container/utility/SurveyDeviation.h"
@@ -606,6 +607,7 @@ struct ReviewRecoveryUiState {
   bool dirty{};
   bool recovered{};
   std::string diagnostic;
+  bool nativeSceneDirty{};
 };
 
 enum class SceneNodeAuthoringAction { Rename, CreateEmpty, DeleteSubtree, DuplicateSubtree, MakeEditable };
@@ -1634,6 +1636,7 @@ public:
   [[nodiscard]] EditHistoryRequest consumeEditHistoryRequest() {
     return std::exchange(editHistoryRequest_, EditHistoryRequest::None);
   }
+  [[nodiscard]] EditorHistoryRoute editorHistoryRoute() const noexcept { return editorHistory_; }
   [[nodiscard]] std::optional<std::string> consumeSceneSaveRequest() {
     return std::exchange(sceneSaveRequest_, std::nullopt);
   }
@@ -2438,6 +2441,10 @@ private:
   bool canUndoEdit_{false}, canRedoEdit_{false};
   std::string undoEditLabel_, redoEditLabel_;
   EditHistoryRequest editHistoryRequest_{EditHistoryRequest::None};
+  EditorHistoryRoute editorHistory_;
+  bool historyButtonActive_{};
+  void updateEditorHistoryRoute();
+  void requestEditorHistory(EditHistoryRequest request);
   GltfAnimationControls gltfAnimationControls_{};
   MaterialVariantControls materialVariantControls_{};
   MaterialVariantControls gltfSceneControls_{};

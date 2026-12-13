@@ -34,11 +34,12 @@ add_library(VulkanSceneRenderer_review_project
     utility/BimConstructionSchedule.cpp
     utility/InspectionCharacteristics.cpp
     utility/ReviewProject.cpp
+    utility/ReviewObjectSession.cpp
     utility/ReviewProjectLocalInspection.cpp
     utility/ReviewProjectRecovery.cpp)
 target_compile_features(VulkanSceneRenderer_review_project PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_review_project PUBLIC VulkanSceneRenderer_fingerprint
-    PRIVATE nlohmann_json::nlohmann_json)
+    PRIVATE nlohmann_json::nlohmann_json $<BUILD_INTERFACE:Dep_Math>)
 
 add_executable(ReviewProjectValidator "${CMAKE_SOURCE_DIR}/tools/review_project_validator.cpp")
 target_link_libraries(ReviewProjectValidator PRIVATE VulkanSceneRenderer_review_project nlohmann_json::nlohmann_json)

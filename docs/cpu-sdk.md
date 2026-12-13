@@ -56,7 +56,7 @@ target_link_libraries(app PRIVATE
 | Component | Public headers under `Container/` | Additional requirements |
 | --- | --- | --- |
 | `Foundation` | `ContainerCore.h`, `utility/ContentFingerprint.h`, `utility/ModelImportCancellation.h` | None |
-| `ReviewProject` | `utility/ReviewProject.h`, `utility/BimConstructionSchedule.h`, `utility/InspectionCharacteristics.h` | Foundation and nlohmann_json 3.12.0 |
+| `ReviewProject` | `utility/ReviewProject.h`, `utility/ReviewObjectSession.h`, `utility/BimConstructionSchedule.h`, `utility/InspectionCharacteristics.h` | Foundation and nlohmann_json 3.12.0 |
 | `Clock` | `robotics/SimClock.h` | None |
 | `Drive` | `robotics/DifferentialDrive.h` | GLM 1.0.3 with `glm::glm-header-only` |
 
@@ -102,6 +102,16 @@ read or saved. Use `FingerprintReviewProject` for in-memory change detection.
 Handle filesystem and I/O exceptions separately from inspection results.
 For an `Indeterminate` inspection, check the returned reason before exporting
 measurements or inspection results to CSV.
+
+`ReviewObjectSession` owns the authored objects on one calling thread. Use
+`restore(project.sceneObjects)` on open, `select(id)` to target a node and
+`apply(command)` with the revision observed when preparing the edit. Revisions
+are local to the running process. Check the returned outcome, selection and
+revision. Copy `document()` into the project before saving, then call
+`markSaved()` only after a successful write. The
+[history contract](editor-history.md#authored-objects) describes recording
+preservation, stale targets and undo. The installed example exercises this
+API without a graphics device or editor.
 
 ### Clock
 

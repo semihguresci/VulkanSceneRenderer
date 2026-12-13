@@ -208,7 +208,9 @@ void RendererFrontend::selectGltfScene(size_t index, bool expectRejection) {
   pauseGltfInteractivity();
   gltfAnimationCameraNode_.reset(); gltfAnimationCamera_.reset();
   pendingGltfAnimationDeltaSeconds_=0;
-  if(sceneEdits_) sceneEdits_->clear();
+  // The new view cannot replay the previous view's commands. Its export
+  // still includes the changes already made to the inactive scene.
+  if(sceneEdits_) sceneEdits_->discardHistory();
   captureSceneHistory_.clear();
   captureObjectBase_.reset(); captureObjectNode_=container::scene::SceneGraph::kInvalidNode;
   transformDragSession_.active=false;
@@ -244,6 +246,7 @@ void RendererFrontend::updateGltfSceneState() {
   if (subs_.guiManager) subs_.guiManager->setLinkedSceneSaveAvailable(subs_.sceneManager->hasLinkedScene());
   if(gltfSceneGraphIdentity_!=sceneGraph_.identity()) {
     gltfSceneGraphIdentity_=sceneGraph_.identity();
+    savedGltfScene_=subs_.sceneManager->selectedScene();
     gltfSceneLightEdits_.clear(); gltfImportedLightEdits_.reset();
     gltfSceneSelectionError_.clear();
     if(subs_.guiManager) {
@@ -327,6 +330,18 @@ void RendererFrontend::processMaterialVariantRequest() {
   const auto selected=subs_.sceneManager->selectedMaterialVariant(); state.selected=selected?int(*selected):-1;
 }
 
+bool RendererFrontend::nativeSceneDirty() const {
+  // Changing the active glTF scene also changes the exported default scene.
+  const bool changedDefault = subs_.sceneManager && gltfSceneGraphIdentity_ == sceneGraph_.identity() &&
+                              savedGltfScene_ != subs_.sceneManager->selectedScene();
+  return changedDefault || (sceneEdits_ && sceneEdits_->dirty());
+}
+
+void RendererFrontend::markNativeSceneSaved() {
+  savedGltfScene_ = subs_.sceneManager->selectedScene();
+  if (sceneEdits_) sceneEdits_->markSaved();
+}
+
 void RendererFrontend::saveSceneModel(const std::filesystem::path& outputPath, bool keepLinks) {
   finishEditGestures();
   if (!subs_.sceneManager) throw std::runtime_error("No primary scene is loaded");
@@ -367,7 +382,10 @@ void RendererFrontend::saveSceneModel(const std::filesystem::path& outputPath, b
         });
     if (!hasLightEdits && lightReceiverCollections_.empty() &&
         !hasGltfLightReceiverMetadata(manager.animationSource()) &&
-        manager.trySaveLinkedSceneManifest(sceneGraph_, outputPath)) return;
+        manager.trySaveLinkedSceneManifest(sceneGraph_, outputPath)) {
+      markNativeSceneSaved();
+      return;
+    }
   }
   std::optional<LinkedExportPlan> linked;
   GltfLinkedPortableExportOptions projection;
@@ -433,6 +451,7 @@ void RendererFrontend::saveSceneModel(const std::filesystem::path& outputPath, b
     writeLinkedHybridScene(std::move(snapshot), {*composition, linked->carriers, linked->prunedGraphNodes,
         linked->linkedContexts, linked->sourceMaterialToExport, retiredMaterials,
         linked->animatedLinkedMaterials, linked->resources}, outputPath);
+    markNativeSceneSaved();
     return;
   }
   const auto retired = manager.retiredSceneExportNodes(sceneGraph_);
@@ -440,6 +459,7 @@ void RendererFrontend::saveSceneModel(const std::filesystem::path& outputPath, b
     snapshot = container::geometry::gltf::CompactGltfExportNodes(snapshot, retired).model;
   manager.compactRetiredMaterialExport(snapshot);
   container::geometry::gltf::writeExportModel(snapshot, outputPath);
+  markNativeSceneSaved();
 }
 
 void RendererFrontend::ensureSceneEditHistory() {

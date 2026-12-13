@@ -11,7 +11,7 @@ import tempfile
 HEADERS = {
     "Foundation": ("ContainerCore.h", "utility/ContentFingerprint.h", "utility/ModelImportCancellation.h"),
     "ReviewProject": ("utility/BimConstructionSchedule.h", "utility/InspectionCharacteristics.h",
-                      "utility/ReviewProject.h"),
+                      "utility/ReviewProject.h", "utility/ReviewObjectSession.h"),
     "Clock": ("robotics/SimClock.h",),
     "Drive": ("robotics/DifferentialDrive.h",),
 }

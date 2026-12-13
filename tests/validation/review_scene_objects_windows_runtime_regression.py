@@ -2,16 +2,13 @@
 """Verify native authorship, viewport rendering, and project object round trips."""
 
 import argparse
-import base64
 from concurrent.futures import ThreadPoolExecutor
-from hashlib import sha256
 import json
 import math
 import os
 from pathlib import Path
 import re
 import shutil
-import struct
 from tempfile import mkdtemp
 
 from PIL import Image, ImageDraw
@@ -19,6 +16,7 @@ from PIL import Image, ImageDraw
 from dataset_capture_jobs_windows_runtime_regression import CaptureEditor
 from keyboard_review_windows_runtime_regression import OBSERVATION_HEADER, PROBE_HEADER, compile_copy, replace_once
 from review_project_windows_runtime_regression import REPO, link_probe, release_ninja
+from review_scene_object_fixtures import fingerprint, fixture_gltf, require, write_json
 
 
 PANEL = "Authored objects"
@@ -63,51 +61,6 @@ VIEWPOINT_XML = """<VisualizationInfo Guid="2eef5bf7-652e-48c9-8f78-ee8cefbeb73e
   </PerspectiveCamera>
 </VisualizationInfo>
 """
-
-
-def require(condition, detail):
-    if not condition:
-        raise AssertionError(detail)
-
-
-def write_json(path, value):
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def fingerprint(path):
-    contents = path.read_bytes()
-    return {"sha256": sha256(contents).hexdigest(), "byteSize": len(contents)}
-
-
-def fixture_gltf(path, name, half_extent, color, translation):
-    # A self-contained, two-triangle unlit badge gives a well-defined viewport
-    # sample while making a rewritten or separately imported asset detectable.
-    h = half_extent
-    positions = [(-h, -h, 0), (h, -h, 0), (h, h, 0), (-h, h, 0)]
-    data = b"".join(struct.pack("<3f", *position) for position in positions)
-    data += struct.pack("<6H", 0, 1, 2, 0, 2, 3)
-    encoded = base64.b64encode(data).decode("ascii")
-    write_json(path, {
-        "asset": {"version": "2.0", "generator": "Authored object viewport fixture"},
-        "extensionsUsed": ["KHR_materials_unlit"],
-        "scene": 0, "scenes": [{"nodes": [0]}],
-        "nodes": [{"name": name, "mesh": 0, "translation": translation}],
-        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "material": 0}]}],
-        "materials": [{
-            "doubleSided": True, "extensions": {"KHR_materials_unlit": {}},
-            "pbrMetallicRoughness": {"baseColorFactor": [*color, 1.0], "metallicFactor": 0, "roughnessFactor": 1},
-        }],
-        "buffers": [{"uri": "data:application/octet-stream;base64," + encoded, "byteLength": len(data)}],
-        "bufferViews": [
-            {"buffer": 0, "byteOffset": 0, "byteLength": 48, "target": 34962},
-            {"buffer": 0, "byteOffset": 48, "byteLength": 12, "target": 34963},
-        ],
-        "accessors": [
-            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3",
-             "min": [-h, -h, 0], "max": [h, h, 0]},
-            {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"},
-        ],
-    })
 
 
 def fixture_image(path):
@@ -356,6 +309,8 @@ def build_probe(build, work, *, keyboard_probe=None, gui_probe=None, overlay_pro
                        "  keyboard_review_test::ApplyReplayMousePosition();\n  ImGui::NewFrame();")
     for expr, label in [
         ('ImGui::BeginMenu("File")', "File menu"),
+        ('ImGui::BeginMenu("Edit")', "Edit menu"),
+        ('ImGui::MenuItem("Redo", "Ctrl+Y", false, editorHistory_.canRedo)', "Redo menu"),
         ('ImGui::MenuItem("Open Project…", nullptr, false, projectIdle)', "Open Project menu"),
         ('ImGui::MenuItem("Save Project As…", nullptr, false, canSaveProject)', "Save Project As menu"),
         ('ImGui::InputText("##ReviewProjectFilePath", &reviewProjectFilePathInput_)', "Review project path"),
@@ -775,10 +730,17 @@ def author_objects(author, paths):
             "The viewport still painted the hidden point")
     require(all(not hidden.near_color(interpolate(*segment, 0.5), viewport_tint(old_line["tint"]), tolerance=27)
                 for segment in old_line["lines"]), "The viewport still painted the hidden child line")
+    author.editor.keys("Ctrl", "Z")
+    assert_history(author, "keyboard visibility undo", lambda scene: scene[point]["visible"] and scene[line]["effectiveVisible"])
+    author.click("Visible")
+    author.editor.keys("Escape")
+    author.click("Edit menu")
+    author.click("Redo menu")
+    assert_history(author, "menu redo after cancel", lambda scene: not scene[point]["visible"] and not scene[line]["effectiveVisible"])
     author.click("Undo object edit")
-    assert_history(author, "visibility undo", lambda scene: scene[point]["visible"] and scene[line]["effectiveVisible"])
+    assert_history(author, "panel visibility undo", lambda scene: scene[point]["visible"] and scene[line]["effectiveVisible"])
     author.click("Redo object edit")
-    assert_history(author, "visibility redo", lambda scene: not scene[point]["visible"] and not scene[line]["effectiveVisible"])
+    assert_history(author, "panel visibility redo", lambda scene: not scene[point]["visible"] and not scene[line]["effectiveVisible"])
     author.click("Undo object edit")
     assert_history(author, "restored parent visibility", lambda scene: scene[point]["visible"] and scene[line]["effectiveVisible"])
 
