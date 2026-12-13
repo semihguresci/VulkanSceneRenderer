@@ -191,6 +191,9 @@ class FrameResourceRegistry {
   void clearTechnique(RenderTechniqueId technique);
   void clearBindings();
   void clear();
+  // Includes handle allocation state so a staged binding cannot reuse an ID
+  // issued and subsequently cleared while the candidate was being prepared.
+  [[nodiscard]] bool sameState(const FrameResourceRegistry& other) const noexcept;
   // A detached copy may bind a complete scene generation before publication.
   // Preserve this registry's address and never reuse IDs after history replay.
   void swapState(FrameResourceRegistry& other) noexcept {

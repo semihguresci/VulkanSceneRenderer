@@ -1,6 +1,8 @@
 #include <Container/renderer/core/RendererFrontend.h>
 #include "RendererLightCachePublication.h"
-#include "RendererScenePublicationProof.h"
+#include "PreparedRenderPublication.h"
+#include "RendererPublicationBindings.h"
+#include "RendererPublicationReaders.h"
 
 #include <Container/renderer/bim/BimManager.h>
 #include <Container/renderer/effects/OpenVdbVolumeRenderer.h>
@@ -132,28 +134,6 @@ uint64_t lightRuntimeBytes(const FrameResourceRegistry& registry) {
   for(const auto& row:registry.resourceBindings()) name(row.key.name);
   return bytes;
 }
-bool lightRuntimeSame(const FrameResourceRegistry& a,const FrameResourceRegistry& b) noexcept {
-  if(a.size()!=b.size() || a.bindingCount()!=b.bindingCount()) return false;
-  for(size_t i=0;i<a.size();++i) {
-    const auto& x=a.resourceDescriptors()[i];const auto& y=b.resourceDescriptors()[i];
-    if(!(x.key==y.key) || x.kind!=y.kind || x.lifetime!=y.lifetime || x.image.format!=y.image.format ||
-        x.image.extent.width!=y.image.extent.width || x.image.extent.height!=y.image.extent.height || x.image.extent.depth!=y.image.extent.depth ||
-        x.image.usage!=y.image.usage || x.image.samples!=y.image.samples || x.buffer.size!=y.buffer.size ||
-        x.buffer.usage!=y.buffer.usage || x.framebuffer.attachmentCount!=y.framebuffer.attachmentCount) return false;
-  }
-  for(size_t i=0;i<a.bindingCount();++i) {
-    const auto& x=a.resourceBindings()[i];const auto& y=b.resourceBindings()[i];
-    if(!(x.handle==y.handle) || !(x.key==y.key) || x.frameIndex!=y.frameIndex || x.kind!=y.kind ||
-        x.image.image!=y.image.image || x.image.view!=y.image.view || x.image.format!=y.image.format ||
-        x.image.extent.width!=y.image.extent.width || x.image.extent.height!=y.image.extent.height || x.image.extent.depth!=y.image.extent.depth ||
-        x.image.usage!=y.image.usage || x.image.samples!=y.image.samples || x.buffer.buffer!=y.buffer.buffer ||
-        x.buffer.size!=y.buffer.size || x.buffer.usage!=y.buffer.usage || x.framebuffer.framebuffer!=y.framebuffer.framebuffer ||
-        x.framebuffer.renderPass!=y.framebuffer.renderPass || x.framebuffer.extent.width!=y.framebuffer.extent.width ||
-        x.framebuffer.extent.height!=y.framebuffer.extent.height || x.framebuffer.attachmentCount!=y.framebuffer.attachmentCount ||
-        x.descriptor.descriptorSet!=y.descriptor.descriptorSet || x.sampler.sampler!=y.sampler.sampler) return false;
-  }
-  return true;
-}
 } // namespace
 
 struct RendererFrontend::LightEditHistoryBudget {
@@ -175,7 +155,10 @@ struct RendererFrontend::PendingLightGesture {
   std::shared_ptr<LightEditHistory> history;
   container::util::EditHistory::Command journal;
 };
-struct RendererFrontend::LightEditPublication {LightingManager::PreparedLightEdit prepared;};
+struct RendererFrontend::LightEditPublication {
+  LightingManager::PreparedLightEdit prepared;
+  std::stop_token stop;
+};
 struct RendererFrontend::PendingCaptureLight {
   std::optional<container::temporal::CaptureLightEdit> edit;
   std::optional<container::temporal::CaptureLightTarget> selection;
@@ -392,82 +375,91 @@ void RendererFrontend::refreshLightReceiverEditor() {
 }
 
 bool RendererFrontend::publishLightEdit(LightEditPublication& publication) {
-  auto& edit=publication.prepared;
-  if(!edit) return false;if(!edit.changed()) return true;
-  if(!subs_.lightingManager || !subs_.sceneManager || !subs_.frameRuntimeResourceRegistry || !subs_.sceneProviderRegistry)
+  auto& edit = publication.prepared;
+  if (!edit) return false;
+  if (!edit.changed()) return true;
+  if (!subs_.lightingManager || !subs_.sceneManager || !subs_.frameRuntimeResourceRegistry || !subs_.sceneProviderRegistry)
     throw std::runtime_error("Lighting edits require initialized frame resources");
-  auto& manager=*subs_.lightingManager;auto& scene=*subs_.sceneManager;
-  requireEditableLinkedLight(scene,edit.target().id);
-  const uint32_t images=uint32_t(svc_.swapChainManager.imageCount());
-  if(!images || images>64 || images!=edit.lightingBuffers().size() || lightEditPublications_==UINT64_MAX)
-    throw std::length_error("Light frame count or publication generation is invalid");
-  constexpr uint64_t maxCpuBytes=128ull*1024*1024;
-  const auto runtimeBytes=lightRuntimeBytes(*subs_.frameRuntimeResourceRegistry);
-  if(edit.ownedBytes()>maxCpuBytes || 2*runtimeBytes+1024*1024>maxCpuBytes-edit.ownedBytes())
-    throw std::length_error("Lighting publication exceeds its CPU staging budget");
-  uint64_t cpuBytes=edit.ownedBytes()+2*runtimeBytes+1024*1024;
-  const auto charge=[&](uint64_t bytes) {
-    if(bytes>maxCpuBytes-cpuBytes) throw std::length_error("Light consumers exceed the aggregate CPU staging budget");
-    cpuBytes+=bytes;
-  };
-  const auto externalBytes=detail::ScenePublicationExternalProof::preparationBytes(
-      subs_.bimManager.get(),*subs_.sceneProviderRegistry,scene.materialCount(),&scene);
-  charge(externalBytes);
-  if(subs_.ddgiManager) charge(subs_.ddgiManager->lightEditPreparationCpuBytes());
-  const auto graph=sceneGraph_.identity(),revision=sceneGraph_.revision();
-  const auto epoch=scene.generationEpoch(),geometry=scene.geometryRevision(),materials=scene.materialRevision();
-  const auto selectedScene=scene.selectedScene();
-  if(subs_.ddgiManager) subs_.ddgiManager->synchronizeAsync();
-  if(vkDeviceWaitIdle(svc_.ctx.deviceWrapper->device())!=VK_SUCCESS)
-    throw std::runtime_error("Cannot retire lighting readers");
-  detail::ScenePublicationExternalProof external(subs_.bimManager.get(),*subs_.sceneProviderRegistry,
-      scene.materialCount(),false,std::nullopt,&scene);
-  if(external.ownedBytes()>externalBytes) throw std::length_error("The external light reader proof grew beyond admission");
-  detail::LightCachePublication caches(gltfImportedLightEdits_,gltfSceneLightEdits_,
-      detail::LightCachePublication::SourceView{scene.authoredPointLightBindings(),scene.authoredDirectionalLightBindings(),scene.authoredAreaLightBindings()},
-      edit.beforeEdits(),edit.edits(),edit.target().id,selectedScene);
-  FrameResourceRegistry before=*subs_.frameRuntimeResourceRegistry,runtime=before;
-  const auto bind=[&](RenderTechniqueId technique,uint32_t image) {
-    runtime.bindDescriptorSet(technique,"light-descriptor-set",image,{edit.lightDescriptorSet(image)});
-    runtime.bindDescriptorSet(technique,"tiled-lighting-descriptor-set",image,{edit.tiledDescriptorSet(image)});
-  };
-  for(uint32_t image=0;image<images;++image) {
-    bind(RenderTechniqueId::DeferredRaster,image);bind(RenderTechniqueId::ForwardRaster,image);
-    if(subs_.activeTechnique && subs_.activeTechnique->id()!=RenderTechniqueId::DeferredRaster &&
-        subs_.activeTechnique->id()!=RenderTechniqueId::ForwardRaster) bind(subs_.activeTechnique->id(),image);
-  }
+
+  auto& manager = *subs_.lightingManager;
+  auto& scene = *subs_.sceneManager;
+  const auto* volumeOwner = subs_.openVdbVolumeRenderer.get();
+  const auto images = uint32_t(svc_.swapChainManager.imageCount());
+  const detail::RenderPublicationReaders readers(sceneGraph_, subs_, svc_.ctx.deviceWrapper->device());
+  detail::PreparedRenderPublication transaction(publication.stop, [&] { readers.retire(); });
+  uint64_t externalBytes{};
+  if (!transaction.prepare([&] {
+    requireEditableLinkedLight(scene, edit.target().id);
+    if (!images || images > 64 || images != edit.lightingBuffers().size() || lightEditPublications_ == UINT64_MAX)
+      throw std::length_error("Light frame count or publication generation is invalid");
+    constexpr uint64_t maxCpuBytes = 128ull * 1024 * 1024;
+    const auto runtimeBytes = lightRuntimeBytes(*subs_.frameRuntimeResourceRegistry);
+    if (edit.ownedBytes() > maxCpuBytes || 2 * runtimeBytes + 1024 * 1024 > maxCpuBytes - edit.ownedBytes())
+      throw std::length_error("Lighting publication exceeds its CPU staging budget");
+    uint64_t cpuBytes = edit.ownedBytes() + 2 * runtimeBytes + 1024 * 1024;
+    const auto charge = [&](uint64_t bytes) {
+      if (bytes > maxCpuBytes - cpuBytes)
+        throw std::length_error("Light consumers exceed the aggregate CPU staging budget");
+      cpuBytes += bytes;
+    };
+    externalBytes = detail::ScenePublicationExternalProof::preparationBytes(
+        subs_.bimManager.get(), *subs_.sceneProviderRegistry, scene.materialCount(), &scene);
+    charge(externalBytes);
+    if (subs_.ddgiManager) charge(subs_.ddgiManager->lightEditPreparationCpuBytes());
+  })) return false;
+
+  detail::ScenePublicationExternalProof external(subs_.bimManager.get(), *subs_.sceneProviderRegistry,
+      scene.materialCount(), false, std::nullopt, &scene);
+  if (external.ownedBytes() > externalBytes)
+    throw std::length_error("The external light reader proof grew beyond admission");
+  detail::LightCachePublication caches(gltfImportedLightEdits_, gltfSceneLightEdits_,
+      detail::LightCachePublication::SourceView{scene.authoredPointLightBindings(), scene.authoredDirectionalLightBindings(),
+                                               scene.authoredAreaLightBindings()},
+      edit.beforeEdits(), edit.edits(), edit.target().id, scene.selectedScene());
+
+  detail::PreparedFrameBindings frames(*subs_.frameRuntimeResourceRegistry, images,
+                                       detail::publicationTechnique(subs_.activeTechnique));
+  frames.stage([&](FrameResourceRegistry& runtime, RenderTechniqueId technique, uint32_t image) {
+    runtime.bindDescriptorSet(technique, "light-descriptor-set", image, {edit.lightDescriptorSet(image)});
+    runtime.bindDescriptorSet(technique, "tiled-lighting-descriptor-set", image, {edit.tiledDescriptorSet(image)});
+  });
   std::optional<OpenVdbVolumeRenderer::PreparedSceneBindings> volume;
-  if(subs_.openVdbVolumeRenderer) volume=subs_.openVdbVolumeRenderer->prepareSceneBindings(
-      edit.lightingBuffers(),scene.sceneClipBuffers(),edit.pointLightBuffers(),edit.areaLightBuffers());
+  if (subs_.openVdbVolumeRenderer)
+    volume = subs_.openVdbVolumeRenderer->prepareSceneBindings(
+        edit.lightingBuffers(), scene.sceneClipBuffers(), edit.pointLightBuffers(), edit.areaLightBuffers());
   std::optional<DdgiManager::PreparedSceneHistoryReset> ddgi;
   std::optional<DdgiManager::PreparedLightSnapshotCapacity> capacity;
-  if(subs_.ddgiManager) {
-    ddgi=subs_.ddgiManager->prepareSceneHistoryReset();
-    capacity=subs_.ddgiManager->prepareLightSnapshotCapacity(edit.pointLightsSsbo().size(),edit.areaLightsSsbo().size());
+  if (subs_.ddgiManager) {
+    ddgi = subs_.ddgiManager->prepareSceneHistoryReset();
+    capacity = subs_.ddgiManager->prepareLightSnapshotCapacity(edit.pointLightsSsbo().size(), edit.areaLightsSsbo().size());
   }
-  std::string reason="light edit or history";
-  if(subs_.ddgiManager) subs_.ddgiManager->synchronizeAsync();
-  if(vkDeviceWaitIdle(svc_.ctx.deviceWrapper->device())!=VK_SUCCESS)
-    throw std::runtime_error("Cannot retire staged lighting readers");
-  if(sceneGraph_.identity()!=graph || sceneGraph_.revision()!=revision || scene.generationEpoch()!=epoch ||
-      scene.geometryRevision()!=geometry || scene.materialRevision()!=materials || scene.selectedScene()!=selectedScene ||
-      !external.matches(*subs_.sceneProviderRegistry) || !caches.matches() ||
-      !lightRuntimeSame(before,*subs_.frameRuntimeResourceRegistry) || !manager.canExchangeLightEdit(edit) ||
-      (volume && !subs_.openVdbVolumeRenderer->canPublishSceneBindings(*volume)) ||
-      (ddgi && !subs_.ddgiManager->canPublishSceneHistoryReset(*ddgi)) ||
-      (capacity && !subs_.ddgiManager->canPublishLightSnapshotCapacity(*capacity)))
-    throw std::runtime_error("The light or scene changed while preparing this edit");
-  if(!manager.exchangeLightEdit(edit)) return false;
-  if(!caches.exchange()) std::terminate();
-  if(capacity && !subs_.ddgiManager->publishLightSnapshotCapacity(*capacity)) std::terminate();
-  if(ddgi && !subs_.ddgiManager->publishSceneHistoryReset(*ddgi)) std::terminate();
-  if(volume && !subs_.openVdbVolumeRenderer->publishSceneBindings(*volume)) std::terminate();
-  subs_.frameRuntimeResourceRegistry->swapState(runtime);
-  ++lightEditPublications_;
-  if(subs_.temporalManager) subs_.temporalManager->reset(std::move(reason));
-  // Ray/DDGI update receives the current light set for each retired image
-  // before recording that image. Geometry and AS generations stay unchanged.
-  return true;
+  std::string reason = "light edit or history";
+  const auto validate = [&] {
+    if (!readers.matches(external) || subs_.lightingManager.get() != &manager ||
+        subs_.openVdbVolumeRenderer.get() != volumeOwner || !caches.matches() ||
+        !subs_.frameRuntimeResourceRegistry ||
+        !frames.matches(*subs_.frameRuntimeResourceRegistry, svc_.swapChainManager.imageCount(),
+                        detail::publicationTechnique(subs_.activeTechnique)) ||
+        !manager.canExchangeLightEdit(edit) ||
+        (volume && !subs_.openVdbVolumeRenderer->canPublishSceneBindings(*volume)) ||
+        (ddgi && !subs_.ddgiManager->canPublishSceneHistoryReset(*ddgi)) ||
+        (capacity && !subs_.ddgiManager->canPublishLightSnapshotCapacity(*capacity)))
+      throw std::runtime_error("The light or scene changed while preparing this edit");
+  };
+  const auto exchange = [&]() noexcept {
+    using detail::requirePublicationExchange;
+    requirePublicationExchange(manager.exchangeLightEdit(edit));
+    requirePublicationExchange(caches.exchange());
+    if (capacity) requirePublicationExchange(subs_.ddgiManager->publishLightSnapshotCapacity(*capacity));
+    if (volume) requirePublicationExchange(subs_.openVdbVolumeRenderer->publishSceneBindings(*volume));
+    frames.exchange();
+  };
+  return transaction.publish(validate, exchange, [&]() noexcept {
+    // Ray/DDGI pick up lighting on each retired image without replacing geometry or AS.
+    if (ddgi) detail::requirePublicationExchange(subs_.ddgiManager->publishSceneHistoryReset(*ddgi));
+    ++lightEditPublications_;
+    if (subs_.temporalManager) subs_.temporalManager->reset(std::move(reason));
+  });
 }
 
 bool RendererFrontend::replayLightEdit(LightEditHistory& state,bool applied) {

@@ -997,7 +997,7 @@ set_tests_properties(scene_merge_generation_gpu_tests PROPERTIES
 
 add_custom_test(material_texture_generation_gpu_tests
     ${CMAKE_SOURCE_DIR}/tests/renderer/scene/material_texture_generation_gpu_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_scene
+    VulkanSceneRenderer_scene Dep_Windowing
 )
 set_tests_properties(material_texture_generation_gpu_tests PROPERTIES
     LABELS "requires-vulkan;requires-display;gltf;material;texture"
@@ -1005,7 +1005,7 @@ set_tests_properties(material_texture_generation_gpu_tests PROPERTIES
 
 add_custom_test(material_retirement_generation_gpu_tests
     ${CMAKE_SOURCE_DIR}/tests/renderer/scene/material_retirement_generation_gpu_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_scene
+    VulkanSceneRenderer_scene Dep_Windowing
 )
 target_compile_definitions(material_retirement_generation_gpu_tests PRIVATE
     CONTAINER_SCENE_TEXTURE_SAMPLING_SHADER_PATH="${CONTAINER_SCENE_TEXTURE_SAMPLING_SPIRV}"
@@ -1017,7 +1017,7 @@ set_tests_properties(material_retirement_generation_gpu_tests PROPERTIES
 
 add_custom_test(source_resource_retirement_gpu_tests
     ${CMAKE_SOURCE_DIR}/tests/renderer/scene/source_resource_retirement_gpu_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_scene
+    VulkanSceneRenderer_scene Dep_Windowing
 )
 
 add_custom_test(camera_projection_generation_gpu_tests
@@ -1041,7 +1041,7 @@ set_tests_properties(source_resource_retirement_gpu_tests PROPERTIES
 
 add_custom_test(scene_texture_sampling_gpu_tests
     ${CMAKE_SOURCE_DIR}/tests/renderer/scene/scene_texture_sampling_gpu_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_scene
+    VulkanSceneRenderer_scene Dep_Windowing
 )
 target_compile_definitions(scene_texture_sampling_gpu_tests PRIVATE
     CONTAINER_SCENE_TEXTURE_SAMPLING_SHADER_PATH="${CONTAINER_SCENE_TEXTURE_SAMPLING_SPIRV}"
@@ -4397,7 +4397,7 @@ add_custom_command(OUTPUT "${SAMPLER_PUBLICATION_SPIRV}"
 add_custom_target(scene_sampler_publication_shader DEPENDS "${SAMPLER_PUBLICATION_SPIRV}")
 add_custom_test(scene_sampler_publication_gpu_tests
     ${CMAKE_SOURCE_DIR}/tests/renderer/scene/scene_sampler_publication_gpu_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_scene)
+    VulkanSceneRenderer_scene Dep_Windowing)
 target_compile_definitions(scene_sampler_publication_gpu_tests PRIVATE
     CONTAINER_SCENE_TEXTURE_SAMPLING_SHADER_PATH="${SAMPLER_PUBLICATION_SPIRV}")
 add_dependencies(scene_sampler_publication_gpu_tests scene_sampler_publication_shader shaders_all)
