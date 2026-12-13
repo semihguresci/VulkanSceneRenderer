@@ -1,5 +1,8 @@
 # SOLID And Separation Of Concerns Review
 
+> **Historical snapshot.** The status and limitations below apply to this document.
+> See the [current architecture](architecture.md) and [capability map](capabilities.md) for shipped and tested behavior.
+
 Status: implementation in progress
 Date: 2026-05-04
 Scope: repository-wide review before implementing the multi-technique rendering

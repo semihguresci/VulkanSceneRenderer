@@ -1,5 +1,8 @@
 # Multi-Technique Rendering Architecture Plan
 
+> **Historical snapshot.** The status and limitations below apply to this document.
+> See the [current architecture](architecture.md) and [capability map](capabilities.md) for shipped and tested behavior.
+
 Status: implementation in progress
 Date: 2026-05-02
 Last status update: 2026-05-06

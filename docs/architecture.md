@@ -1,21 +1,32 @@
 # Architecture
 
-Runtime ownership is intentionally layered:
+This guide describes [main at 04857132](https://github.com/semihguresci/VulkanSceneRenderer/tree/048571322646f9c9cd2278e414f77f63f66217d9).
+The [capability map](capabilities.md) links implementations to examples,
+tested configurations, release artifacts and open qualification work.
 
-```text
-Application
-  -> VulkanContextInitializer / window setup
-  -> RendererFrontend
-  -> subsystem managers
-  -> FrameRecorder render graph
-```
+## Entry points
 
-`RendererFrontend` owns renderer lifetime and frame submission. `FrameRecorder`
-owns command-buffer pass order. Specialized managers own Vulkan resources for
-lighting, shadows, frame resources, culling, OIT, bloom, environment maps, and
-scene data. `BimManager` owns sidecar geometry and draw data so IFC, IFCX,
-dotbim, and USD/USDZ content can be rendered without being folded
-into the primary glTF scene buffers.
+| Consumer | What it owns | Dependencies and scope |
+| --- | --- | --- |
+| [CPU SDK](cpu-sdk.md) | The caller owns documents, selections, simulation ticks and drive state. | `cpu-release` builds Foundation, ReviewProject, Clock and Drive without the graphics toolchain. |
+| [Scene host](adr/0002-vulkan-runtime-boundary.md) | The caller submits indexed meshes and a view projection. `SceneRuntime` owns the device, offscreen target and readback. | `runtime-release` exports `VulkanSceneRenderer::Runtime` for diagnostic geometry draws without GLFW or ImGui. |
+| [Calibrated capture](local-capture-api.md) | `ContainerCapture` executes a recipe and commits verified sensor samples. | The C++ client, CLI and Python wrapper use the installed renderer for headless GPU work. |
+| [Desktop](current-editor-controls.md) | `Application` drives the window, editor and frame loop. | The full renderer adds presentation, materials, lighting, BIM workflows, scene editing and Dear ImGui docking. |
+
+The desktop and scene host share the runtime's scene providers, raster draw
+planner, render graph, submission and readback. The Vulkan context owns the
+device and queues. Presentation supplies the optional window and handles
+acquisition and presentation. Offscreen execution omits the surface and
+swapchain. The [runtime decision](adr/0002-vulkan-runtime-boundary.md)
+defines the supported host API, thread affinity and lifetimes.
+
+The desktop's `RendererFrontend` coordinates scene and frame state.
+[RenderTechnique](../src/renderer/core/RenderTechnique.cpp) selects the
+technique. [FrameRecorder](../src/renderer/core/FrameRecorder.cpp) records
+the graph in execution order. The desktop provides an optional overlay for
+drawing UI. Specialized managers own resources for lighting, shadows,
+culling, transparency, post-processing and scene data. `BimManager` keeps
+sidecar geometry and draw data separate from primary glTF buffers.
 
 Geometry LOD uses additional index ranges on both providers for the interactive
 raster viewports. [Geometry level of detail](geometry-lod.md)
@@ -25,7 +36,7 @@ either provider. [Geometry streaming](geometry-streaming.md)
 
 ## Vulkan 1.4 Rendering
 
-The renderer requires Vulkan 1.4, dynamic rendering, synchronization2,
+The desktop renderer requires Vulkan 1.4, dynamic rendering, synchronization2,
 maintenance5/6, bindless descriptor indexing, buffer device addresses,
 multi-draw indirect, and indirect draw counts. Startup rejects unsupported
 loaders/devices before creating rendering resources. Slang is the shader source
@@ -59,14 +70,20 @@ or occlusion culling retains CPU or frustum-only draws. Both paths schedule
 culling statistics readback, including fallback counts when a culling stage is
 disabled. BIM retains its GPU visibility/compaction path.
 
-This is a modern raster architecture, not a claim of complete state-of-the-art
-image quality. The existing sampled area lighting, shadow maps, screen-space
-occlusion, environment lighting, and bounce approximation remain raster
-techniques. Hardware ray tracing, mesh/task shading, virtualized geometry,
-temporal upscaling, and production global illumination are further projects,
-not implied by an API version upgrade.
+The registry implements Deferred and Forward raster, native Vulkan ray
+tracing and progressive path tracing. [Native ray pipelines](../src/renderer/pathtracing/NativeReferenceRayPipeline.cpp)
+have separate device requirements from [inline ray queries](ray-query-rendering.md).
+[Progressive path tracing](reference-path-tracing.md) uses compute and ray
+queries. Inspect the active technique and any fallback reason when validating
+a capture. Gaussian splatting and radiance fields have reserved technique
+names. See [site captures](neural-site-captures.md) for the actual import
+and visualization paths.
 
 ## Frame Flow
+
+The following example shows selected stages of the Deferred raster graph.
+Forward shades the opaque pass directly. Temporal reconstruction, when
+enabled, operates on scene-linear color before display processing.
 
 ```text
 GPU frustum cull
@@ -86,8 +103,13 @@ GPU frustum cull
 ## Ownership Boundaries
 
 - `Application` owns window lifetime and drives the main loop.
-- `VulkanContextInitializer` builds the Vulkan instance, device, queues, and
-  surface-dependent context.
+- `VulkanContextInitializer` initializes the instance, device and queues.
+  The context owns the optional surface created by the presentation window.
+- [ReviewObjectSession](../src/utility/ReviewObjectSession.cpp) validates
+  typed requests against the current document and selection. Inspector and
+  replay share that command path. The renderer resolves live attachments and
+  publishes visuals. [History and saving](editor-history.md) defines separate
+  object, native scene and recipe histories and the two save destinations.
 - `RendererFrontend` wires together managers, frame resources, pipelines, scene
   state, synchronization, and per-frame submission.
 - `FrameRecorder` records passes in render-graph order and keeps Vulkan layout
@@ -131,8 +153,9 @@ once from the importer's unit evidence.
 Simulation advances on integer ticks. The simulation owner steps Jolt, commits
 robot state and then samples sensors against that tick. Display frames can read
 published values on their own cadence. Headless CLI targets run without a
-window, a Vulkan device, ROS or Isaac. The shared repository configure still
-discovers the Vulkan SDK and Slang. See the
+window, a Vulkan device, ROS or Isaac. The desktop build discovers
+the Vulkan SDK and Slang. Use the [CPU profile](cpu-sdk.md) for its selected
+libraries on machines without graphics development packages. See the
 [robotics architecture decision](adr/0001-robotics-module-boundaries.md) for the
 library edges, frame and ownership contracts, and repeatable demo commands.
 
@@ -154,21 +177,21 @@ and [swapchain semaphore reuse guide](https://docs.vulkan.org/guide/latest/swapc
 
 ## MSAA
 
-The planned motion-vector and TAA work follows
-[Temporal rendering contracts](temporal-rendering.md): stable submitted-frame
-snapshots, unjittered physical motion, separate raster/color history grids, and
-a focused temporal owner. The first delivery supports TAA at 1x samples;
-combining it with MSAA requires a later explicit design. TAA is not yet enabled.
+[TemporalManager](../src/renderer/temporal/TemporalManager.cpp) manages
+motion and color history. [TAA](temporal-rendering.md) is opt-in with
+`--taa --msaa 1` in both raster paths. It uses submitted-frame snapshots,
+unjittered physical motion and scene-linear HDR history. See the
+[measured limits](taa-validation.md). [FSR](fsr-upscaling.md) and
+[DLSS](dlss-upscaling.md) have separate optional integrations with their
+own build, device and runtime requirements.
 
-Deferred raster MSAA is documented in [MSAA](msaa.md). The short version:
-multisampled depth and G-buffer attachments are private `FrameResourceManager`
-resources, while the render graph and downstream passes continue to consume the
-resolved single-sample depth and G-buffer images.
-
-Forward opaque lighting uses the original multisampled prepass depth and a
-matching multisampled HDR color target. It resolves shaded color before a
-separate single-sample transparency scope that loads the opaque result. OIT and
-post-processing retain their single-sample resources.
+For [MSAA](msaa.md), Forward shades opaque surfaces with matching
+multisampled depth and HDR color. Deferred retains multisampled depth and
+G-buffer data. When [per-sample transparency](../src/renderer/effects/OitManager.cpp)
+is available, Deferred can light those samples individually and both
+techniques gather transparent fragments against the original sample depths.
+Unsupported combinations use the resolved transparency path. Single-sample
+consumers still receive resolved images.
 
 ## BIM GPU Filtering
 
