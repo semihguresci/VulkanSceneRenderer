@@ -9,6 +9,7 @@
 #include "Container/media/VideoHardwareTelemetry.h"
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/Platform.h"
+#include "Container/utility/StagedPublication.h"
 
 #include <nlohmann/json.hpp>
 
@@ -236,17 +237,6 @@ Json calibrationJson(const RosCameraSnapshot& snapshot) {
       {"d", c.d}, {"k", c.k}, {"r", c.r}, {"p", c.p}, {"binningX", c.binningX}, {"binningY", c.binningY},
       {"roi", {{"xOffset", c.roi.xOffset}, {"yOffset", c.roi.yOffset}, {"width", c.roi.width},
                {"height", c.roi.height}, {"doRectify", c.roi.doRectify}}}};
-}
-
-void publishNewFile(const fs::path& stage, const fs::path& destination) {
-#ifdef _WIN32
-  if (!MoveFileExW(util::atomicFileNativePath(stage).c_str(), util::atomicFileNativePath(destination).c_str(),
-                  MOVEFILE_WRITE_THROUGH)) util::atomicFileError("publishing camera media", GetLastError());
-#else
-  fs::create_hard_link(stage, destination);
-  std::error_code error;
-  fs::remove(stage, error);
-#endif
 }
 
 class Quota {
@@ -635,7 +625,14 @@ class TrackWriter {
     const auto serialized = receipt.dump();
     if (size > limits_.segmentBytes || serialized.size() > receiptLimit)
       throw std::runtime_error("The finalized camera segment exceeds its reservation.");
-    publishNewFile(s.stage, directory_ / media);
+    // The receipt commits the segment. Leave any partial or unreceipted media
+    // visible to the archive reader as an incomplete tail on failure.
+    namespace pub = util::publication;
+    const auto destination = directory_ / media;
+    const auto result = pub::publish(s.stage, destination, pub::Kind::File, pub::Mode::CreateNew,
+                                     pub::Staging::Consume, pub::Durability::Visible);
+    if (result.status != pub::Status::Published)
+      throw fs::filesystem_error("publishing camera media", destination, result.error);
     util::writeFileAtomically(directory_ / (s.basename + ".json"), serialized, util::AtomicFilePublication::CreateNew);
     if (s.encoder) lastEncodeHardware_ = s.encoder->hardware();
     if (!s.sourceDecodeSpans.empty()) lastSourceDecodeHardware_ = std::move(s.sourceDecodeSpans.back().hardware);

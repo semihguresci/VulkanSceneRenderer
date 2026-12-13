@@ -2,6 +2,8 @@
 #include <Container/geometry/GltfLinkedAssets.h>
 #include <Container/geometry/GltfNodeExportCompaction.h>
 #include <Container/geometry/GltfXmpMetadata.h>
+#include <Container/utility/NativeFilePath.h>
+#include <Container/utility/StagedPublication.h>
 
 #include "GltfExportCommon.h"
 #include "GltfLinkedExportResources.h"
@@ -25,19 +27,6 @@
 #include <utility>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#elif defined(__linux__)
-#include <cerrno>
-#include <fcntl.h>
-#include <linux/fs.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
-
 namespace container::geometry::gltf {
 namespace {
 
@@ -45,6 +34,7 @@ using detail::Bytes;
 using detail::fail;
 using detail::readBytes;
 using detail::validateView;
+using util::nativeFilePath;
 
 std::string lower(std::string value) {
   for (auto& c : value)
@@ -75,8 +65,8 @@ class StagingDirectory {
     static std::atomic<uint64_t> sequence{0};
     for (int attempt = 0; attempt < 100; ++attempt) {
       const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-      path = parent / (".container-export-" + std::to_string(stamp) + '-' +
-                       std::to_string(sequence.fetch_add(1)));
+      path = nativeFilePath(parent / (".container-export-" + std::to_string(stamp) + '-' +
+                                      std::to_string(sequence.fetch_add(1))));
       std::error_code error;
       if (std::filesystem::create_directory(path, error)) return;
       if (error && error != std::errc::file_exists)
@@ -93,49 +83,29 @@ class StagingDirectory {
 
 void replaceFile(const std::filesystem::path& source,
                   const std::filesystem::path& destination) {
-#ifdef _WIN32
-  if (!MoveFileExW(source.c_str(), destination.c_str(),
-                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-    fail("cannot replace destination: " +
-          std::system_category().message(static_cast<int>(GetLastError())));
-#else
-  std::error_code error;
-  std::filesystem::rename(source, destination, error);
-  if (error) fail("cannot replace destination: " + error.message());
-#endif
+  using namespace util::publication;
+  const auto result = publish(source, destination, Kind::File, Mode::Replace, Staging::Consume, Durability::Visible);
+  if (result.status != Status::Published)
+    fail((result.published() ? "destination replaced but finalization failed: " : "cannot replace destination: ") +
+         result.error.message());
 }
 
 void installResource(const std::filesystem::path& staged,
                      const std::filesystem::path& destination,
                      const Bytes& expected) {
-  const auto alreadyInstalled = [&] {
-    const auto status = std::filesystem::symlink_status(destination);
-    if (!std::filesystem::exists(status)) return false;
-    if (!std::filesystem::is_regular_file(status) ||
+  using namespace util::publication;
+  if (std::filesystem::file_size(staged) != expected.size()) fail("serializer produced an incomplete export dependency");
+  const auto result = publish(staged, destination, Kind::File, Mode::CreateNew, Staging::Consume, Durability::Visible);
+  if (result.status == Status::Published) return;
+  if (result.status == Status::Conflict) {
+    // The content-addressed name alone cannot prove that the winning bytes match.
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(destination)) ||
         std::filesystem::file_size(destination) != expected.size() || readBytes(destination) != expected)
       fail("existing export dependency differs from its content-addressed name");
-    return true;
-  };
-  if (alreadyInstalled()) return;
-  if (std::filesystem::file_size(staged) != expected.size()) fail("serializer produced an incomplete export dependency");
-  // The staged resource is complete and on the destination filesystem.
-  // Publish it exclusively so concurrent saves can safely reuse the winner.
-  std::error_code error;
-#ifdef _WIN32
-  if (MoveFileExW(staged.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)) return;
-  error = {static_cast<int>(GetLastError()), std::system_category()};
-#else
-  std::filesystem::create_hard_link(staged, destination, error);
-  if (!error) return;
-#if defined(__linux__) && defined(SYS_renameat2)
-  if (error != std::errc::file_exists) {
-    if (syscall(SYS_renameat2, AT_FDCWD, staged.c_str(), AT_FDCWD, destination.c_str(), RENAME_NOREPLACE) == 0)
-      return;
-    error = {errno, std::generic_category()};
+    return;
   }
-#endif
-#endif
-  if (!alreadyInstalled()) fail("cannot install export dependency: " + error.message());
+  fail((result.published() ? "export dependency installed but finalization failed: " :
+                             "cannot install export dependency: ") + result.error.message());
 }
 
 }  // namespace
@@ -144,16 +114,17 @@ void writeLinkedSceneManifest(const GltfLinkedCompositionInfo& composition,
     std::span<const GltfLinkedPlacementEdit> edits, size_t selectedScene,
     const std::filesystem::path& destination) {
   const auto absolute = std::filesystem::absolute(destination);
-  if (std::filesystem::exists(absolute) && !std::filesystem::is_regular_file(absolute))
+  const auto nativeDestination = nativeFilePath(absolute);
+  if (std::filesystem::exists(nativeDestination) && !std::filesystem::is_regular_file(nativeDestination))
     fail("destination is not a regular file");
   const auto manifest = BuildGltfLinkedManifestForSave(composition, edits, selectedScene, absolute);
   StagingDirectory staging(absolute.parent_path());
-  const auto staged = staging.path / absolute.filename();
+  const auto staged = nativeFilePath(staging.path / absolute.filename());
   std::ofstream file(staged, std::ios::binary | std::ios::trunc);
   file << manifest << '\n';
   file.close();
   if (!file) fail("serializer could not write the staged linked manifest");
-  replaceFile(staged, absolute);
+  replaceFile(staged, nativeDestination);
 }
 
 namespace {
@@ -176,6 +147,36 @@ void verifyStagedGlb(const std::filesystem::path& staged, uint64_t binBytes, uin
     fail("staged GLB has an invalid binary chunk header");
 }
 
+#ifdef _WIN32
+// TinyGLTF joins external buffer paths with '/'. Extended Win32 paths only
+// accept backslashes, so let it serialize the metadata and open both staged
+// files ourselves. Detach the payload to avoid a second base64 copy.
+void writeExtendedScene(tinygltf::TinyGLTF& writer, tinygltf::Model& model,
+                        const std::filesystem::path& staged, const std::filesystem::path& resource) {
+  auto& buffer = model.buffers.front();
+  Bytes payload;
+  payload.swap(buffer.data);
+  std::ostringstream json;
+  if (!writer.WriteGltfSceneToStream(&model, json, false, false))
+    fail("serializer could not prepare the staged scene");
+  payload.swap(buffer.data);
+  auto document = nlohmann::json::parse(json.view());
+  auto& description = document.at("buffers").at(0);
+  description["uri"] = buffer.uri;
+  description["byteLength"] = buffer.data.size();
+
+  std::ofstream binary(resource, std::ios::binary);
+  if (!buffer.data.empty())
+    binary.write(reinterpret_cast<const char*>(buffer.data.data()), static_cast<std::streamsize>(buffer.data.size()));
+  binary.close();
+  if (!binary) fail("serializer could not write the staged dependency");
+  std::ofstream scene(staged);
+  scene << std::setw(2) << document << '\n';
+  scene.close();
+  if (!scene) fail("serializer could not write the staged scene");
+}
+#endif
+
 void writePackedScene(const tinygltf::Model& packedModel,
                       const std::filesystem::path& destination,
                       const GltfLegacyMaterialSerializationLimits& legacyLimits,
@@ -188,7 +189,7 @@ void writePackedScene(const tinygltf::Model& packedModel,
   const uint64_t binBytes = packedModel.buffers.empty() ? 0 : packedModel.buffers.front().data.size();
   if (binary && binBytes > std::numeric_limits<uint32_t>::max() - 32)
     fail("packed buffer exceeds the GLB container length");
-  const auto absolute = std::filesystem::absolute(destination);
+  const auto absolute = nativeFilePath(std::filesystem::absolute(destination));
   if (!std::filesystem::is_directory(absolute.parent_path()))
     fail("destination parent directory does not exist");
   if (std::filesystem::exists(absolute) && !std::filesystem::is_regular_file(absolute))
@@ -214,7 +215,7 @@ void writePackedScene(const tinygltf::Model& packedModel,
     validateView(model, static_cast<int>(i));
   if (!model.buffers.empty()) model.buffers.front().uri.clear();
   StagingDirectory staging(absolute.parent_path());
-  const auto stagedFile = staging.path / absolute.filename();
+  const auto stagedFile = nativeFilePath(staging.path / absolute.filename());
   if (binary && !linkedPatch.empty()) fail("linked companions must use .gltf");
   std::string dependency;
   if (!binary && !model.buffers.empty()) {
@@ -222,6 +223,13 @@ void writePackedScene(const tinygltf::Model& packedModel,
     model.buffers.front().uri = dependency;
   }
   tinygltf::TinyGLTF writer;
+  const auto stagedResource = nativeFilePath(staging.path / dependency);
+#ifdef _WIN32
+  if (!dependency.empty() &&
+      (stagedFile.native().starts_with(L"\\\\?\\") || stagedResource.native().starts_with(L"\\\\?\\"))) {
+    writeExtendedScene(writer, model, stagedFile, stagedResource);
+  } else
+#endif
   if (!writer.WriteGltfSceneToFile(&model, utf8Path(stagedFile), false, false, true, binary))
     fail("serializer could not write the staged scene");
   if(const auto compatible=StageLegacyMaterialSerialization(model,stagedFile,binary,legacyLimits,xmpPackage))
@@ -248,7 +256,7 @@ void writePackedScene(const tinygltf::Model& packedModel,
     if (!output) fail("serializer could not write the staged linked scene");
   }
   if (!dependency.empty())
-    installResource(staging.path / dependency, absolute.parent_path() / dependency,
+    installResource(stagedResource, nativeFilePath(absolute.parent_path() / dependency),
                      model.buffers.front().data);
   replaceFile(stagedFile, absolute);
 }

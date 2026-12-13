@@ -6,6 +6,7 @@
 #include "Container/capture/LocalCapture.h"
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/Platform.h"
+#include "Container/utility/StagedPublication.h"
 
 #include <algorithm>
 #include <array>
@@ -15,7 +16,6 @@
 #include <optional>
 #include <random>
 #include <system_error>
-#include <thread>
 
 #ifndef _WIN32
 #include <sys/file.h>
@@ -75,12 +75,12 @@ std::string slotName(std::size_t index) {
 
 fs::file_type entryType(const fs::path& path) {
   std::error_code error;
-  const auto type = fs::symlink_status(path, error).type();
+  const auto type = fs::symlink_status(util::nativeFilePath(path), error).type();
   if (error == std::errc::no_such_file_or_directory) return fs::file_type::not_found;
   if (error) ioFailure("cannot inspect", path, error);
 #ifdef _WIN32
   if (type == fs::file_type::regular || type == fs::file_type::directory) {
-    const auto attributes = GetFileAttributesW(path.c_str());
+    const auto attributes = GetFileAttributesW(util::nativeFilePath(path).c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) {
       const auto failure = GetLastError();
       if (failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND) return fs::file_type::not_found;
@@ -111,7 +111,7 @@ fs::path rootPath(const fs::path& output) {
 
 bool ensureDirectory(const fs::path& path, bool exclusive = false) {
   std::error_code error;
-  const bool created = fs::create_directory(path, error);
+  const bool created = fs::create_directory(util::nativeFilePath(path), error);
   if (!created && exclusive && (!error || error == std::errc::file_exists))
     throw CaptureError(ErrorCode::Conflict, "batch output directory already exists: " + util::pathToUtf8(path));
   if (error) ioFailure("cannot create directory", path, error);
@@ -156,27 +156,14 @@ std::string encodeJson(const fs::path& path, const Json& document, Limits limits
   return bytes;
 }
 
-void flushEntry(const fs::path& path, bool directory) {
+namespace pub = util::publication;
+
+void flushEntry(const fs::path& path, pub::Kind kind) {
 #ifdef _WIN32
-  if (directory) return;
-  const auto handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-  if (handle == INVALID_HANDLE_VALUE)
-    ioFailure("cannot open for flush", path, {static_cast<int>(GetLastError()), std::system_category()});
-  const DWORD failure = FlushFileBuffers(handle) ? ERROR_SUCCESS : GetLastError();
-  CloseHandle(handle);
-  if (failure) ioFailure("cannot flush", path, {static_cast<int>(failure), std::system_category()});
-#else
-  const auto fd = ::open(path.c_str(), O_CLOEXEC | O_NOFOLLOW | (directory ? O_RDONLY | O_DIRECTORY : O_RDWR));
-  if (fd < 0) ioFailure("cannot open for flush", path, {errno, std::generic_category()});
-  int result;
-  do {
-    result = ::fsync(fd);
-  } while (result != 0 && errno == EINTR);
-  const auto failure = errno;
-  ::close(fd);
-  if (result != 0) ioFailure("cannot flush", path, {failure, std::generic_category()});
+  // Win32 has no directory fsync. Directory moves use MOVEFILE_WRITE_THROUGH.
+  if (kind == pub::Kind::Directory) return;
 #endif
+  if (const auto error = pub::flush(path, kind)) ioFailure("cannot flush", path, error);
 }
 
 void writeJson(const fs::path& path, std::string_view bytes,
@@ -186,7 +173,7 @@ void writeJson(const fs::path& path, std::string_view bytes,
   } catch (const std::runtime_error& error) {
     throw CaptureError(ErrorCode::Io, "cannot checkpoint " + util::pathToUtf8(path) + ": " + error.what());
   }
-  flushEntry(path.parent_path(), true);
+  flushEntry(path.parent_path(), pub::Kind::Directory);
 }
 
 std::string_view stringField(const Json& object, std::string_view key) {
@@ -337,23 +324,20 @@ void removeCancellationMarker(const fs::path& root, std::string_view token) {
 }
 
 void publishDirectory(const fs::path& from, const fs::path& to) {
-  if (entryType(to) != fs::file_type::not_found)
-    throw CaptureError(ErrorCode::Conflict, "batch sample already exists: " + util::pathToUtf8(to));
 #ifdef _WIN32
-  for (unsigned attempt = 0;; ++attempt) {
-    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return;
-    const auto error = GetLastError();
-    if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS || entryType(to) != fs::file_type::not_found)
-      throw CaptureError(ErrorCode::Conflict, "batch sample already exists: " + util::pathToUtf8(to));
-    if (attempt == 25 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED && error != ERROR_LOCK_VIOLATION))
-      ioFailure("cannot publish sample", to, {static_cast<int>(error), std::system_category()});
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
+  constexpr auto durability = pub::Durability::Visible;
 #else
-  std::error_code error;
-  fs::rename(from, to, error);
-  if (error) ioFailure("cannot publish sample", to, error);
+  constexpr auto durability = pub::Durability::SyncParent;
 #endif
+  const auto result = pub::publish(from, to, pub::Kind::Directory, pub::Mode::CreateNew,
+                                   pub::Staging::Consume, durability);
+  if (result.status == pub::Status::Published) return;
+  if (result.status == pub::Status::Conflict)
+    throw CaptureError(ErrorCode::Conflict, "batch sample already exists: " + util::pathToUtf8(to));
+  if (result.published()) ioFailure("sample published but parent flush failed for", to, result.error);
+  if (result.status == pub::Status::Unsupported)
+    ioFailure("filesystem cannot guarantee exclusive directory publication for", to, result.error);
+  ioFailure("cannot publish sample", to, result.error);
 }
 
 } // namespace
@@ -369,7 +353,7 @@ class BatchLock {
     if (!create) requirePlain(path, fs::file_type::regular);
 #ifdef _WIN32
     const DWORD openMode = control ? OPEN_ALWAYS : create ? CREATE_NEW : OPEN_EXISTING;
-    HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | (create ? GENERIC_WRITE : 0),
+    HANDLE handle = CreateFileW(util::nativeFilePath(path).c_str(), GENERIC_READ | (create ? GENERIC_WRITE : 0),
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, openMode,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (handle == INVALID_HANDLE_VALUE)
@@ -533,7 +517,7 @@ BatchState::BatchState(const fs::path& output, Json manifest, bool create)
     progress_ = initialProgress();
     writeJson(checkpoint, encodeJson(checkpoint, progress_, kProgressLimits), util::AtomicFilePublication::CreateNew);
     writeJson(manifestPath, encoded, util::AtomicFilePublication::CreateNew);
-    flushEntry(root_.parent_path(), true);
+    flushEntry(root_.parent_path(), pub::Kind::Directory);
   } else {
     const auto recorded = readJson(root_ / "batch.json", kManifestLimits);
     checkSchema(recorded, kBatchSchema, "batch manifest");
@@ -675,14 +659,13 @@ void BatchState::publishSample(const fs::path& staging, std::string_view id, con
     ++count;
   }
   if (count != datasetFiles.size() + 1) invalidResult("staged sample has missing files");
-  for (const auto name : datasetFiles) flushEntry(staging / name, false);
-  flushEntry(staging / kSampleReceipt, false);
-  flushEntry(staging, true);
+  for (const auto name : datasetFiles) flushEntry(staging / name, pub::Kind::File);
+  flushEntry(staging / kSampleReceipt, pub::Kind::File);
+  flushEntry(staging, pub::Kind::Directory);
   for (const auto& parent : {output.parent_path().parent_path(), output.parent_path()}) {
-    if (ensureDirectory(parent)) flushEntry(parent.parent_path(), true);
+    if (ensureDirectory(parent)) flushEntry(parent.parent_path(), pub::Kind::Directory);
   }
   publishDirectory(staging, output);
-  flushEntry(output.parent_path(), true);
 }
 
 void BatchState::commitSample(const Json& receipt) {

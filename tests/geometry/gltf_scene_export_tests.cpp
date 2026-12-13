@@ -16,6 +16,7 @@
 #include <Container/geometry/GltfXmpMetadata.h>
 #include <Container/scene/GaussianSplatAsset.h>
 #include <Container/utility/GltfSceneInstancing.h>
+#include <Container/utility/NativeFilePath.h>
 #include <Container/utility/SceneEditHistory.h>
 
 #include <gtest/gtest.h>
@@ -1815,12 +1816,59 @@ TEST(GltfSceneExport, ConflictingDependencyFailsAfterStagingWithoutReplacingDest
   const auto destination = outputDirectory / "scene.gltf";
   const auto dependency = outputDirectory / loaded.gltfModel.buffers[0].uri;
   writeText(destination, "existing scene must survive");
-  writeText(dependency, "existing unrelated content must survive");
-  EXPECT_THROW(writeSceneExport({graph, cube}, destination), std::runtime_error);
-  EXPECT_EQ(readText(destination), "existing scene must survive");
-  EXPECT_EQ(readText(dependency), "existing unrelated content must survive");
+  auto sameSize = readText(directory.root / loaded.gltfModel.buffers[0].uri);
+  ASSERT_FALSE(sameSize.empty());
+  sameSize.back() ^= 1;
+  for (const auto& conflict : {std::string("existing unrelated content must survive"), sameSize}) {
+    SCOPED_TRACE(conflict.size());
+    writeText(dependency, conflict);
+    EXPECT_THROW(writeSceneExport({graph, cube}, destination), std::runtime_error);
+    EXPECT_EQ(readText(destination), "existing scene must survive");
+    EXPECT_EQ(readText(dependency), conflict);
+  }
   for (const auto& entry : std::filesystem::directory_iterator(outputDirectory))
     EXPECT_FALSE(entry.path().filename().string().starts_with(".container-export-"));
+}
+
+TEST(GltfSceneExport, PublishesUnicodeNamesAndKeepsDependencyUrisRelative) {
+  using container::util::nativeFilePath;
+  ExportDirectory directory;
+  const auto cube = Model::MakeCube();
+  const auto graph = cubeGraph();
+  const auto packed = buildExportModel({graph, cube});
+  const auto folder = directory.root / std::filesystem::path(u8"\u00e9tage 1");
+  ASSERT_TRUE(std::filesystem::create_directory(folder));
+  const auto scene = folder / std::filesystem::path(u8"\u90e8\u54c1.gltf");
+  ASSERT_NO_THROW(writeExportModel(packed, scene));
+  const auto document = nlohmann::json::parse(readText(scene));
+  const auto uri = document.at("buffers").at(0).at("uri").get<std::string>();
+  EXPECT_EQ(std::filesystem::path(uri).filename(), std::filesystem::path(uri));
+  ASSERT_NO_THROW(writeExportModel(packed, scene));
+  EXPECT_EQ(nlohmann::json::parse(readText(scene)), document);
+  EXPECT_EQ(std::filesystem::file_size(folder / uri), packed.buffers.at(0).data.size());
+
+#ifdef _WIN32
+  // Only the staged scene crosses MAX_PATH. Its content-addressed BIN stays short.
+  if (folder.native().size() < 166) {
+    const auto longName = folder / (std::string(234 - folder.native().size(), 'x') + ".gltf");
+    ASSERT_EQ(longName.native().size(), 240u);
+    ASSERT_NO_THROW(writeExportModel(packed, longName));
+    EXPECT_EQ(readText(longName), readText(scene));
+  }
+#endif
+
+  auto deep = folder;
+  while (deep.native().size() < 270) deep /= "nested-directory";
+  ASSERT_TRUE(std::filesystem::create_directories(nativeFilePath(deep)));
+  const auto binary = deep / std::filesystem::path(u8"\u90e8\u54c1.glb");
+  writeText(nativeFilePath(binary), "previous scene");
+  ASSERT_NO_THROW(writeExportModel(packed, binary));
+  EXPECT_TRUE(readText(nativeFilePath(binary)).starts_with("glTF"));
+
+  const auto external = deep / scene.filename();
+  ASSERT_NO_THROW(writeExportModel(packed, external));
+  EXPECT_EQ(readText(nativeFilePath(external)), readText(scene));
+  EXPECT_EQ(readText(nativeFilePath(deep / uri)), readText(folder / uri));
 }
 
 TEST(GltfSceneExport, WritesDetachedCurrentLightDefinitionsWithoutChangingPackedModel) {

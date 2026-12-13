@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Container/utility/NativeFilePath.h"
+#include "Container/utility/StagedPublication.h"
 
 #include <algorithm>
 #include <atomic>
@@ -14,7 +14,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <thread>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -82,23 +81,9 @@ inline std::filesystem::path atomicFileNativePath(const std::filesystem::path &p
 inline void replaceFileAtomically(const std::filesystem::path &source,
                                   const std::filesystem::path &destination) {
 #ifdef _WIN32
-  const auto nativeSource = atomicFileNativePath(source);
-  const auto nativeDestination = atomicFileNativePath(destination);
-  for (unsigned attempt = 0;; ++attempt) {
-    if (MoveFileExW(nativeSource.c_str(), nativeDestination.c_str(),
-                    MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING))
-      return;
-    const DWORD renameError = GetLastError();
-    const DWORD attributes = GetFileAttributesW(nativeDestination.c_str());
-    const bool permanentDestination =
-        attributes != INVALID_FILE_ATTRIBUTES &&
-        (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY));
-    if (attempt >= 20 || permanentDestination ||
-        (renameError != ERROR_SHARING_VIOLATION && renameError != ERROR_ACCESS_DENIED))
-      atomicFileError("replacing destination", renameError);
-    // A concurrent reader or antivirus inspection can briefly hold a file open.
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
+  // Legacy bundle rollback may replace a symlink with its backed-up link.
+  if (const auto error = publication::moveWindows(source, destination, publication::Mode::Replace))
+    atomicFileError("replacing destination", error.value());
 #else
   if (::rename(source.c_str(), destination.c_str()) != 0)
     atomicFileError("replacing destination", errno);
@@ -172,8 +157,8 @@ inline void streamFileAtomically(const std::filesystem::path &path, Writer write
     }
     file = INVALID_HANDLE_VALUE;
     if (publication == AtomicFilePublication::CreateNew) {
-      if (!MoveFileExW(temporary.c_str(), nativeDestination.c_str(), MOVEFILE_WRITE_THROUGH))
-        atomicFileError("publishing a new destination", GetLastError());
+      if (const auto error = publication::moveWindows(temporary, nativeDestination, publication::Mode::CreateNew))
+        atomicFileError("publishing a new destination", error.value());
     } else {
       replaceFileAtomically(temporary, nativeDestination);
     }

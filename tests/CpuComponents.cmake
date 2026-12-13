@@ -5,6 +5,18 @@ target_compile_features(container_version_consumer PRIVATE cxx_std_23)
 add_test(NAME container_version_consumer COMMAND container_version_consumer)
 set_tests_properties(container_version_consumer PROPERTIES LABELS "cpu;core")
 
+add_custom_test(staged_publication_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/staged_publication_tests.cpp "" ${TEST_RESULTS_DIR}
+    Threads::Threads)
+target_sources(staged_publication_tests PRIVATE ${CMAKE_SOURCE_DIR}/tests/utility/staged_publication_fault_tests.cpp)
+set_tests_properties(staged_publication_tests PROPERTIES LABELS "cpu;filesystem")
+if(UNIX)
+    add_custom_test(video_export_rollback_tests
+        ${CMAKE_SOURCE_DIR}/tests/utility/video_export_rollback_tests.cpp "" ${TEST_RESULTS_DIR})
+    target_include_directories(video_export_rollback_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/media)
+    set_tests_properties(video_export_rollback_tests PROPERTIES LABELS "cpu;filesystem;video")
+endif()
+
 add_custom_test(async_model_preparation_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/async_model_preparation_tests.cpp "" ${TEST_RESULTS_DIR}
     Threads::Threads)

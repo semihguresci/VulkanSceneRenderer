@@ -7,11 +7,13 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 #include <nlohmann/json.hpp>
 
@@ -119,6 +121,37 @@ Json verifyExport(VideoExportJob job, const fs::path& directory, bool variable,
           {"stagedReceiptAtCancel", hadStagedReceipt}, {"outputDirectoryEmpty", true}};
 }
 
+Json verifyLateConflict(VideoExportJob job, const fs::path& directory, bool conflictOnReceipt) {
+  require(fs::create_directory(directory), "Choose a fresh directory for each publication conflict.");
+  job.output = directory / "movie.mkv";
+  const auto receipt = videoExportReceiptPath(job.output);
+  const auto& conflict = conflictOnReceipt ? receipt : job.output;
+  constexpr std::string_view sentinel = "another writer owns this file";
+  bool injected = false, rejected = false;
+  try {
+    (void)runVideoExport(job, {}, [&](const VideoExportProgress&) {
+      if (injected) return;
+      // The exporter has passed its upfront existence checks and encoded a frame.
+      require(!fs::exists(job.output) && !fs::exists(receipt), "Premature video publication.");
+      std::ofstream file(conflict, std::ios::binary | std::ios::noreplace);
+      file.exceptions(std::ios::badbit | std::ios::failbit);
+      file << sentinel;
+      file.close();
+      injected = true;
+    });
+  } catch (const fs::filesystem_error& error) {
+    if (error.code() != std::errc::file_exists || error.path1() != fs::absolute(conflict).lexically_normal()) throw;
+    rejected = true;
+  }
+  require(injected && rejected, "Video export did not reject a late destination conflict.");
+  std::ifstream file(conflict, std::ios::binary);
+  const std::string contents(std::istreambuf_iterator<char>(file), {});
+  require(contents == sentinel, "Video export removed or replaced another writer's output.");
+  for (const auto& entry : fs::directory_iterator(directory))
+    require(entry.path() == conflict, "Conflict left an unpaired output or staging directory.");
+  return {{"conflict", conflictOnReceipt ? "receipt" : "movie"}, {"sentinelIntact", true}, {"stagingRemoved", true}};
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -140,6 +173,8 @@ int main(int argc, char** argv) {
     evidence["initialCfr"] = verifyExport(job, directory / "initial-cfr", false, 0, 4);
     evidence["laterCfr"] = verifyExport(job, directory / "later-cfr", false, 1, 3);
     evidence["laterVfrLookahead"] = verifyExport(job, directory / "later-vfr-lookahead", true, 1, 4);
+    evidence["lateMovieConflict"] = verifyLateConflict(job, directory / "late-movie-conflict", false);
+    evidence["lateReceiptConflict"] = verifyLateConflict(job, directory / "late-receipt-conflict", true);
     evidence["passed"] = true;
 
     const auto report = evidence.dump(2);
