@@ -212,6 +212,32 @@ class InstallerPayloadTests(unittest.TestCase):
         self.add_equipment_example()
         self.assertEqual(smoke.verify_manifest(self.expected), self.manifest)
 
+    def test_queue_requires_the_packaged_description_and_matching_version(self):
+        hashes = self.manifest["runtime_sha256"]
+        for name in ("tools/render_queue.py", "tools/vulkan_diagnostics.py"):
+            path = self.expected / name
+            path.write_text("# Fixture\n", encoding="utf-8")
+            hashes[name] = smoke.sha256(path)
+        info = self.expected / "build-info.json"
+        smoke.write_json(info, self.manifest)
+        self.assertEqual(smoke.verify_manifest(self.expected), self.manifest)  # Legacy package
+        self.manifest["renderer_launch_options_version"] = 1
+        smoke.write_json(info, self.manifest)
+        with self.assertRaisesRegex(RuntimeError, r"Missing required queue manifest entries.*renderer_launch_options"):
+            smoke.verify_manifest(self.expected)
+
+        name = "tools/renderer_launch_options.json"
+        for version in (2, 1):
+            smoke.write_json(self.expected / name, {"schema": "container.renderer-launch-options",
+                                                    "version": version, "options": [{"name": "--model"}]})
+            hashes[name] = smoke.sha256(self.expected / name)
+            smoke.write_json(info, self.manifest)
+            if version == 2:
+                with self.assertRaisesRegex(RuntimeError, r"Invalid renderer launch option description"):
+                    smoke.verify_manifest(self.expected)
+            else:
+                self.assertEqual(smoke.verify_manifest(self.expected), self.manifest)
+
     def test_equipment_manifest_rejects_missing_hash_for_any_declared_file(self):
         self.add_equipment_example()
         expected = self.manifest["runtime_sha256"]

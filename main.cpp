@@ -1,5 +1,6 @@
 
 #include "Container/app/AppConfig.h"
+#include "Container/launch/LaunchRequest.h"
 #include "Container/app/BimTwinHistoryReplay.h"
 #include "Container/app/RendererLightingSettings.h"
 #include "Container/app/Application.h"
@@ -73,18 +74,6 @@ std::string lowerAscii(std::string_view value) {
     return static_cast<char>(std::tolower(c));
   });
   return result;
-}
-
-bool isAuxiliaryRenderModelPath(std::string_view path) {
-  const size_t dot = path.find_last_of('.');
-  if (dot == std::string_view::npos) {
-    return false;
-  }
-
-  const std::string extension = lowerAscii(path.substr(dot));
-  return extension == ".bim" || extension == ".ifc" || extension == ".ifcx" ||
-         extension == ".usd" || extension == ".usda" ||
-         extension == ".usdc" || extension == ".usdz" || extension == ".vdb";
 }
 
 std::string_view requireValue(int argc, char** argv, int& index,
@@ -259,16 +248,8 @@ glm::uvec3 parseCounts(int argc, char** argv, int& index,
 }
 
 void printCommandLineHelp() {
-  std::println(R"(Usage: VulkanSceneRenderer [model] [options]
-  --model PATH                  glTF model or auxiliary BIM/IFC/USD/VDB model
-  --bim-model PATH              Additional BIM/IFC/USD/VDB model
-  --review-project PATH         Open a saved review project
-  --trusted-metadata            Allow large project, batch and camera metadata for this launch
-  --save-review-project PATH    Save the initial review to a project file
-  --review-recovery-dir PATH    Override the local review recovery directory
-  --import-scale F              Model import scale
-  --bim-import-scale F          Auxiliary model import scale
-  --geometry-lod-error F        Maximum raster geometry LOD error in display pixels (0 disables)
+  std::print("Usage: VulkanSceneRenderer [model] [options]\n{}", container::launch::help());
+  std::println(R"(  --geometry-lod-error F        Maximum raster geometry LOD error in display pixels (0 disables)
   --geometry-upload-kb N        Geometry copy limit per streaming tick in KiB (1–4096, 0 uses synchronous upload)
   --texture-streaming           Stream eligible scene texture mips from a resident fallback
   --texture-upload-kb N         Texture copy limit per streaming tick in KiB (1–4096, default 256)
@@ -346,14 +327,11 @@ void printCommandLineHelp() {
   --vdb-step-scale F            Ray step multiplier [0.25,4] (1)
   --no-vdb-volume               Keep the loaded volume hidden
   --vdb-volume-scale F          Positive world-space volume scale (1)
-  --width N --height N          Window dimensions
-  --borderless                  Remove the window frame and title bar
   --texture-memory-mb N         Decoded glTF texture budget [1,16384] MiB (1024)
   --asset-memory-mb N           GPU scene asset memory cap in MiB (0 uses existing limits)
   --asset-cache-dir PATH        Enable a persistent cache for CPU-derived scene assets
   --asset-overlay MODE          Show geometry-lod, texture-residency, or off in window captures
   --asset-upload-mb N           Scene asset upload staging cap in MiB (0 uses existing limits)
-  --render-technique NAME       Render technique
   --gaussian-splat-filter MODE  Raster splat footprint filter off|pixel (off)
   --path-spp N                 Reference samples per frame [1,64] (1)
   --path-restir MODE           Experimental local-light sampling: off, candidates, temporal, spatiotemporal
@@ -382,10 +360,7 @@ void printCommandLineHelp() {
   --path-aperture F            Perspective lens aperture radius in scene units (0)
   --path-focus-distance F      Perspective focal plane distance in scene units (10)
   --display-mode NAME           Display mode (--render-mode is an alias)
-  --msaa N                     MSAA sample count
-  --frames-in-flight N         Graphics frame slots (1 to 4, default 2)
   --serialize-graphics         Wait for all graphics frame slots before acquiring
-  --taa / --no-taa              Enable/disable temporal antialiasing
   --fsr MODE                    Vulkan FSR native, quality, balanced, or performance
   --dlss MODE                   Vulkan DLSS SR native, quality, balanced, or performance
   --taa-history-weight F        History blend [0,0.98]
@@ -494,12 +469,7 @@ void printCommandLineHelp() {
   --directional-direction X Y Z  Directional light direction
   --directional-color R G B      Directional light color
   --bloom / --no-bloom            Enable/disable bloom
-  --screenshot PATH             Capture window PNG or scene-linear EXR
-  --screenshot-viewport         Omit editor overlays from PNG capture
-  --screenshot-offscreen        Capture PNG or EXR without creating a window
   --capture-data                Add depth, normals and object IDs to a glTF Scene EXR capture
-  --sensor-camera FILE          Capture a calibrated BIM or glTF camera dataset from a JSON spec
-  --sensor-headless             Run sensor capture or glTF label export without a window or swapchain
   --dataset-diagnostics FILE    Probe headless dataset capture support and write a new JSON report
   --review-dataset DIRECTORY    Open a recorded sensor dataset in Dataset Review
   --review-annotations DIRECTORY Load a matching annotation export with --review-dataset
@@ -513,12 +483,7 @@ void printCommandLineHelp() {
   --a2ui-capabilities           Print the supported A2UI renderer catalogs as JSON
   --a2ui-replay FILE            Open a local A2UI 1.0 JSONL replay in Assistant Surfaces
   --editor-layout FILE          Load and save the editor workspace layout in an INI file
-  --sensor-gltf-labels FILE     Use this required label sidecar for a glTF or GLB sensor capture
-  --sensor-gltf-object-pose FILE  Apply fixed REP-103 world pose offsets to a glTF sensor scene
-  --sensor-normals              Add REP-103 world shading normals to glTF sensor frames
-  --write-sensor-gltf-labels FILE  Write a new editable label sidecar for the active glTF scene
   --sensor-trajectory FILE      Use fixed-tick BimRoboticsSim poses for the sensor camera
-  --sensor-output DIRECTORY     Create a new output directory for the camera dataset
   --sensor-benchmark FILE       Record calibrated camera timing to a new JSON file
   --sensor-namespace NAME       Semantic source namespace for dataset IDs (defaults to model stem)
   --sensor-meters-per-renderer-unit SCALE
@@ -535,8 +500,6 @@ void printCommandLineHelp() {
   --gpu-hardware-telemetry      Add optional NVML readings to capture telemetry
   --save-scene PATH              Save primary editable scene as .glb or .gltf
   --save-linked-scene PATH       Save a companion .gltf with retained URI links
-  --gltf-variant N               Select material variant N (zero based; -1 Default)
-  --gltf-scene N                 Select glTF scene N (zero based; authored default otherwise)
   --experimental-gltf-linked-assets Enable the pinned glTF 2.1 URI-only linked asset profile
   --experimental-gltf-materials Enable the pinned glTF retroreflection and thin scattering drafts
   --animation-clip N             Select and play glTF animation N (zero based)
@@ -544,13 +507,7 @@ void printCommandLineHelp() {
   --animation-speed F            glTF playback multiplier (negative reverses)
   --animation-paused             Hold the configured glTF animation pose
   --gltf-camera-node N           Use the authored camera on source node N
-  --capture-sequence PATH        Capture temporal sequence
-  --warmup-frames N              Capture warmup frames
-  --capture-frame N              Screenshot frame
-  --fixed-dt F                   Capture timestep in seconds
   --gfxrecon-session PATH        GFXReconstruct session
-  --validation / --no-validation Enable/disable Vulkan validation
-  --no-ui                       Disable GUI
   --gpu-transforms              Compute scene hierarchy matrices on the GPU
   --max-scene-objects N         Primary scene object capacity (1 to 1000000)
   --physics-demo                Add and simulate a floor and falling rigid bodies
@@ -563,8 +520,42 @@ void printCommandLineHelp() {
   --asl-hand-aspect-ratio F     Source width/height [0.125,8] (1, square assumed)
   --asl-hand-angular-velocity F Experimental angular bound rad/s [0,100] (12)
   --asl-hand-report PATH        Write derived fit diagnostics to a new JSON file
-  --hidden                      Hide window
   --help                        Show this help without starting the renderer)");
+}
+
+void applyLaunchRequest(container::app::AppConfig& config, const container::launch::Request& r,
+                        const container::launch::Sources& sources) {
+  config.modelPath = sources.primary;
+  config.bimModelPath = sources.auxiliary;
+  if (r.importScale) config.importScale = *r.importScale;
+  if (r.bimImportScale) config.bimImportScale = *r.bimImportScale;
+  if (r.reviewProject) config.reviewProjectPath = *r.reviewProject;
+  if (r.saveReviewProject) config.saveReviewProjectPath = *r.saveReviewProject;
+  if (r.recoveryDirectory) config.reviewRecoveryDirectory = *r.recoveryDirectory;
+  container::util::trustedMetadataLaunch = r.trustedMetadata;
+  if (sources.promoted && !r.bimImportScale) config.bimImportScale = config.importScale;
+  if (r.scene) config.gltfSceneIndex = static_cast<int>(*r.scene);
+  if (r.variant) config.gltfMaterialVariant = *r.variant;
+  if (r.technique) config.renderTechnique = container::launch::techniqueName(*r.technique);
+  if (r.width) config.windowWidth = *r.width;
+  if (r.height) config.windowHeight = *r.height;
+  if (r.framesInFlight) config.maxFramesInFlight = *r.framesInFlight;
+  if (r.msaa) config.msaaSamples = *r.msaa;
+  if (r.taa) config.taa.enabled = *r.taa;
+  if (r.validation) config.enableValidationLayers = *r.validation;
+  if (r.screenshot) config.screenshotCapturePath = *r.screenshot;
+  if (r.captureSequence) config.temporalCaptureSequencePath = *r.captureSequence;
+  if (r.warmupFrames) config.screenshotWarmupFrames = *r.warmupFrames;
+  if (r.captureFrame) config.screenshotCaptureFrame = *r.captureFrame;
+  if (r.fixedDt) config.screenshotFixedTimestepSeconds = *r.fixedDt;
+  if (r.sensorOutput) config.sensorDatasetPath = container::util::pathFromUtf8(*r.sensorOutput);
+  if (r.writeSensorLabels) config.sensorGltfLabelTemplate = container::util::pathFromUtf8(*r.writeSensorLabels);
+  if (r.sensorNormals) config.sensorIncludeNormals = true;
+  if (r.viewport) config.screenshotViewportOnly = true;
+  if (r.hidden) config.windowVisible = false;
+  if (r.noUi) config.enableGui = false;
+  if (r.borderless) config.windowDecorated = false;
+  config.offscreenCapture = r.sensorHeadless || r.screenshotOffscreen;
 }
 
 void applyCommandLine(container::app::AppConfig& config, int argc,
@@ -573,23 +564,14 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
   using container::renderer::ReferenceOidnQuality;
   using container::renderer::ReferenceOidnSettings;
   using container::renderer::UpscaleMode;
-  bool positionalModelConsumed = false;
-  bool explicitBimModel = false;
-  bool explicitBimImportScale = false;
   bool explicitDdgiFitField = false;
   bool explicitDdgiFitBudget = false;
   bool explicitDdgiDetailBudget = false;
-  bool explicitFrameCapture = false;
-  bool screenshotOffscreen = false;
-  bool sensorHeadless = false;
   bool explicitPathSampleLimit = false;
   bool disableNativeRayCache = false;
   UpscaleMode handoffDlss = UpscaleMode::Native;
   ReferenceOidnQuality handoffOidn = ReferenceOidnQuality::Off;
   bool handoffOptix = false;
-  std::filesystem::path sensorCameraSpec;
-  std::filesystem::path sensorGltfLabelPath;
-  std::filesystem::path sensorGltfObjectPosePath;
   std::optional<std::filesystem::path> sensorTrajectory;
   std::filesystem::path bimTwinReplayPath;
   std::filesystem::path bimTwinHistoryPath;
@@ -1011,71 +993,54 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     }
     return true;
   };
-  for (int i = 1; i < argc; ++i) {
-    const std::string_view arg = argv[i] ? std::string_view(argv[i]) : "";
-    if (arg == "--trusted-metadata") {
-      container::util::trustedMetadataLaunch = true;
-      continue;
-    }
-    if (arg == "--review-project") {
-      config.reviewProjectPath = std::string(requireValue(argc, argv, i, arg));
-      continue;
-    }
+  // The launch parser owns common options, their values and positional sources.
+  // Only unclaimed options reach this feature dispatcher.
+  const auto parseFeature = [&](std::string_view arg, int& i) -> bool {
     if (arg == "--review-dataset" || arg == "--review-annotations") {
       auto directory = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
       if (directory.empty()) throw std::invalid_argument(std::string(arg) + " requires a directory");
       auto& target = arg == "--review-dataset" ? config.reviewDatasetDirectory : config.reviewAnnotationsDirectory;
       target = std::filesystem::absolute(directory).lexically_normal();
-      continue;
+      return true;
     }
-    if (arg == "--save-review-project") {
-      config.saveReviewProjectPath = std::string(requireValue(argc, argv, i, arg));
-      continue;
-    }
-    if (arg == "--review-recovery-dir") {
-      config.reviewRecoveryDirectory = std::string(requireValue(argc, argv, i, arg));
-      if (config.reviewRecoveryDirectory.empty())
-        throw std::invalid_argument("--review-recovery-dir requires a directory");
-      continue;
-    }
-    if (parseRasterEffectsOption(arg, i)) continue;
-    if (parseExtendedPreviewOption(arg,i))continue;
-    if (parseVolumeOption(arg, i)) continue;
-    if (parseReferencePathOption(arg, i)) continue;
+    if (parseRasterEffectsOption(arg, i)) return true;
+    if (parseExtendedPreviewOption(arg,i)) return true;
+    if (parseVolumeOption(arg, i)) return true;
+    if (parseReferencePathOption(arg, i)) return true;
     if (arg == "--geometry-lod-error") {
       config.geometryLodErrorPixels = parseFloat(requireValue(argc, argv, i, arg), arg);
       if (config.geometryLodErrorPixels < 0.0f)
         throw std::invalid_argument("--geometry-lod-error requires a nonnegative pixel tolerance");
-      continue;
+      return true;
     }
     if (arg == "--geometry-upload-kb") {
       config.geometryUploadChunkKiB = parseUint(requireValue(argc, argv, i, arg), arg);
       if (config.geometryUploadChunkKiB > 4096)
         throw std::invalid_argument("--geometry-upload-kb accepts values from 0 to 4096");
-      continue;
+      return true;
     }
     if (arg == "--texture-streaming") {
       config.textureStreamingFallbackExtent = 128;
-      continue;
+      return true;
     }
     if (arg == "--texture-upload-kb") {
       config.textureUploadChunkKiB = parseUint(requireValue(argc, argv, i, arg), arg);
       if (config.textureUploadChunkKiB == 0 || config.textureUploadChunkKiB > 4096)
         throw std::invalid_argument("--texture-upload-kb requires a value from 1 to 4096");
-      continue;
+      return true;
     }
     if (arg == "--asset-memory-mb" || arg == "--asset-upload-mb") {
       auto& bytes = arg == "--asset-memory-mb" ? config.assetMemoryBytes
                                              : config.assetUploadBytes;
       bytes = uint64_t{parseUint(requireValue(argc, argv, i, arg), arg)} * 1024 * 1024;
-      continue;
+      return true;
     }
     if (arg == "--asset-cache-dir") {
       config.assetCacheDirectory = container::util::pathFromUtf8(
           std::string(requireValue(argc, argv, i, arg)));
       if (config.assetCacheDirectory.empty())
         throw std::invalid_argument("--asset-cache-dir requires a directory");
-      continue;
+      return true;
     }
     if (arg == "--asset-overlay") {
       using container::renderer::AssetStreamingOverlay;
@@ -1088,137 +1053,96 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
         config.assetStreamingOverlay = AssetStreamingOverlay::TextureResidency;
       else
         throw std::invalid_argument("--asset-overlay expects off, geometry-lod, or texture-residency");
-      continue;
+      return true;
     }
     if (arg == "--capture-data") {
       config.screenshotSceneData = true;
-      continue;
+      return true;
     }
     if (arg == "--robot-sensors") {
       config.liveRobotSensorPath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
       if (config.liveRobotSensorPath.empty())
         throw std::invalid_argument("--robot-sensors requires a snapshot file path");
-      continue;
+      return true;
     }
     if (arg == "--live-cameras") {
       if (config.liveCameras) throw std::invalid_argument("Specify one --live-cameras configuration.");
       const auto path = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
       config.liveCameras = std::make_shared<const container::video::CameraFeedConfiguration>(
           container::video::readCameraFeedConfiguration(path));
-      continue;
+      return true;
     }
     if (arg == "--camera-session") {
       config.cameraSessionPath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
       if (config.cameraSessionPath.empty()) throw std::invalid_argument("--camera-session requires a directory.");
-      continue;
+      return true;
     }
     if (arg == "--bim-twin-replay") {
       bimTwinReplayPath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
       if (bimTwinReplayPath.empty())
         throw std::invalid_argument("--bim-twin-replay requires a recording path");
-      continue;
+      return true;
     }
     if (arg == "--bim-twin-history") {
       bimTwinHistoryPath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
       if (bimTwinHistoryPath.empty())
         throw std::invalid_argument("--bim-twin-history requires a database path");
-      continue;
+      return true;
     }
     if (arg == "--bim-twin-follow") {
       bimTwinFollow = true;
-      continue;
+      return true;
     }
     if (arg == "--bim-twin-time-ns") {
       config.bimTwinStartNanoseconds = parseUint64(requireValue(argc, argv, i, arg), arg);
-      continue;
+      return true;
     }
     if (arg == "--a2ui-replay") {
       const auto path = requireValue(argc, argv, i, arg);
       if (path.empty())
         throw std::invalid_argument("--a2ui-replay requires a local JSONL file");
       config.a2uiReplayPath = container::util::pathFromUtf8(path);
-      continue;
+      return true;
     }
     if (arg == "--editor-layout") {
       config.editorLayoutPath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
       if (config.editorLayoutPath.empty())
         throw std::invalid_argument("--editor-layout requires an INI file path.");
-      continue;
-    }
-    if (arg == "--sensor-camera") {
-      sensorCameraSpec = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
-      continue;
-    }
-    if (arg == "--sensor-headless") {
-      sensorHeadless = true;
-      continue;
-    }
-    if (arg == "--screenshot-offscreen") {
-      screenshotOffscreen = true;
-      continue;
-    }
-    if (arg == "--sensor-gltf-labels") {
-      sensorGltfLabelPath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
-      if (sensorGltfLabelPath.empty())
-        throw std::invalid_argument("--sensor-gltf-labels requires a file path");
-      continue;
-    }
-    if (arg == "--sensor-gltf-object-pose") {
-      sensorGltfObjectPosePath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
-      if (sensorGltfObjectPosePath.empty())
-        throw std::invalid_argument("--sensor-gltf-object-pose requires a file path");
-      continue;
-    }
-    if (arg == "--sensor-normals") {
-      config.sensorIncludeNormals = true;
-      continue;
-    }
-    if (arg == "--write-sensor-gltf-labels") {
-      config.sensorGltfLabelTemplate = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
-      if (config.sensorGltfLabelTemplate.empty())
-        throw std::invalid_argument("--write-sensor-gltf-labels requires a file path");
-      continue;
+      return true;
     }
     if (arg == "--sensor-trajectory") {
       sensorTrajectory = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
-      continue;
-    }
-    if (arg == "--sensor-output") {
-      config.sensorDatasetPath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
-      continue;
+      return true;
     }
     if (arg == "--sensor-benchmark") {
       config.sensorBenchmarkPath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
       if (config.sensorBenchmarkPath.empty())
         throw std::invalid_argument("--sensor-benchmark requires a file path");
-      continue;
+      return true;
     }
     if (arg == "--sensor-namespace") {
       config.sensorSourceNamespace = requireValue(argc, argv, i, arg);
-      continue;
+      return true;
     }
     if (arg == "--sensor-meters-per-renderer-unit") {
       const double scale = parseDouble(requireValue(argc, argv, i, arg), arg);
       if (!std::isfinite(scale) || scale <= 0.0)
         throw std::invalid_argument("--sensor-meters-per-renderer-unit must be finite and positive");
       config.sensorMetersPerRendererUnit = scale;
-      continue;
+      return true;
     }
     if (arg == "--serialize-graphics") {
       config.serializeGraphics = true;
-      continue;
+      return true;
     }
     if (arg == "--gaussian-splat-filter") {
       const auto mode = container::renderer::parseGaussianSplatFootprintFilter(requireValue(argc, argv, i, arg));
       if (!mode)
         throw std::invalid_argument("--gaussian-splat-filter expects off or pixel");
       config.gaussianSplatFilter = *mode;
-      continue;
+      return true;
     }
-    if (arg == "--model") {
-      config.modelPath = std::string(requireValue(argc, argv, i, arg));
-      positionalModelConsumed = true;
-    } else if (arg == "--physics-demo") {
+    if (arg == "--physics-demo") {
       config.physicsDemo = true;
     } else if (arg == "--asl-pose") {
       if (!config.aslPosePath.empty())
@@ -1255,10 +1179,6 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       config.aslHandReportPath = std::string(requireValue(argc, argv, i, arg));
       if (config.aslHandReportPath.empty())
         throw std::invalid_argument("--asl-hand-report requires a new file path");
-    } else if (arg == "--width") {
-      config.windowWidth = parseUint(requireValue(argc, argv, i, arg), arg);
-    } else if (arg == "--height") {
-      config.windowHeight = parseUint(requireValue(argc, argv, i, arg), arg);
     } else if (arg == "--ddgi") {
       config.ddgi.enabled = true;
       rememberDdgi([](auto &s) -> auto & { return s.enabled; });
@@ -1389,10 +1309,6 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       config.ddgi.adaptiveSurfaceBudget = false;
       rememberDdgi([](auto &s) -> auto & { return s.surfaceBudgetBytes; });
       rememberDdgi([](auto &s) -> auto & { return s.adaptiveSurfaceBudget; });
-    } else if (arg == "--taa") {
-      config.taa.enabled = true;
-    } else if (arg == "--no-taa") {
-      config.taa.enabled = false;
     } else if (arg == "--taa-history-weight") {
       config.taa.historyWeight =
           parseFloat(requireValue(argc, argv, i, arg), arg);
@@ -1409,13 +1325,6 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       config.taa.jitterSeed = parseUint(requireValue(argc, argv, i, arg), arg);
     } else if (arg == "--taa-reset-frame") {
       config.taaResetFrame = parseUint(requireValue(argc, argv, i, arg), arg);
-    } else if (arg == "--msaa") {
-      config.msaaSamples = parseUint(requireValue(argc, argv, i, arg), arg);
-    } else if (arg == "--frames-in-flight") {
-      const uint32_t frames = parseUint(requireValue(argc, argv, i, arg), arg);
-      if (frames < 1 || frames > 4)
-        throw std::invalid_argument("--frames-in-flight must be in [1,4]");
-      config.maxFramesInFlight = frames;
     } else if (arg == "--ray-shadows") {
       const auto mode = requireValue(argc, argv, i, arg);
       if (mode == "raster")
@@ -1470,22 +1379,8 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     } else if (arg == "--texture-memory-mb") {
       config.textureMemoryMiB = container::material::ParseGltfTextureMemoryMiB(
           requireValue(argc, argv, i, arg));
-    } else if (arg == "--import-scale") {
-      config.importScale = parseFloat(requireValue(argc, argv, i, arg), arg);
-    } else if (arg == "--bim-model") {
-      config.bimModelPath = std::string(requireValue(argc, argv, i, arg));
-      explicitBimModel = true;
-    } else if (arg == "--bim-import-scale") {
-      config.bimImportScale =
-          parseFloat(requireValue(argc, argv, i, arg), arg);
-      explicitBimImportScale = true;
-    } else if (arg == "--screenshot-viewport") {
-      config.screenshotViewportOnly = true;
     } else if (arg == "--gpu-hardware-telemetry") {
       config.gpuHardwareTelemetry = true;
-    } else if (arg == "--visual-regression-capture" || arg == "--screenshot") {
-      config.screenshotCapturePath =
-          std::string(requireValue(argc, argv, i, arg));
     } else if (arg == "--save-scene" || arg == "--save-linked-scene") {
       config.sceneExportPath = std::string(requireValue(argc, argv, i, arg));
       config.sceneExportKeepLinks = arg == "--save-linked-scene";
@@ -1498,18 +1393,6 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       config.experimentalGltfLinkedAssets = true;
     } else if (arg == "--experimental-gltf-materials") {
       config.experimentalGltfMaterials = true;
-    } else if (arg == "--gltf-scene") {
-      const auto scene=parseUint(requireValue(argc,argv,i,arg),arg);
-      if(scene>uint32_t(std::numeric_limits<int>::max())) throw std::runtime_error("Scene index is too large");
-      config.gltfSceneIndex=int(scene);
-    } else if (arg == "--gltf-variant") {
-      const auto value=requireValue(argc,argv,i,arg);
-      if (value=="-1" || value=="default") config.gltfMaterialVariant=-1;
-      else {
-        const auto variant=parseUint(value,arg);
-        if (variant>uint32_t(std::numeric_limits<int>::max())) throw std::runtime_error("Material variant index is too large");
-        config.gltfMaterialVariant=int(variant);
-      }
     } else if (arg == "--animation-time") {
       config.gltfAnimationTime = parseFloat(requireValue(argc, argv, i, arg), arg);
     } else if (arg == "--animation-speed") {
@@ -1521,22 +1404,8 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       if (node > uint32_t(std::numeric_limits<int>::max()))
         throw std::runtime_error("Camera node index is too large");
       config.gltfCameraNode = static_cast<int>(node);
-    } else if (arg == "--capture-sequence") {
-      config.temporalCaptureSequencePath =
-          std::string(requireValue(argc, argv, i, arg));
     } else if (arg == "--gfxrecon-session") {
       config.gfxrecon.sessionPath = std::string(requireValue(argc, argv, i, arg));
-    } else if (arg == "--warmup-frames") {
-      explicitFrameCapture = true;
-      config.screenshotWarmupFrames =
-          parseUint(requireValue(argc, argv, i, arg), arg);
-    } else if (arg == "--capture-frame") {
-      explicitFrameCapture = true;
-      config.screenshotCaptureFrame =
-          parseUint(requireValue(argc, argv, i, arg), arg);
-    } else if (arg == "--fixed-dt") {
-      config.screenshotFixedTimestepSeconds =
-          parseFloat(requireValue(argc, argv, i, arg), arg);
     } else if (arg == "--camera-position") {
       config.cameraPosition = parseVec3(argc, argv, i, arg);
       config.hasCameraOverride = true;
@@ -1690,8 +1559,6 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     } else if (arg == "--display-mode" || arg == "--render-mode") {
       config.displayModeOverride =
           std::string(requireValue(argc, argv, i, arg));
-    } else if (arg == "--render-technique") {
-      config.renderTechnique = std::string(requireValue(argc, argv, i, arg));
     } else if (arg == "--no-bloom") {
       config.bloomEnabled = false;
       config.hasBloomEnabledOverride = true;
@@ -1702,29 +1569,30 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       config.enableRayQueries = false;
     } else if (arg == "--experimental-opacity-micromaps") {
       config.experimentalOpacityMicromaps = true;
-    } else if (arg == "--validation") {
-      config.enableValidationLayers = true;
-    } else if (arg == "--no-validation") {
-      config.enableValidationLayers = false;
-    } else if (arg == "--no-ui") {
-      config.enableGui = false;
     } else if (arg == "--gpu-transforms") {
       config.gpuHierarchyTransforms = true;
     } else if (arg == "--max-scene-objects") {
       config.maxSceneObjects=parseUint(requireValue(argc,argv,i,arg),arg);
       if(config.maxSceneObjects==0 || config.maxSceneObjects>1000000)
         throw std::invalid_argument("--max-scene-objects must be 1 to 1000000");
-    } else if (arg == "--hidden") {
-      config.windowVisible = false;
-    } else if (arg == "--borderless") {
-      config.windowDecorated = false;
-    } else if (!arg.starts_with("--") && !positionalModelConsumed) {
-      config.modelPath = std::string(arg);
-      positionalModelConsumed = true;
     } else {
-      throw std::runtime_error("unknown argument: " + std::string(arg));
+      return false;
     }
-  }
+    return true;
+  };
+
+  const auto request = container::launch::parse(argc, argv, parseFeature);
+  const size_t vdbSourceCount = (!config.vdbVolumePath.empty() ? 1u : 0u) +
+      config.vdbAdditionalVolumePaths.size() + (!config.vdbSequenceDirectory.empty() ? 1u : 0u);
+  if (vdbSourceCount > 4)
+    throw std::invalid_argument("at most four OpenVDB volumes, including a sequence, are supported");
+  const auto sources = container::launch::resolveSources(
+      request, config.modelPath, vdbSourceCount, !config.aslPosePath.empty());
+  applyLaunchRequest(config, request, sources);
+  const auto sensorCameraSpec = container::util::pathFromUtf8(request.sensorCamera.value_or(""));
+  const auto sensorGltfLabelPath = container::util::pathFromUtf8(request.sensorLabels.value_or(""));
+  const auto sensorGltfObjectPosePath = container::util::pathFromUtf8(request.sensorPose.value_or(""));
+  const bool explicitFrameCapture = request.warmupFrames || request.captureFrame;
 
   if (config.pathOidn.handoffSamples) {
     if (handoffDlss == UpscaleMode::Native || (!handoffOptix && handoffOidn == ReferenceOidnQuality::Off))
@@ -1734,23 +1602,6 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     config.pathOidn.quality = handoffOidn;
   }
 
-  const size_t vdbSourceCount = (!config.vdbVolumePath.empty() ? 1u : 0u) +
-      config.vdbAdditionalVolumePaths.size() + (!config.vdbSequenceDirectory.empty() ? 1u : 0u);
-  if (vdbSourceCount > 4)
-    throw std::invalid_argument("at most four OpenVDB volumes, including a sequence, are supported");
-  if (!config.reviewProjectPath.empty()) {
-    if (positionalModelConsumed || explicitBimModel || vdbSourceCount != 0)
-      throw std::invalid_argument("--review-project supplies the source models for the review");
-    config.modelPath.clear();
-  }
-  if (vdbSourceCount && !positionalModelConsumed && !explicitBimModel)
-    config.modelPath.clear();
-  if (!explicitBimModel && isAuxiliaryRenderModelPath(config.modelPath)) {
-    config.bimModelPath = config.modelPath;
-    if (!explicitBimImportScale)
-      config.bimImportScale = config.importScale;
-    config.modelPath.clear();
-  }
   if (config.aslHandKinematics && config.aslPosePath.empty())
     throw std::invalid_argument("--asl-hand-kinematics requires --asl-pose");
   if (vdbModelOptionsRequested) {
@@ -1814,14 +1665,7 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
         config.bimTwinFollowPath = std::move(bimTwinReplayPath);
     }
   }
-  if (sensorHeadless && sensorCameraSpec.empty() && config.sensorGltfLabelTemplate.empty())
-    throw std::invalid_argument("--sensor-headless requires --sensor-camera or --write-sensor-gltf-labels");
-  config.offscreenCapture = sensorHeadless || screenshotOffscreen;
-  if (screenshotOffscreen) {
-    const auto extension = lowerAscii(container::util::pathToUtf8(
-        container::util::pathFromUtf8(config.screenshotCapturePath).extension()));
-    if (extension != ".png" && extension != ".exr")
-      throw std::invalid_argument("--screenshot-offscreen requires --screenshot FILE.png or FILE.exr");
+  if (request.screenshotOffscreen) {
     if (config.gfxrecon.enabled())
       throw std::invalid_argument("--screenshot-offscreen cannot be combined with live GPU recording");
     if (!displayGradeOutput.empty() || !skyPresetOutput.empty())
@@ -1833,13 +1677,7 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       config.displayModeOverride = "lit";
   }
   if (!config.sensorGltfLabelTemplate.empty()) {
-    const auto model = container::util::pathFromUtf8(config.modelPath);
-    const auto extension = lowerAscii(container::util::pathToUtf8(model.extension()));
-    if ((extension != ".gltf" && extension != ".glb") || !config.bimModelPath.empty() ||
-        vdbSourceCount != 0 || !config.aslPosePath.empty())
-      throw std::invalid_argument("--write-sensor-gltf-labels requires one glTF or GLB model");
-    if (!sensorCameraSpec.empty() || !config.screenshotCapturePath.empty() ||
-        !config.temporalCaptureSequencePath.empty() || !config.sceneExportPath.empty() ||
+    if (!config.sceneExportPath.empty() ||
         !config.pathSampleSeries.empty() || config.gfxrecon.enabled())
       throw std::invalid_argument("--write-sensor-gltf-labels is a separate metadata export");
     config.windowVisible = false;
@@ -1848,35 +1686,20 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     config.gltfAnimationPlaying = false;
   }
   if (sensorCameraSpec.empty()) {
-    if (sensorTrajectory || !config.sensorDatasetPath.empty() || !config.sensorBenchmarkPath.empty() ||
-        !config.sensorSourceNamespace.empty() || config.sensorMetersPerRendererUnit ||
-        !sensorGltfLabelPath.empty() || !sensorGltfObjectPosePath.empty() || config.sensorIncludeNormals)
+    if (sensorTrajectory || !config.sensorBenchmarkPath.empty() ||
+        !config.sensorSourceNamespace.empty() || config.sensorMetersPerRendererUnit)
       throw std::invalid_argument("Sensor trajectory, output, benchmark, labels and poses require --sensor-camera");
   } else {
-    if (config.sensorDatasetPath.empty())
-      throw std::invalid_argument("--sensor-camera requires --sensor-output DIRECTORY");
-    const auto primary = container::util::pathFromUtf8(config.modelPath);
-    const auto bim = container::util::pathFromUtf8(config.bimModelPath);
-    const auto primaryExtension = lowerAscii(container::util::pathToUtf8(primary.extension()));
-    const auto bimExtension = lowerAscii(container::util::pathToUtf8(bim.extension()));
-    const bool gltfCapture = (primaryExtension == ".gltf" || primaryExtension == ".glb") && bim.empty();
-    const bool bimCapture = (bimExtension == ".ifc" || bimExtension == ".ifcx" || bimExtension == ".bim") && primary.empty();
-    if ((!gltfCapture && !bimCapture) || vdbSourceCount != 0 || !config.aslPosePath.empty())
-      throw std::invalid_argument("--sensor-camera requires a single IFC, IFCX, BIM, glTF or GLB model");
-    if (gltfCapture && sensorGltfLabelPath.empty())
-      throw std::invalid_argument("A glTF sensor capture requires --sensor-gltf-labels FILE");
+    const bool gltfCapture = sources.gltfCapture;
     if (gltfCapture && (!config.sensorSourceNamespace.empty() || config.sensorMetersPerRendererUnit))
       throw std::invalid_argument("Use the glTF label sidecar and --import-scale to declare glTF identities and units");
-    if (bimCapture && (!sensorGltfLabelPath.empty() || config.sensorIncludeNormals))
-      throw std::invalid_argument("--sensor-gltf-labels and --sensor-normals require a glTF or GLB model");
-    if (!sensorGltfObjectPosePath.empty() && (!gltfCapture || config.gltfAnimationClip >= 0))
+    if (!sensorGltfObjectPosePath.empty() && config.gltfAnimationClip >= 0)
       throw std::invalid_argument("--sensor-gltf-object-pose requires a glTF or GLB model without --animation-clip");
     if (config.renderTechnique != "deferred-raster" || config.msaaSamples != 1 ||
         config.taa.enabled || config.upscaling.mode != container::renderer::UpscaleMode::Native ||
         (!config.displayModeOverride.empty() && config.displayModeOverride != "lit"))
       throw std::invalid_argument("--sensor-camera requires Lit Deferred raster at native resolution with 1x MSAA and TAA disabled");
-    if (config.screenshotSceneData || !config.screenshotCapturePath.empty() ||
-        !config.temporalCaptureSequencePath.empty() || !config.pathSampleSeries.empty() ||
+    if (config.screenshotSceneData || !config.pathSampleSeries.empty() ||
         !config.sceneExportPath.empty() || config.gfxrecon.enabled() || config.physicsDemo ||
         !displayGradeOutput.empty() || !skyPresetOutput.empty())
       throw std::invalid_argument("--sensor-camera owns the capture sequence and output format");
@@ -1889,7 +1712,7 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       config.gltfAnimationPlaying = false;
       config.geometryLodErrorPixels = 0.0f;
     } else if (config.sensorSourceNamespace.empty()) {
-      config.sensorSourceNamespace = container::util::pathToUtf8(bim.stem());
+      config.sensorSourceNamespace = container::util::pathToUtf8(container::util::pathFromUtf8(config.bimModelPath).stem());
     }
     config.sensorCameraPlayback = std::make_shared<const container::robotics::SensorCameraPlayback>(
         container::robotics::loadSensorCameraPlayback(sensorCameraSpec, sensorTrajectory));

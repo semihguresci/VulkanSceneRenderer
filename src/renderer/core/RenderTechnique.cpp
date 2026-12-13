@@ -1,4 +1,5 @@
 #include "Container/renderer/core/RenderTechnique.h"
+#include "Container/launch/LaunchRequest.h"
 
 #include "Container/renderer/deferred/DeferredRasterTechnique.h"
 #include "Container/renderer/forward/ForwardRasterTechnique.h"
@@ -14,14 +15,7 @@ namespace container::renderer {
 
 namespace {
 
-constexpr std::array kTechniqueNames{
-    std::string_view{"deferred-raster"},
-    std::string_view{"forward-raster"},
-    std::string_view{"ray-tracing"},
-    std::string_view{"path-tracing"},
-    std::string_view{"gaussian-splatting"},
-    std::string_view{"radiance-field"},
-};
+constexpr auto& kTechniqueNames = launch::techniques;
 
 constexpr std::array kTechniqueDisplayNames{
     std::string_view{"Deferred raster"},
@@ -35,28 +29,28 @@ constexpr std::array kTechniqueDisplayNames{
 constexpr std::array<RenderTechniqueDescriptor, kTechniqueNames.size()>
     kTechniqueDescriptors{{
         {.id = RenderTechniqueId::DeferredRaster,
-         .name = "deferred-raster",
+         .name = launch::techniqueName(launch::Technique::DeferredRaster),
          .displayName = "Deferred raster",
          .implemented = true},
         {.id = RenderTechniqueId::ForwardRaster,
-         .name = "forward-raster",
+         .name = launch::techniqueName(launch::Technique::ForwardRaster),
          .displayName = "Forward rendering",
          .implemented = true},
         {.id = RenderTechniqueId::RayTracing,
-         .name = "ray-tracing",
+         .name = launch::techniqueName(launch::Technique::RayTracing),
          .displayName = "Vulkan ray tracing",
          .implemented = true,
          .requiresRayTracing = true},
         {.id = RenderTechniqueId::PathTracing,
-         .name = "path-tracing",
+         .name = launch::techniqueName(launch::Technique::PathTracing),
          .displayName = "Path tracing",
          .implemented = true,
          .requiresPathTracing = true},
         {.id = RenderTechniqueId::GaussianSplatting,
-         .name = "gaussian-splatting",
+         .name = launch::techniqueName(launch::Technique::GaussianSplatting),
          .displayName = "Gaussian splatting"},
         {.id = RenderTechniqueId::RadianceField,
-         .name = "radiance-field",
+         .name = launch::techniqueName(launch::Technique::RadianceField),
          .displayName = "Radiance field"},
     }};
 
@@ -88,18 +82,9 @@ std::span<const RenderTechniqueDescriptor> knownRenderTechniqueDescriptors() {
 
 std::optional<RenderTechniqueId> renderTechniqueIdFromName(
     std::string_view name) {
-  if (name == "forward-rendering" || name == "real-time-rendering" ||
-      name == "realtime-rendering" ||
-      name == "real-time") {
-    return RenderTechniqueId::ForwardRaster;
-  }
-
-  const auto it = std::ranges::find(kTechniqueNames, name);
-  if (it == kTechniqueNames.end()) {
-    return std::nullopt;
-  }
-  return static_cast<RenderTechniqueId>(
-      static_cast<size_t>(std::distance(kTechniqueNames.begin(), it)));
+  const auto technique = launch::findTechnique(name);
+  if (!technique) return std::nullopt;
+  return kTechniqueDescriptors[static_cast<std::size_t>(*technique)].id;
 }
 
 void RenderTechniqueRegistry::registerTechnique(

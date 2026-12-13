@@ -1162,6 +1162,10 @@ add_custom_test(scene_lighting_defaults_tests
 )
 
 if(Python3_Interpreter_FOUND)
+    add_test(NAME renderer_launch_cli_tests
+        COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/renderer_launch_cli_tests.py"
+            --exe "$<TARGET_FILE:VulkanSceneRenderer>")
+    set_tests_properties(renderer_launch_cli_tests PROPERTIES LABELS "cpu;cli" TIMEOUT 120)
     add_test(NAME renderer_lighting_cli_tests
         COMMAND "${Python3_EXECUTABLE}" "${TEST_VALIDATION_DIR}/renderer_lighting_cli_tests.py"
             --exe "$<TARGET_FILE:VulkanSceneRenderer>")

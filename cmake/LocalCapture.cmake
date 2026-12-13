@@ -3,6 +3,7 @@ include(CMakePackageConfigHelpers)
 find_package(Threads REQUIRED)
 
 add_library(ContainerCaptureClient STATIC
+    $<TARGET_OBJECTS:VulkanSceneRenderer_launch>
     src/capture/LocalCapture.cpp
     src/capture/CaptureRecipe.cpp
     src/capture/CaptureBatchState.cpp
@@ -88,6 +89,8 @@ endif()
 
 install(FILES python/container_capture/__init__.py
     DESTINATION "${_capture_data_dir}/python/container_capture" COMPONENT Capture)
+install(FILES tools/renderer_launch_options.json
+    DESTINATION "${_capture_data_dir}/tools" COMPONENT Capture)
 install(FILES
     examples/local-capture/CMakeLists.txt
     examples/local-capture/main.cpp

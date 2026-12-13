@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,9 @@ else:
     from vulkan_diagnostics import validation_environment, validation_failure
 
 
+# These are the techniques supported by the queue's sampling and receipt checks.
 RENDERERS = ("forward-raster", "deferred-raster", "path-tracing")
+LAUNCH_OPTIONS = Path(__file__).resolve().with_name("renderer_launch_options.json")
 IMAGE_SIGNATURES = {".png": b"\x89PNG\r\n\x1a\n", ".exr": b"\x76\x2f\x31\x01"}
 VIDEO_SUFFIXES = {"h264Mp4": ".mp4", "ffv1Matroska": ".mkv"}
 
@@ -75,6 +78,63 @@ def path_from(base, name, value):
     return path.parent.resolve() / path.name
 
 
+def read_launch_options():
+    """Load the native parser's generated description without starting a renderer."""
+    try:
+        description = json.loads(LAUNCH_OPTIONS.read_bytes(), object_pairs_hook=unique_fields)
+        if (not isinstance(description, dict) or description.get("schema") != "container.renderer-launch-options"
+                or type(description.get("version")) is not int or description["version"] != 1
+                or not isinstance(description.get("options"), list)):
+            raise ValueError("unsupported renderer launch description")
+        options = {}
+        for option in description["options"]:
+            if not isinstance(option, dict) or not isinstance(option.get("aliases"), list):
+                raise ValueError("invalid renderer option descriptor")
+            for name in (option.get("name"), *option["aliases"]):
+                if not isinstance(name, str) or not name.startswith("-") or name in options:
+                    raise ValueError(f"invalid or duplicate renderer option {name!r}")
+                options[name] = option
+        return options
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot load {LAUNCH_OPTIONS}: {error}") from error
+
+
+def launch_argument(options, name, kind="flag", value=None):
+    """Check the queue's emitted spelling, type and value against the native contract."""
+    option = options.get(name)
+    arity = int(value is not None)
+    if (option is None or option.get("type") != kind or type(option.get("arity")) is not int
+            or option["arity"] != arity):
+        raise ValueError(f"{LAUNCH_OPTIONS.name} does not describe {name} as {kind} with arity {arity}")
+    if kind == "flag":
+        return [name]
+    token = str(value)
+    if kind == "path" and ((not token and option.get("allowEmpty") is not True)
+                           or token.startswith("--") or "\0" in token):
+        raise ValueError(f"{name} requires a valid path")
+    if kind in ("uint", "float"):
+        if kind == "uint" and (type(value) is not int or value < 0):
+            raise ValueError(f"{name} requires an unsigned integer")
+        try:
+            numeric = float(value)
+            if kind == "float":
+                # The renderer consumes single-precision values.
+                struct.pack("!f", numeric)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(f"{name} requires a finite number") from error
+        for bound in ("minimum", "maximum"):
+            if bound in option and type(option[bound]) not in (int, float):
+                raise ValueError(f"invalid {bound} for {name} in {LAUNCH_OPTIONS.name}")
+        if (not math.isfinite(numeric)
+                or not option.get("minimum", -math.inf) <= numeric <= option.get("maximum", math.inf)):
+            raise ValueError(f"{name} value {value} exceeds the range in {LAUNCH_OPTIONS.name}")
+    if "choices" in option or kind == "technique":
+        choices = option.get("choices")
+        if not isinstance(choices, list) or (value not in choices and token not in choices):
+            raise ValueError(f"{name} value {value} is unavailable in {LAUNCH_OPTIONS.name}")
+    return [name, token]
+
+
 def sampling_options(renderer, settings):
     if renderer == "path-tracing":
         fields(settings, "sampling", (), ("samples", "samplesPerFrame", "bounces", "seed"))
@@ -82,8 +142,7 @@ def sampling_options(renderer, settings):
         batch = integer(settings.get("samplesPerFrame", 4), "samplesPerFrame", 1, 64)
         bounces = integer(settings.get("bounces", 8), "bounces", 1, 32)
         seed = integer(settings.get("seed", 1), "seed", 0, 2**32 - 1)
-        options = ["--msaa", "1", "--no-taa", "--no-ddgi",
-                   "--path-samples", str(samples), "--path-spp", str(batch),
+        options = ["--no-ddgi", "--path-samples", str(samples), "--path-spp", str(batch),
                    "--path-bounces", str(bounces), "--path-seed", str(seed)]
         return options, (samples + batch - 1) // batch, 1, False, samples
 
@@ -95,8 +154,7 @@ def sampling_options(renderer, settings):
     if type(taa) is not bool or (taa and msaa != 1):
         raise ValueError("taa must be a boolean and requires msaa=1 when enabled")
     warmup = integer(settings.get("warmupFrames", 0), "warmupFrames", 0, 9999)
-    options = ["--msaa", str(msaa), "--taa" if taa else "--no-taa",
-               "--no-ddgi", "--no-ray-query", "--ray-shadows", "raster"]
+    options = ["--no-ddgi", "--no-ray-query", "--ray-shadows", "raster"]
     return options, warmup + 1, msaa, taa, None
 
 
@@ -105,7 +163,8 @@ class Job:
     settings: dict
     scene: Path
     output: Path
-    options: list
+    launch_options: dict
+    feature_options: list
     capture_frame: int
     msaa: int
     taa: bool
@@ -127,6 +186,31 @@ class Job:
 
     def orbit_angle(self, frame):
         return math.tau * (frame - 1) / self.frame_count
+
+    def common_arguments(self, staged, validation):
+        args = []
+
+        def emit(*values):
+            args.extend(launch_argument(self.launch_options, *values))
+
+        emit("--model", "path", self.scene)
+        emit("--import-scale", "float", "1")
+        emit("--hidden")
+        emit("--no-ui")
+        emit("--frames-in-flight", "uint", 1)
+        emit("--width", "uint", self.settings["width"])
+        emit("--height", "uint", self.settings["height"])
+        emit("--render-technique", "technique", self.settings["renderer"])
+        emit("--fixed-dt", "float", ".016666667")
+        emit("--warmup-frames", "uint", 0)
+        emit("--capture-frame", "uint", self.capture_frame)
+        emit("--validation" if validation else "--no-validation")
+        emit("--msaa", "uint", self.msaa)
+        emit("--taa" if self.taa else "--no-taa")
+        emit("--screenshot", "path", staged)
+        if staged.suffix.lower() == ".png":
+            emit("--screenshot-viewport")
+        return args
 
     def camera_options(self, frame):
         if "orbit" not in self.settings:
@@ -185,7 +269,7 @@ def video_output_path(base, job, output):
     return destination
 
 
-def parse_job(base, job):
+def parse_job(base, job, launch_options):
     fields(job, "job", ("name", "scene", "renderer", "width", "height", "output"),
            ("cameraNode", "orbit", "sampling", "video"))
     if not isinstance(job["name"], str) or not job["name"].strip():
@@ -217,19 +301,23 @@ def parse_job(base, job):
         integer(orbit["frames"], "orbit.frames", 1, 10000)
         number(orbit.get("fov", 45), "orbit.fov", 1, 179)
     options = sampling_options(job["renderer"], job.get("sampling", {}))
-    return Job(job, scene, output, *options, video_output_path(base, job, output))
+    return Job(job, scene, output, launch_options, *options, video_output_path(base, job, output))
 
 
-def read_queue(source):
+def read_queue(source, validation=False):
     queue = json.loads(source.read_bytes(), object_pairs_hook=unique_fields)
     fields(queue, "queue", ("schemaVersion", "jobs"))
     integer(queue["schemaVersion"], "schemaVersion", 1, 1)
     if not isinstance(queue["jobs"], list) or not queue["jobs"]:
         raise ValueError("jobs must be a nonempty list")
+    launch_options = read_launch_options()
     jobs = []
     for index, item in enumerate(queue["jobs"], 1):
         try:
-            jobs.append(parse_job(source.parent, item))
+            job = parse_job(source.parent, item, launch_options)
+            # Check every job before creating directories, staging files or launching the first frame.
+            job.common_arguments(job.output, validation)
+            jobs.append(job)
         except ValueError as error:
             raise ValueError(f"job {index}: {error}") from error
     return jobs
@@ -380,15 +468,9 @@ def renderer_error(log, error):
 
 
 def run_capture(renderer, job, frame, staged, validation, check_cancel):
-    command = [str(renderer), "--model", str(job.scene), "--import-scale", "1",
-               "--hidden", "--no-ui", "--frames-in-flight", "1", "--display-mode", "lit",
-               "--width", str(job.settings["width"]), "--height", str(job.settings["height"]),
-               "--render-technique", job.settings["renderer"], "--fixed-dt", ".016666667",
-               "--warmup-frames", "0", "--capture-frame", str(job.capture_frame),
-               "--validation" if validation else "--no-validation",
-               *job.options, *job.camera_options(frame), "--screenshot", str(staged)]
-    if staged.suffix.lower() == ".png":
-        command.append("--screenshot-viewport")
+    # Display, lighting, path-tracer and camera options remain feature-specific.
+    command = [str(renderer), *job.common_arguments(staged, validation),
+               "--display-mode", "lit", *job.feature_options, *job.camera_options(frame)]
     log = staged.parent / "renderer.log"
     status = run_renderer(renderer, command, log, check_cancel, validation=validation)
     try:
@@ -510,6 +592,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     validate = commands.add_parser("validate", help="Check a versioned job list")
+    validate.set_defaults(validation=False)
     validate.add_argument("queue", type=Path)
     validate.add_argument("--save-as", type=Path, help="Save a copy with absolute paths")
     run = commands.add_parser("run", help="Render the jobs in order")
@@ -518,7 +601,7 @@ def main(argv=None):
     run.add_argument("--validation", action="store_true", help="Enable renderer Vulkan validation")
     args = parser.parse_args(argv)
     try:
-        jobs = read_queue(args.queue.resolve(strict=True))
+        jobs = read_queue(args.queue.resolve(strict=True), args.validation)
         if args.command == "run":
             renderer = args.renderer.resolve(strict=True)
             if not renderer.is_file():

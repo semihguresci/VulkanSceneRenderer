@@ -78,6 +78,8 @@ def install_package(work, cmake, build, config):
     assert (renderer.parent / "materials").is_dir(), renderer
     example = find_only(installed, "capture_example.py")
     assert find_only(installed, "__init__.py").parent.name == "container_capture", installed
+    options = find_only(installed, "renderer_launch_options.json")
+    assert options.read_bytes() == (Path(__file__).resolve().parents[2] / "tools" / options.name).read_bytes(), options
 
     # Keep the installed example intact. In its test copy, exercise a real
     # cancelBatch marker when resuming an already published final sample.

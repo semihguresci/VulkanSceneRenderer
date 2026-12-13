@@ -327,7 +327,7 @@ class RenderQueueTests(unittest.TestCase):
     def test_relocated_cli_loads_sibling_helper_in_isolated_python(self):
         relocated = self.root / "installed tools"
         relocated.mkdir()
-        for filename in ("render_queue.py", "vulkan_diagnostics.py"):
+        for filename in ("render_queue.py", "vulkan_diagnostics.py", "renderer_launch_options.json"):
             shutil.copyfile(ROOT / "tools" / filename, relocated / filename)
         self.write_queue(self.still("Portable queue", "portable.png"))
 
@@ -337,6 +337,74 @@ class RenderQueueTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Validated 1 jobs", result.stdout)
+
+        (relocated / "renderer_launch_options.json").unlink()
+        result = subprocess.run([self.executable, "-I", "-S", str(relocated / "render_queue.py"),
+                                 "validate", str(self.plan)], cwd=self.root, capture_output=True, text=True,
+                                timeout=15)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("renderer_launch_options.json", result.stderr)
+
+    def test_inconsistent_caller_rejected_before_launch_or_output_creation(self):
+        self.write_queue(self.still("First job", "renders/first.png"))
+        emit = render_queue.launch_argument
+
+        def stale_caller(options, name, *args):
+            return emit(options, "--window-width" if name == "--width" else name, *args)
+
+        with mock.patch.object(render_queue, "launch_argument", side_effect=stale_caller):
+            code, messages = self.run_queue()
+        self.assertEqual(code, 2, messages)
+        self.assertIn("--window-width", messages)
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.root / "renders").exists())
+
+    def test_launch_options_reject_wrong_caller_values(self):
+        options = render_queue.read_launch_options()
+        for name, kind, value in (("--width", "uint", 1.5), ("--height", "uint", -1),
+                                  ("--screenshot", "path", ""), ("--import-scale", "float", "1e55"),
+                                  ("--fixed-dt", "float", "nan"), ("--fixed-dt", "float", "1e9999")):
+            with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                render_queue.launch_argument(options, name, kind, value)
+
+    def test_launch_contract_preflights_every_job_against_local_description(self):
+        self.write_queue(dict(self.still("First job", "renders/first.exr"), sampling={"taa": True}),
+                         self.still("Second job", "renders/second.png", "path-tracing"))
+        contract = self.root / "renderer_launch_options.json"
+        for name, changes, expected_job in (
+                ("--validation", {"arity": 1}, 1),
+                ("--fixed-dt", {"type": "uint"}, 1),
+                ("--height", {"maximum": 59}, 1),
+                ("--taa", {"arity": 1}, 1),
+                ("--no-taa", {"type": "uint"}, 2),
+                ("--render-technique", {"choices": ["deferred-raster"]}, 2),
+                ("--screenshot-viewport", {"name": "--viewport-only"}, 2)):
+            with self.subTest(name=name):
+                description = json.loads(render_queue.LAUNCH_OPTIONS.read_bytes())
+                option = next(row for row in description["options"] if row["name"] == name)
+                option.update(changes)
+                contract.write_text(json.dumps(description), encoding="utf-8")
+                with mock.patch.object(render_queue, "LAUNCH_OPTIONS", contract):
+                    code, messages = self.invoke("run", "--validation", "--renderer", self.executable, self.plan)
+                self.assertEqual(code, 2, messages)
+                self.assertIn(f"job {expected_job}", messages)
+                self.assertIn(name, messages)
+                self.assertEqual(self.calls, [])
+                self.assertFalse((self.root / "renders").exists())
+
+    def test_invalid_launch_description_rejected_before_saving_queue(self):
+        self.write_queue(self.still("Job", "output.png"))
+        saved = self.root / "saved" / "queue.json"
+        contract = self.root / "renderer_launch_options.json"
+        description = json.loads(render_queue.LAUNCH_OPTIONS.read_bytes())
+        for broken in (dict(description, version=True), dict(description, version=2),
+                       dict(description, options=description["options"] * 2)):
+            contract.write_text(json.dumps(broken), encoding="utf-8")
+            with mock.patch.object(render_queue, "LAUNCH_OPTIONS", contract):
+                code, messages = self.invoke("validate", self.plan, "--save-as", saved)
+            self.assertEqual(code, 2, messages)
+            self.assertIn("renderer_launch_options.json", messages)
+            self.assertFalse(saved.parent.exists())
 
     def test_path_sample_count_sets_the_number_of_capture_frames(self):
         job = self.still("Path-traced still", "reference.exr", "path-tracing")

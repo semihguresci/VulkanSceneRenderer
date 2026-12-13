@@ -1,0 +1,349 @@
+{
+  "options": [
+    {
+      "aliases": [],
+      "allowEmpty": true,
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "glTF or auxiliary BIM/IFC/USD/VDB model. An empty value clears the default",
+      "name": "--model",
+      "type": "path"
+    },
+    {
+      "aliases": [],
+      "allowEmpty": false,
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Additional BIM/IFC/USD/VDB model",
+      "name": "--bim-model",
+      "type": "path"
+    },
+    {
+      "aliases": [],
+      "allowEmpty": false,
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Open a saved review project",
+      "name": "--review-project",
+      "type": "path"
+    },
+    {
+      "aliases": [],
+      "arity": 0,
+      "defaultOwner": "MetadataPolicy",
+      "help": "Allow large project, batch and camera metadata for this launch",
+      "name": "--trusted-metadata",
+      "type": "flag"
+    },
+    {
+      "aliases": [],
+      "allowEmpty": false,
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Save the initial review to a project file",
+      "name": "--save-review-project",
+      "type": "path"
+    },
+    {
+      "aliases": [],
+      "allowEmpty": false,
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Override the local review recovery directory",
+      "name": "--review-recovery-dir",
+      "type": "path"
+    },
+    {
+      "aliases": [],
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "finite": true,
+      "help": "Model import scale",
+      "name": "--import-scale",
+      "type": "float"
+    },
+    {
+      "aliases": [],
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "finite": true,
+      "help": "Auxiliary model import scale",
+      "name": "--bim-import-scale",
+      "type": "float"
+    },
+    {
+      "aliases": [],
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Select a zero-based glTF scene",
+      "maximum": 2147483647,
+      "minimum": 0,
+      "name": "--gltf-scene",
+      "type": "uint"
+    },
+    {
+      "aliases": [],
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "defaultValues": [
+        "-1",
+        "default"
+      ],
+      "help": "Select a zero-based material variant, -1 or default",
+      "maximum": 2147483647,
+      "minimum": 0,
+      "name": "--gltf-variant",
+      "type": "variant"
+    },
+    {
+      "aliases": [],
+      "arity": 1,
+      "choices": [
+        "deferred-raster",
+        "forward-raster",
+        "ray-tracing",
+        "path-tracing",
+        "gaussian-splatting",
+        "radiance-field",
+        "forward-rendering",
+        "real-time-rendering",
+        "realtime-rendering",
+        "real-time"
+      ],
+      "defaultOwner": "AppConfig",
+      "help": "Render technique",
+      "name": "--render-technique",
+      "type": "technique",
+      "valueAliases": {
+        "forward-rendering": "forward-raster",
+        "real-time": "forward-raster",
+        "real-time-rendering": "forward-raster",
+        "realtime-rendering": "forward-raster"
+      }
+    },
+    {
+      "aliases": [],
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Window width in pixels",
+      "maximum": 2147483647,
+      "minimum": 1,
+      "name": "--width",
+      "type": "uint"
+    },
+    {
+      "aliases": [],
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Window height in pixels",
+      "maximum": 2147483647,
+      "minimum": 1,
+      "name": "--height",
+      "type": "uint"
+    },
+    {
+      "aliases": [],
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Requested MSAA sample count",
+      "maximum": 4294967295,
+      "minimum": 0,
+      "name": "--msaa",
+      "type": "uint"
+    },
+    {
+      "aliases": [],
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Graphics frame slots",
+      "maximum": 4,
+      "minimum": 1,
+      "name": "--frames-in-flight",
+      "type": "uint"
+    },
+    {
+      "aliases": [],
+      "arity": 0,
+      "defaultOwner": "AppConfig",
+      "help": "Enable temporal antialiasing",
+      "name": "--taa",
+      "type": "flag"
+    },
+    {
+      "aliases": [],
+      "arity": 0,
+      "defaultOwner": "AppConfig",
+      "help": "Disable temporal antialiasing",
+      "name": "--no-taa",
+      "type": "flag"
+    },
+    {
+      "aliases": [
+        "--visual-regression-capture"
+      ],
+      "allowEmpty": false,
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Capture window PNG or scene-linear EXR",
+      "name": "--screenshot",
+      "type": "path"
+    },
+    {
+      "aliases": [],
+      "arity": 0,
+      "defaultOwner": "AppConfig",
+      "help": "Omit editor overlays from PNG capture",
+      "name": "--screenshot-viewport",
+      "type": "flag"
+    },
+    {
+      "aliases": [],
+      "arity": 0,
+      "defaultOwner": "AppConfig",
+      "help": "Capture PNG or EXR without creating a window",
+      "name": "--screenshot-offscreen",
+      "type": "flag"
+    },
+    {
+      "aliases": [],
+      "allowEmpty": false,
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Capture a temporal sequence",
+      "name": "--capture-sequence",
+      "type": "path"
+    },
+    {
+      "aliases": [],
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Capture warmup frames",
+      "maximum": 4294967293,
+      "minimum": 0,
+      "name": "--warmup-frames",
+      "type": "uint"
+    },
+    {
+      "aliases": [],
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Screenshot frame",
+      "maximum": 4294967294,
+      "minimum": 0,
+      "name": "--capture-frame",
+      "type": "uint"
+    },
+    {
+      "aliases": [],
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "finite": true,
+      "help": "Capture timestep in seconds",
+      "name": "--fixed-dt",
+      "type": "float"
+    },
+    {
+      "aliases": [],
+      "allowEmpty": false,
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Capture a calibrated BIM or glTF camera dataset from JSON",
+      "name": "--sensor-camera",
+      "type": "path"
+    },
+    {
+      "aliases": [],
+      "arity": 0,
+      "defaultOwner": "AppConfig",
+      "help": "Run sensor capture or glTF label export without a window or swapchain",
+      "name": "--sensor-headless",
+      "type": "flag"
+    },
+    {
+      "aliases": [],
+      "allowEmpty": false,
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Create a new output directory for the camera dataset",
+      "name": "--sensor-output",
+      "type": "path"
+    },
+    {
+      "aliases": [],
+      "allowEmpty": false,
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Read the glTF sensor label sidecar",
+      "name": "--sensor-gltf-labels",
+      "type": "path"
+    },
+    {
+      "aliases": [],
+      "allowEmpty": false,
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Apply fixed REP-103 world pose offsets to a glTF sensor scene",
+      "name": "--sensor-gltf-object-pose",
+      "type": "path"
+    },
+    {
+      "aliases": [],
+      "arity": 0,
+      "defaultOwner": "AppConfig",
+      "help": "Add REP-103 world shading normals to glTF sensor frames",
+      "name": "--sensor-normals",
+      "type": "flag"
+    },
+    {
+      "aliases": [],
+      "allowEmpty": false,
+      "arity": 1,
+      "defaultOwner": "AppConfig",
+      "help": "Write an editable label sidecar for the active glTF scene",
+      "name": "--write-sensor-gltf-labels",
+      "type": "path"
+    },
+    {
+      "aliases": [],
+      "arity": 0,
+      "defaultOwner": "AppConfig",
+      "help": "Enable Vulkan validation",
+      "name": "--validation",
+      "type": "flag"
+    },
+    {
+      "aliases": [],
+      "arity": 0,
+      "defaultOwner": "AppConfig",
+      "help": "Disable Vulkan validation",
+      "name": "--no-validation",
+      "type": "flag"
+    },
+    {
+      "aliases": [],
+      "arity": 0,
+      "defaultOwner": "AppConfig",
+      "help": "Hide the window",
+      "name": "--hidden",
+      "type": "flag"
+    },
+    {
+      "aliases": [],
+      "arity": 0,
+      "defaultOwner": "AppConfig",
+      "help": "Disable GUI",
+      "name": "--no-ui",
+      "type": "flag"
+    },
+    {
+      "aliases": [],
+      "arity": 0,
+      "defaultOwner": "AppConfig",
+      "help": "Remove the window frame and title bar",
+      "name": "--borderless",
+      "type": "flag"
+    }
+  ],
+  "schema": "container.renderer-launch-options",
+  "version": 1
+}

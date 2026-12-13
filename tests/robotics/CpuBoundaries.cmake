@@ -29,6 +29,7 @@ function(check_cpu_headers module)
     target_link_libraries(cpu_header_consumer PRIVATE ${target} VulkanSceneRenderer_${module})
 endfunction()
 
+check_cpu_headers(launch launch/LaunchRequest)
 check_cpu_headers(fingerprint utility/ContentFingerprint utility/DerivedAssetCache utility/PersistentPipelineCache)
 check_cpu_headers(review_project utility/ReviewProject utility/ReviewProjectRecovery
     utility/BimConstructionSchedule utility/InspectionCharacteristics)

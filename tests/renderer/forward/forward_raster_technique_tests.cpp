@@ -553,6 +553,7 @@ TEST(ForwardRasterTechniqueTests,
 
 TEST(ForwardRasterTechniqueTests,
      IfcPathsStayOnForwardBimPathWithPreparedSidecarFallback) {
+  const std::string launch = readRepoTextFile("src/launch/LaunchRequest.cpp");
   const std::string mainSource = readRepoTextFile("main.cpp");
   const std::string bimManager =
       readRepoTextFile("src/renderer/bim/BimManager.cpp");
@@ -562,14 +563,19 @@ TEST(ForwardRasterTechniqueTests,
       readRepoTextFile("src/renderer/forward/"
                        "ForwardRasterLightingPassRecorder.cpp");
 
-  EXPECT_TRUE(contains(mainSource, "extension == \".ifc\""));
-  EXPECT_TRUE(contains(mainSource, "config.bimModelPath = config.modelPath"));
-  EXPECT_TRUE(contains(mainSource, "config.modelPath.clear()"));
+  EXPECT_TRUE(contains(launch, "ext == \".ifc\""));
+  EXPECT_TRUE(contains(launch, "ext == \".ifcx\""));
+  EXPECT_TRUE(contains(launch, "auxiliaryModel(sources.primary)"));
+  EXPECT_TRUE(contains(launch, "sources.auxiliary.swap(sources.primary)"));
+  EXPECT_TRUE(contains(mainSource, "container::launch::resolveSources("));
+  EXPECT_TRUE(contains(mainSource, "config.bimModelPath = sources.auxiliary"));
 
   EXPECT_TRUE(contains(bimManager, "loadIfcWithPreparedSidecarFallback"));
   EXPECT_TRUE(contains(bimManager, "preparedIfcSidecarPath"));
   EXPECT_TRUE(contains(bimManager, "replace_extension(\".ifcx\")"));
-  EXPECT_TRUE(contains(bimManager, "container::geometry::ifcx::LoadFromFile"));
+  EXPECT_TRUE(contains(bimManager, "loadIfcx(*sidecar, importScale, sceneManager)"));
+  EXPECT_TRUE(contains(bimManager, "loadIfcxWithSourceFingerprints(path, importScale, fingerprints)"));
+  EXPECT_TRUE(contains(bimManager, "geometry::ifcx::LoadFromSnapshot("));
 
   EXPECT_TRUE(contains(forwardSource, "recordForwardRasterBimDepthPrepass"));
   EXPECT_TRUE(contains(forwardLighting,

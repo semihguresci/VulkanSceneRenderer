@@ -453,9 +453,11 @@ vertical offset from the target, in scene units with +Y up.
 ```
 
 Run the queue with Python 3.10 or newer from the repository root or the
-extracted Windows package. Keep `tools/vulkan_diagnostics.py` beside
-`tools/render_queue.py` if you move the scripts. Rendering needs a desktop
-session and Vulkan.
+extracted Windows package. If you move `tools/render_queue.py`, keep
+`vulkan_diagnostics.py` and `renderer_launch_options.json` from the same
+release beside it. The queue checks its launch arguments against this local
+description before starting the renderer. Rendering needs a desktop session
+and Vulkan.
 
 ```powershell
 python tools/render_queue.py validate jobs.json

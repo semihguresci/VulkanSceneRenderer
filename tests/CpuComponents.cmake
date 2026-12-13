@@ -1,4 +1,12 @@
 # These tests run in both profiles. Desktop builds append native import fixtures.
+add_test(NAME renderer_launch_description COMMAND RendererLaunchOptions --check
+    "${CMAKE_SOURCE_DIR}/tools/renderer_launch_options.json")
+set_tests_properties(renderer_launch_description PROPERTIES LABELS "cpu;cli")
+add_custom_test(launch_request_tests
+    ${CMAKE_SOURCE_DIR}/tests/launch/launch_request_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_launch nlohmann_json::nlohmann_json)
+set_tests_properties(launch_request_tests PROPERTIES LABELS "cpu;cli")
+
 add_executable(container_version_consumer tests/core/version_consumer.cpp)
 target_include_directories(container_version_consumer PRIVATE "${CMAKE_SOURCE_DIR}/include")
 target_compile_features(container_version_consumer PRIVATE cxx_std_23)

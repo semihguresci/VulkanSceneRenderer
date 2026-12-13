@@ -34,6 +34,7 @@ if ($Profile -eq 'baseline') {
         throw 'Use the baseline profile with both optional video backends disabled.'
     }
     $googleTests = @(
+        'launch_request_tests', 'render_technique_registry_tests',
         'edit_history_tests', 'review_project_tests', 'review_project_recovery_tests',
         'scene_graph_edit_tests', 'scene_edit_history_tests', 'transform_gesture_lifecycle_tests',
         'gltf_scene_instancing_tests', 'gltf_scene_selection_tests', 'gltf_material_mapping_tests',
@@ -41,8 +42,9 @@ if ($Profile -eq 'baseline') {
         'gltf_texture_resource_references_tests', 'scene_provider_extraction_tests',
         'screenshot_capture_recorder_tests', 'resource_pipeline_registry_tests'
     )
-    $targets = @('VulkanSceneRenderer', 'ContainerCapture', 'container_version_consumer') + $googleTests
-    $tests = $googleTests + @('container_version_consumer', 'sensor_capture_recipe_tests',
+    $targets = @('VulkanSceneRenderer', 'RendererLaunchOptions', 'ContainerCapture', 'container_version_consumer') + $googleTests
+    $tests = $googleTests + @('renderer_launch_description', 'renderer_launch_cli_tests',
+        'renderer_lighting_cli_tests', 'render_queue_tests', 'container_version_consumer', 'sensor_capture_recipe_tests',
         'sensor_capture_batch_tests', 'installed_capture_api_cpu_regression', 'vulkan_diagnostics_tests')
 } else {
     if ($options.ENABLE_VIDEO_DECODER -ne 'ON' -or -not $VideoFixtures -or

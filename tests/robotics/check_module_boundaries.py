@@ -22,7 +22,7 @@ CORE = {
     "robotics_collision_geometry": {"robotics_scene"},
     "robotics_usd": {"robotics_scene", "robotics_collision_geometry", "fingerprint"},
 }
-FOUNDATION = {"fingerprint": set(), "review_project": {"fingerprint"}}
+FOUNDATION = {"fingerprint": set(), "review_project": {"fingerprint"}, "launch": set()}
 PHYSICS = {
     "physics_world": set(),
     "robotics_collision": {"physics_world", "robotics_collision_geometry", "robotics_scene"},
