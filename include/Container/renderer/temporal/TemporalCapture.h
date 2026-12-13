@@ -14,6 +14,7 @@
 #include "Container/utility/GltfMaterialEditRequest.h"
 #include "Container/utility/GltfMaterialBindingRequest.h"
 #include "Container/utility/ResourceCatalogControls.h"
+#include "Container/utility/ReviewProject.h"
 #include "Container/geometry/GltfCameraAuthoring.h"
 #include "Container/renderer/lighting/DdgiSettings.h"
 #include "Container/renderer/lighting/LightEditTypes.h"
@@ -28,6 +29,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <initializer_list>
 #include <limits>
 #include <optional>
@@ -171,6 +173,19 @@ struct CaptureViewportPointer {
   enum class Action { Select, Hover };
   Action action{};
   glm::uvec2 pixel{};
+};
+// Project I/O uses the explicit --save-review-project destination. Authored
+// actions address the editor's selected persistent object, never a draw index.
+struct CaptureReviewObject {
+  enum class Action { CreateNote, EditNote, Update, Attach, Rebind, Detach, Duplicate,
+                      Delete, Undo, Redo, AddRecording, SaveProject };
+  Action action{};
+  bool viaControls{};
+  std::string name, text;
+  std::filesystem::path path;
+  std::optional<uint64_t> expectedRevision, expectedId;
+  std::optional<std::array<double, 16>> localTransform;
+  std::optional<uint64_t> parent; // Explicit zero removes the parent.
 };
 enum class CaptureSwapchainFormat { Bgra8Srgb, Rgba8Srgb, Bgra8Unorm, Rgba8Unorm };
 
@@ -317,6 +332,7 @@ struct CaptureEvent {
   std::optional<CaptureSwapchainFormat> swapchainFormat;
   std::optional<glm::uvec2> depthProbe;
   std::optional<CaptureViewportPointer> viewportPointer;
+  std::optional<CaptureReviewObject> reviewObject;
   std::string technique{}, reload{}, guiReload{}, guiSampleModel{};
   std::string environment{};
   bool environmentAsync{};
@@ -443,6 +459,10 @@ public:
       event.skip = value.value("skip", false);
       event.acquireOutOfDate = value.value("acquireOutOfDate", false);
       event.presentSuboptimal = value.value("presentSuboptimal", false);
+      if (value.contains("reviewObject")) {
+        nodeFields(value, {"frame", "reviewObject"}, "review object event");
+        event.reviewObject = reviewObjectRequest(value.at("reviewObject"));
+      }
       if (value.contains("merge"))
         event.merge = mergeRequest(value.at("merge"));
       if (value.contains("nodeAuthoring"))
@@ -1195,6 +1215,93 @@ private:
       if (action == "apply") request.action = Action::Apply;
       else if (action == "discard") request.action = Action::Discard;
       else throw std::invalid_argument("Unknown capture ddgiRoomPlan action");
+    }
+    return request;
+  }
+
+  static CaptureReviewObject reviewObjectRequest(const nlohmann::json& value) {
+    using Action = CaptureReviewObject::Action;
+    nodeFields(value, {"action", "name", "text", "viaControls", "expectedId", "expectedRevision",
+                       "localTransform", "parent", "path"}, "reviewObject");
+    const auto string = [&](const char* key) -> const std::string& {
+      if (!value.contains(key) || !value.at(key).is_string())
+        throw std::invalid_argument(std::string("Capture reviewObject requires a string for ") + key);
+      const auto& result = value.at(key).get_ref<const std::string&>();
+      if (result.find('\0') != std::string::npos)
+        throw std::invalid_argument("Capture reviewObject strings cannot contain NUL");
+      return result;
+    };
+    const auto& action = string("action");
+    CaptureReviewObject request;
+    if (action == "addRecording") {
+      nodeFields(value, {"action", "path"}, "review recording");
+      request.action = Action::AddRecording;
+      request.path = std::filesystem::u8path(string("path"));
+      if (request.path.empty()) throw std::invalid_argument("Capture addRecording requires a path");
+      return request;
+    }
+    if (action == "saveProject") {
+      nodeFields(value, {"action"}, "review project save");
+      request.action = Action::SaveProject;
+      return request;
+    }
+    const auto integer = [&](const char* key, bool allowZero = false) {
+      const auto& number = value.at(key);
+      if (!number.is_number_integer() || (!number.is_number_unsigned() && number.get<int64_t>() < 0) ||
+          (!allowZero && number.get<uint64_t>() == 0))
+        throw std::invalid_argument(std::string("Invalid capture reviewObject identity for ") + key);
+      return number.get<uint64_t>();
+    };
+    if (value.contains("viaControls")) {
+      if (!value.at("viaControls").is_boolean())
+        throw std::invalid_argument("Capture reviewObject viaControls must be boolean");
+      request.viaControls = value.at("viaControls").get<bool>();
+    }
+    if (value.contains("expectedRevision")) request.expectedRevision = integer("expectedRevision");
+    if (value.contains("expectedId")) request.expectedId = integer("expectedId");
+    if (action == "createNote" || action == "editNote") {
+      nodeFields(value, {"action", "viaControls", "expectedRevision", "expectedId", "name", "text"}, "review note");
+      request.action = action == "createNote" ? Action::CreateNote : Action::EditNote;
+      if (request.action == Action::CreateNote) {
+        request.name = string("name");
+        if (request.expectedId || request.name.empty() || request.name.size() > 512)
+          throw std::invalid_argument("Capture createNote requires a name and no target ID");
+      } else if (value.contains("name")) {
+        throw std::invalid_argument("Capture editNote only changes note text");
+      }
+      request.text = string("text");
+      if (request.text.size() > util::kMaxReviewSceneTextBytes)
+        throw std::invalid_argument("Capture note text exceeds the project limit");
+    } else if (action == "update") {
+      nodeFields(value, {"action", "viaControls", "expectedRevision", "expectedId", "localTransform", "parent"},
+                 "review object placement");
+      request.action = Action::Update;
+      if (value.contains("parent")) request.parent = integer("parent", true);
+      if (value.contains("localTransform")) {
+        const auto& matrix = value.at("localTransform");
+        if (!matrix.is_array() || matrix.size() != 16)
+          throw std::invalid_argument("Capture reviewObject localTransform requires 16 column-major numbers");
+        auto& transform = request.localTransform.emplace();
+        for (size_t i = 0; i < transform.size(); ++i) {
+          if (!matrix[i].is_number() || !std::isfinite(matrix[i].get<double>()))
+            throw std::invalid_argument("Capture reviewObject localTransform requires finite numbers");
+          transform[i] = matrix[i].get<double>();
+        }
+      }
+      if (!request.localTransform && !request.parent)
+        throw std::invalid_argument("Capture reviewObject update requires a transform or parent");
+    } else {
+      nodeFields(value, {"action", "viaControls", "expectedRevision", "expectedId"}, "review object action");
+      if (action == "attach") request.action = Action::Attach;
+      else if (action == "rebind") request.action = Action::Rebind;
+      else if (action == "detach") request.action = Action::Detach;
+      else if (action == "duplicate") request.action = Action::Duplicate;
+      else if (action == "delete") request.action = Action::Delete;
+      else if (action == "undo") request.action = Action::Undo;
+      else if (action == "redo") request.action = Action::Redo;
+      else throw std::invalid_argument("Unknown capture reviewObject action");
+      if (request.expectedId && (request.action == Action::Undo || request.action == Action::Redo))
+        throw std::invalid_argument("Review history actions cannot target an object ID");
     }
     return request;
   }

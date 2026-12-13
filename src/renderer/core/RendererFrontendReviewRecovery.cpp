@@ -6,11 +6,13 @@
 #include "Container/utility/ReviewProjectRecovery.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <format>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace container::renderer {
 namespace {
@@ -77,6 +79,22 @@ bool SamePath(const fs::path& a, const fs::path& b) {
 bool HasUntitledReviewContent(const util::ReviewProject& project) {
   return !project.sceneObjects.nodes.empty() || !project.measurements.empty() || !project.inspectionChecks.empty() ||
       (project.cameraLayout && (!project.cameraLayout->tiles.empty() || project.cameraLayout->sessionAsset));
+}
+
+// Like ReviewObjectSession, compare the authored occurrence and local transform.
+// Resolving an attachment against a moved native model updates its fallback
+// automatically. Keep the actual fallback in every recoverable checkpoint.
+util::ContentFingerprint RecoverySignature(util::ReviewProject& snapshot) {
+  const auto identity = util::ReviewSceneAttachment{}.fallbackWorld;
+  std::vector<std::pair<util::ReviewSceneAttachment*, std::array<double, 16>>> observed;
+  for (auto& node : snapshot.sceneObjects.nodes) {
+    if (!node.attachment) continue;
+    observed.emplace_back(&*node.attachment, node.attachment->fallbackWorld);
+    node.attachment->fallbackWorld = identity;
+  }
+  auto signature = util::FingerprintReviewProject(snapshot);
+  for (auto& [attachment, world] : observed) attachment->fallbackWorld = world;
+  return signature;
 }
 
 } // namespace
@@ -214,8 +232,10 @@ void RendererFrontend::beginReviewRecoveryContext(const util::ReviewProjectRecov
     return;
   }
   try {
-    if (reviewProject_ || reviewInspection_ || !activePrimaryModelPath_.empty() || !activeAuxiliaryModelPath_.empty())
-      state.baseline = util::FingerprintReviewProject(captureReviewProjectRecoverySnapshot());
+    if (reviewProject_ || reviewInspection_ || !activePrimaryModelPath_.empty() || !activeAuxiliaryModelPath_.empty()) {
+      auto snapshot = captureReviewProjectRecoverySnapshot();
+      state.baseline = RecoverySignature(snapshot);
+    }
   } catch (const std::exception& error) {
     state.checkpointDiagnostic = "Review checkpoint unavailable. " + std::string(error.what());
   }
@@ -255,7 +275,7 @@ void RendererFrontend::onReviewProjectManuallySaved(const util::ReviewProjectRec
     // Recovery snapshots omit the live playback cursors used by manual Save.
     captureReviewSceneObjects(recoveryBaseline, false);
     captureReviewCameraLayout(recoveryBaseline, false);
-    state.baseline = util::FingerprintReviewProject(recoveryBaseline);
+    state.baseline = RecoverySignature(recoveryBaseline);
   } catch (const std::exception& error) {
     state.checkpointDiagnostic = "Project saved. The recovery baseline is unavailable. " + std::string(error.what());
   }
@@ -283,9 +303,9 @@ void RendererFrontend::updateReviewRecovery(bool force) {
     const bool due = force || !state.lastCheckpoint || now - state.writtenAt >= kCheckpointInterval;
     state.checkpoint = std::async(std::launch::async,
         [writer = state.writer, base = state.base, baseline = state.baseline, stored = state.storedSignature,
-         recovered = state.recovered, due, hasContent, untitledContent, project = std::move(snapshot)] {
+         recovered = state.recovered, due, hasContent, untitledContent, project = std::move(snapshot)]() mutable {
           CheckpointResult result;
-          result.signature = util::FingerprintReviewProject(project);
+          result.signature = RecoverySignature(project);
           result.dirty = recovered || (hasContent && (baseline ? *baseline != result.signature : untitledContent));
           try {
             if (result.dirty && due && stored != result.signature)
@@ -306,7 +326,14 @@ void RendererFrontend::updateReviewRecovery(bool force) {
 }
 
 void RendererFrontend::processReviewRecoveryUi() {
-  if (!reviewRecovery_ || !subs_.guiManager) return;
+  if (!subs_.guiManager) return;
+  ui::ReviewRecoveryUiState display;
+  display.nativeSceneDirty = nativeSceneDirty();
+  display.dirty = reviewObjectsDirty();
+  if (!reviewRecovery_) {
+    subs_.guiManager->setReviewRecoveryUiState(std::move(display));
+    return;
+  }
   auto& state = *reviewRecovery_;
   auto& gui = *subs_.guiManager;
   try {
@@ -358,10 +385,9 @@ void RendererFrontend::processReviewRecoveryUi() {
   }
 
   updateReviewRecovery();
-  ui::ReviewRecoveryUiState display;
   display.busy = state.discovery.valid() || state.inspection.valid() || modelLoadPending();
   display.offerOnStartup = state.offerOnStartup;
-  display.dirty = state.dirty;
+  display.dirty = display.dirty || state.dirty;
   display.recovered = state.recovered;
   display.diagnostic = state.browserDiagnostic.empty() ? state.checkpointDiagnostic : state.browserDiagnostic;
   display.inspection = state.displayedInspection;
@@ -387,6 +413,7 @@ void RendererFrontend::finishReviewRecovery(bool clean) noexcept {
 }
 
 void RendererFrontend::appendReviewRecoveryTelemetry(nlohmann::json& output) const {
+  output["nativeSceneDirty"] = nativeSceneDirty();
   if (!reviewRecovery_) return;
   const auto& state = *reviewRecovery_;
   auto& json = output["reviewRecovery"];

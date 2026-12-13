@@ -242,10 +242,39 @@ void ReviewSceneObjectControls::setVisible(bool visible) noexcept {
   requestFocus_ = visible;
 }
 
+void ReviewSceneObjectControls::setHistoryState(bool canUndo, bool canRedo,
+                                                std::optional<std::uint64_t> revision) noexcept {
+  history_ = {canUndo, canRedo};
+  revision_ = revision;
+}
+
+bool ReviewSceneObjectControls::hasDraftEdits() const {
+  return committed_ && (draft_ != *committed_ || rotation_ != std::array<double, 3>{} ||
+                        scale_ != std::array{1.0, 1.0, 1.0});
+}
+
+EditorHistoryAvailability ReviewSceneObjectControls::historyAvailability() const {
+  if (hasDraftEdits() || !requests_.empty()) return {};
+  return history_;
+}
+
+void ReviewSceneObjectControls::cancelDraft() noexcept {
+  committed_.reset();
+  draftRevision_.reset();
+}
+
+void ReviewSceneObjectControls::submitRequest(ReviewSceneObjectRequest request) {
+  if (!request.expectedRevision) {
+    const bool usesDraft = committed_ && request.node.id == committed_->id;
+    request.expectedRevision = usesDraft ? draftRevision_ : revision_;
+  }
+  requests_.push_back(std::move(request));
+}
+
 void ReviewSceneObjectControls::select(std::optional<std::uint64_t> id) {
   if (selected_ == id) return;
   selected_ = id;
-  committed_.reset();
+  cancelDraft();
   relinkAsset_.clear();
   relinkPath_.clear();
   inspectedRelinkPath_.clear();
@@ -267,7 +296,7 @@ void ReviewSceneObjectControls::drawCreateMenu() {
       newAssetId_.reset();
       newAssetPath_.clear();
     } else {
-      requests_.push_back({.action = Action::Create, .node = defaultNode(kind)});
+      submitRequest({.action = Action::Create, .node = defaultNode(kind)});
     }
   }
   ImGui::EndMenu();
@@ -319,7 +348,7 @@ void ReviewSceneObjectControls::drawAssetCreation(const util::ReviewSceneObjects
       } else {
         path = sourcePath(newAssetPath_, kind);
       }
-      requests_.push_back({.action = Action::Create, .node = std::move(node), .assetPath = std::move(path)});
+      submitRequest({.action = Action::Create, .node = std::move(node), .assetPath = std::move(path)});
       newAssetKind_.reset();
       pathError_.clear();
     }
@@ -357,6 +386,7 @@ void ReviewSceneObjectControls::drawObjectList(const util::ReviewSceneObjects& o
 
 void ReviewSceneObjectControls::resetDraft(const Node& node) {
   committed_ = node;
+  draftRevision_ = revision_;
   draft_ = node;
   rotation_ = {};
   scale_ = {1.0, 1.0, 1.0};
@@ -431,18 +461,18 @@ void ReviewSceneObjectControls::drawAttachment(const Node& node, const ReviewSce
     ImGui::TextDisabled("Select a mesh or BIM occurrence in the viewport.");
   if (dirty) ImGui::TextDisabled("Apply or reset object edits to change the attachment.");
 
-  ImGui::BeginDisabled(dirty || !context || !context->canAttach);
+  ImGui::BeginDisabled(dirty || !context || !context->occurrence);
   if (attached) {
-    if (ImGui::Button("Rebind to selected occurrence"))
-      requests_.push_back({.action = Action::RebindToOccurrence, .node = node});
-  } else if (ImGui::Button("Attach to selected occurrence")) {
-    requests_.push_back({.action = Action::AttachToOccurrence, .node = node});
+    if (ImGui::Button("Rebind to selected occurrence") && context)
+      submitRequest({.action = Action::RebindToOccurrence, .node = node, .occurrence = context->occurrence});
+  } else if (ImGui::Button("Attach to selected occurrence") && context) {
+    submitRequest({.action = Action::AttachToOccurrence, .node = node, .occurrence = context->occurrence});
   }
   ImGui::EndDisabled();
   if (attached) {
     ImGui::BeginDisabled(dirty);
     if (ImGui::Button("Detach from occurrence"))
-      requests_.push_back({.action = Action::DetachFromOccurrence, .node = node});
+      submitRequest({.action = Action::DetachFromOccurrence, .node = node});
     ImGui::EndDisabled();
   }
 }
@@ -489,7 +519,7 @@ void ReviewSceneObjectControls::drawAssetRelink(const Node& node, const Asset& a
     ImGui::EndDisabled();
     if (!dirty && !inspecting && !relinkPath_.empty() && (inspect || enter)) {
       const auto path = util::pathFromUtf8(relinkPath_);
-      requests_.push_back({.action = Action::InspectAssetReplacement, .node = node, .assetPath = path});
+      submitRequest({.action = Action::InspectAssetReplacement, .node = node, .assetPath = path});
       inspectedRelinkPath_ = relinkPath_;
       relinkPathError_.clear();
       priorRelinkToken_ = candidate ? candidate->token : 0;
@@ -512,7 +542,7 @@ void ReviewSceneObjectControls::drawAssetRelink(const Node& node, const Asset& a
   ImGui::BeginDisabled(dirty || candidate->token == 0);
   if (ImGui::Button(matching ? "Relink matching asset" : "Use as new revision")) {
     const auto action = matching ? Action::RelinkMatchingAsset : Action::UseAssetRevision;
-    requests_.push_back({.action = action, .node = node, .candidateToken = candidate->token});
+    submitRequest({.action = action, .node = node, .candidateToken = candidate->token});
     inspectedRelinkPath_.clear();
   }
   ImGui::EndDisabled();
@@ -530,7 +560,7 @@ void ReviewSceneObjectControls::drawVideoControls(const Node& node, const Review
     ImGui::TextWrapped("Presented frame %lld ns", static_cast<long long>(*context->videoPresentedNs));
   ImGui::BeginDisabled(dirty || !context || !context->canPlayVideo);
   if (ImGui::Button(context && context->videoPlaying ? "Pause video###AuthoredVideoPlay" : "Play video###AuthoredVideoPlay"))
-    requests_.push_back({.action = Action::ToggleVideoPlayback, .node = node});
+    submitRequest({.action = Action::ToggleVideoPlayback, .node = node});
   ImGui::EndDisabled();
 
   if (!videoSeekDraft_) videoSeekDraft_ = std::to_string(configuration.positionNs);
@@ -545,7 +575,7 @@ void ReviewSceneObjectControls::drawVideoControls(const Node& node, const Review
   const bool valid = parsed.ec == std::errc{} && parsed.ptr == input.data() + input.size();
   ImGui::BeginDisabled(!valid);
   if ((ImGui::Button("Seek video") || enter) && valid && !dirty && context && context->canSeekVideo)
-    requests_.push_back({.action = Action::SeekVideoPanel, .node = node, .videoPositionNs = timeNs});
+    submitRequest({.action = Action::SeekVideoPanel, .node = node, .videoPositionNs = timeNs});
   ImGui::EndDisabled();
   ImGui::EndDisabled();
   if (!valid && !input.empty()) ImGui::TextDisabled("Enter signed nanoseconds.");
@@ -567,7 +597,10 @@ void ReviewSceneObjectControls::drawInspector(const util::ReviewSceneObjects& ob
   }
   if (committed_ && committed_->video && node->video && committed_->video->positionNs != node->video->positionNs)
     videoSeekDraft_.reset();
-  if (committed_ != *node) resetDraft(*node);
+  // Keep a rejected edit visible. Only an unedited draft may adopt a newer
+  // document revision without the user explicitly resetting it.
+  if (!hasDraftEdits() && (committed_ != *node || draftRevision_ != revision_)) resetDraft(*node);
+  const bool stale = draftRevision_ != revision_ || committed_ != *node;
   const auto id = std::to_string(node->id);
   ImGui::PushID(id.c_str());
   ImGui::SeparatorText("Object properties");
@@ -622,41 +655,43 @@ void ReviewSceneObjectControls::drawInspector(const util::ReviewSceneObjects& ob
   }
 
   const auto hasAdjustment = rotation_ != std::array<double, 3>{} || scale_ != std::array{1.0, 1.0, 1.0};
-  const bool dirty = draft_ != *committed_ || hasAdjustment;
+  const bool dirty = hasDraftEdits();
   const auto* error = dirty ? invalidEdit(draft_, rotation_, scale_) : nullptr;
+  if (stale) ImGui::TextWrapped("The object document changed. Reset edits to reload this object.");
   if (error) ImGui::TextWrapped("%s", error);
-  ImGui::BeginDisabled(!dirty || error != nullptr);
+  ImGui::BeginDisabled(!dirty || stale || error != nullptr);
   if (ImGui::Button("Apply object edits")) {
     auto candidate = draft_;
     if (hasAdjustment) candidate.localTransform = adjustedTransform(candidate.localTransform, rotation_, scale_);
-    requests_.push_back({.action = Action::Update, .node = std::move(candidate)});
+    submitRequest({.action = Action::Update, .node = std::move(candidate)});
   }
   ImGui::EndDisabled();
   ImGui::SameLine();
-  ImGui::BeginDisabled(!dirty);
+  ImGui::BeginDisabled(!dirty && !stale);
   if (ImGui::Button("Reset edits")) resetDraft(*node);
   ImGui::EndDisabled();
-  ImGui::BeginDisabled(dirty);
-  if (ImGui::Button("Duplicate object")) requests_.push_back({.action = Action::Duplicate, .node = *node});
+  ImGui::BeginDisabled(dirty || stale);
+  if (ImGui::Button("Duplicate object")) submitRequest({.action = Action::Duplicate, .node = *node});
   ImGui::SameLine();
-  if (ImGui::Button("Delete object")) requests_.push_back({.action = Action::Delete, .node = *node});
+  if (ImGui::Button("Delete object")) submitRequest({.action = Action::Delete, .node = *node});
   ImGui::EndDisabled();
   const auto* currentContext = context.nodeId == node->id ? &context : nullptr;
-  if (node->video) drawVideoControls(*node, currentContext, dirty);
+  if (node->video) drawVideoControls(*node, currentContext, dirty || stale);
   if (node->kind != Kind::Model) {
     ImGui::TextWrapped("Review overlay • visible in editor captures that include UI.");
     ImGui::TextWrapped("Calibrated datasets capture scene geometry and exclude review overlay pixels and labels.");
-    drawAttachment(*node, currentContext, dirty);
+    drawAttachment(*node, currentContext, dirty || stale);
   }
   if (node->asset) {
     const auto asset = std::ranges::find(objects.assets, *node->asset, &Asset::id);
-    if (asset != objects.assets.end()) drawAssetRelink(*node, *asset, currentContext, dirty);
+    if (asset != objects.assets.end()) drawAssetRelink(*node, *asset, currentContext, dirty || stale);
   }
   ImGui::PopID();
 }
 
 void ReviewSceneObjectControls::draw(const util::ReviewSceneObjects& objects, std::string_view status,
                                      bool canUndo, bool canRedo, const ReviewSceneObjectContext& context) {
+  setHistoryState(canUndo, canRedo, context.revision);
   if (!open_) return;
   if (const auto* settings = ImGui::FindWindowSettingsByID(ImHashStr("Scene Controls"));
       settings && settings->DockId && ImGui::DockBuilderGetNode(settings->DockId))
@@ -665,13 +700,16 @@ void ReviewSceneObjectControls::draw(const util::ReviewSceneObjects& objects, st
   ImGui::SetNextWindowSize({440.0f * dpi, 650.0f * dpi}, ImGuiCond_FirstUseEver);
   if (std::exchange(requestFocus_, false)) ImGui::SetNextWindowFocus();
   if (ImGui::Begin(kReviewSceneObjectWindow, &open_)) {
-    ImGui::BeginDisabled(!canUndo);
-    if (ImGui::Button("Undo object edit")) requests_.push_back({.action = Action::Undo});
+    const auto history = historyAvailability();
+    ImGui::BeginDisabled(!history.canUndo);
+    if (ImGui::Button("Undo object edit")) submitRequest({.action = Action::Undo});
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::BeginDisabled(!canRedo);
-    if (ImGui::Button("Redo object edit")) requests_.push_back({.action = Action::Redo});
+    ImGui::BeginDisabled(!history.canRedo);
+    if (ImGui::Button("Redo object edit")) submitRequest({.action = Action::Redo});
     ImGui::EndDisabled();
+    if (hasDraftEdits())
+      ImGui::TextDisabled("Apply or reset edits before undoing. Changing selection discards the draft.");
     if (!status.empty()) ImGui::TextWrapped("%.*s", static_cast<int>(status.size()), status.data());
     drawAssetCreation(objects);
     drawObjectList(objects);

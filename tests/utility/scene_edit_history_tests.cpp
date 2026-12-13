@@ -734,10 +734,39 @@ TEST(SceneEditHistory, SceneReplacementClearsHistoryBeforeQueriesOrPlayback) {
   EXPECT_FALSE(history.redo());
   EXPECT_EQ(graph.getNode(0)->localTransform, sheared());
   ASSERT_TRUE(history.setVisible(0, false));
+  ASSERT_TRUE(history.dirty());
   graph = SceneGraph{};
+  EXPECT_FALSE(history.dirty());
   EXPECT_TRUE(history.sync());
   EXPECT_FALSE(history.sync());
   EXPECT_EQ(history.size(), 0u);
+}
+
+TEST(SceneEditHistory, SwitchingViewsDiscardsCommandsWhileRetainingUnsavedNativeEdits) {
+  SceneGraph graph;
+  const auto node = graph.createNode(sheared(), 0);
+  History history(graph);
+  ASSERT_TRUE(history.setTransform(node, translated(2), 42));
+  history.markSaved();
+  EXPECT_FALSE(history.transformGestureActive());
+  EXPECT_FALSE(history.dirty());
+  ASSERT_TRUE(history.undo());
+  EXPECT_TRUE(history.dirty());
+  ASSERT_TRUE(history.redo());
+  EXPECT_FALSE(history.dirty());
+
+  history.discardHistory();
+  EXPECT_FALSE(history.dirty());
+  ASSERT_TRUE(history.setVisible(node, false));
+  history.discardHistory();
+  EXPECT_TRUE(history.dirty());
+  EXPECT_FALSE(history.canUndo());
+  EXPECT_FALSE(history.canRedo());
+  ASSERT_TRUE(history.setVisible(node, true));
+  ASSERT_TRUE(history.undo());
+  EXPECT_TRUE(history.dirty());
+  history.markSaved();
+  EXPECT_FALSE(history.dirty());
 }
 
 TEST(SceneEditHistory, MixedCommandsUndoAndRedoInOrder) {
@@ -797,20 +826,25 @@ TEST(SceneEditHistory, TransformPreviewsAndNoOpOrCancelledGesturesPreserveRedo) 
   History history(graph, {{}, {}, [&] { ++notifications; }}, 1);
   ASSERT_TRUE(history.setTransform(node, translated(1)));
   ASSERT_TRUE(history.undo());
+  ASSERT_FALSE(history.dirty());
 
   ASSERT_TRUE(history.setTransform(node, translated(2), 42));
+  EXPECT_TRUE(history.dirty());
   EXPECT_EQ(history.undoCount(), 0u);
   EXPECT_EQ(history.redoCount(), 1u);
   EXPECT_EQ(graph.getNode(node)->localTransform, translated(2));
   ASSERT_NE(history.transformGestureStart(node, 42), nullptr);
   EXPECT_EQ(*history.transformGestureStart(node, 42), sheared());
   ASSERT_TRUE(history.setTransform(node, sheared(), 42));
+  EXPECT_FALSE(history.dirty());
   history.finishGesture();
+  EXPECT_FALSE(history.dirty());
   EXPECT_EQ(history.redoCount(), 1u);
   EXPECT_EQ(notifications, 4);
 
   ASSERT_TRUE(history.setTransform(node, translated(3), 43));
   ASSERT_TRUE(history.cancelTransformGesture());
+  EXPECT_FALSE(history.dirty());
   EXPECT_EQ(graph.getNode(node)->localTransform, sheared());
   EXPECT_EQ(history.redoCount(), 1u);
   EXPECT_EQ(notifications, 6);

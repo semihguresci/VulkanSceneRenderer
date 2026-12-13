@@ -1,6 +1,7 @@
 #pragma once
 
-#include "Container/utility/ReviewProject.h"
+#include "Container/utility/EditorHistoryScope.h"
+#include "Container/utility/ReviewObjectSession.h"
 
 #include <array>
 #include <cstddef>
@@ -28,6 +29,8 @@ struct ReviewSceneObjectRequest {
   std::filesystem::path assetPath;
   std::uint64_t candidateToken{};
   std::int64_t videoPositionNs{};
+  std::optional<std::uint64_t> expectedRevision;
+  std::optional<util::ReviewObjectOccurrence> occurrence;
 };
 
 enum class ReviewSceneAttachmentState { Free, Resolved, Unresolved, Stale };
@@ -42,12 +45,13 @@ struct ReviewSceneAssetCandidate {
 struct ReviewSceneObjectContext {
   std::uint64_t nodeId{};
   ReviewSceneAttachmentState attachment{ReviewSceneAttachmentState::Free};
-  bool canAttach{};
+  std::optional<util::ReviewObjectOccurrence> occurrence;
   std::string selectionLabel, attachmentDetail, assetDetail;
   ReviewSceneAssetCandidate candidate;
   std::string videoStatus, videoDetail;
   std::optional<std::int64_t> videoPresentedNs;
   bool videoPlaying{}, canPlayVideo{}, canSeekVideo{};
+  std::optional<std::uint64_t> revision;
 };
 
 class ReviewSceneObjectControls {
@@ -55,7 +59,12 @@ public:
   void drawCreateMenu();
   void draw(const util::ReviewSceneObjects& objects, std::string_view status,
             bool canUndo = true, bool canRedo = true, const ReviewSceneObjectContext& context = {});
+  void submitRequest(ReviewSceneObjectRequest request);
   [[nodiscard]] std::vector<ReviewSceneObjectRequest> consumeRequests();
+  [[nodiscard]] bool hasDraftEdits() const;
+  void cancelDraft() noexcept;
+  void setHistoryState(bool canUndo, bool canRedo, std::optional<std::uint64_t> revision) noexcept;
+  [[nodiscard]] EditorHistoryAvailability historyAvailability() const;
   void select(std::optional<std::uint64_t> id);
   [[nodiscard]] std::optional<std::uint64_t> selectedNode() const noexcept { return selected_; }
   void setVisible(bool visible) noexcept;
@@ -74,6 +83,8 @@ private:
 
   std::vector<ReviewSceneObjectRequest> requests_;
   std::optional<std::uint64_t> selected_;
+  std::optional<std::uint64_t> revision_, draftRevision_;
+  EditorHistoryAvailability history_;
   std::optional<util::ReviewSceneNode> committed_;
   util::ReviewSceneNode draft_;
   std::array<double, 3> rotation_{}, scale_{1.0, 1.0, 1.0};

@@ -3,6 +3,7 @@
 #include <Container/robotics/SimClock.h>
 #include <Container/utility/ContentFingerprint.h>
 #include <Container/utility/ReviewProject.h>
+#include <Container/utility/ReviewObjectSession.h>
 #include <nlohmann/json.hpp>
 
 #include <chrono>
@@ -40,13 +41,23 @@ void reviewCamera() {
   project.selection = ReviewProjectSelection{.sourceKey = "inspection",
       .fingerprint = ReviewProjectSourceRevision(project.sources.front()), .gltfSourceNode = 0, .gltfScene = 0};
 
+  ReviewObjectSession objects;
+  const auto note = objects.apply({.operation = ReviewObjectOperation::Create,
+      .expectedRevision = objects.revision(),
+      .node = {.name = "Camera review", .kind = ReviewSceneNodeKind::Note, .text = "Check overhead clearance"}});
+  if (note.outcome != ReviewObjectOutcome::Applied || !objects.dirty())
+    throw std::runtime_error("The review note was not committed");
+  project.sceneObjects = objects.document();
   ContentFingerprint saved;
   SaveReviewProject(projectFile, project, &saved);
+  objects.markSaved();
   const auto report = ValidateReviewProjectFile(projectFile, true);
   if (!report.manifestValid() || report.checks.size() != 1 ||
       report.checks.front().status != ReviewProjectLocalStatus::Identical)
     throw std::runtime_error("The project or its native file failed validation");
   const auto loaded = LoadReviewProject(projectFile);
+  if (objects.dirty() || loaded.sceneObjects != objects.document())
+    throw std::runtime_error("The review note did not round-trip");
   if (loaded.sources.size() != 1 || loaded.selection != project.selection ||
       InspectReviewProjectSource(loaded.sources.front()).status != ReviewProjectSourceStatus::Identical)
     throw std::runtime_error("The saved camera selection or source revision changed");

@@ -81,6 +81,7 @@ struct GLFWwindow;
 namespace container::util::ids { struct BimIdsAnalysis; }
 
 namespace container::temporal {
+struct CaptureReviewObject;
 enum class CaptureFsrFailure : uint8_t;
 struct CaptureViewportPointer;
 struct CaptureSample;
@@ -689,6 +690,9 @@ private:
   std::shared_ptr<const container::temporal::CaptureBimAnnotations> captureBimAnnotations_;
   std::string captureSceneHistory_{};
   uint64_t gltfSceneGraphIdentity_{};
+  size_t savedGltfScene_{};
+  [[nodiscard]] bool nativeSceneDirty() const;
+  void markNativeSceneSaved();
   struct CaptureGltfSceneRequest {
     size_t index;
     bool expectRejection;
@@ -1509,6 +1513,10 @@ private:
   void retireReviewSceneObjectResources();
   void appendReviewSceneObjectTelemetry(nlohmann::json&) const;
   void restoreReviewSceneObjects(const util::ReviewSceneObjects&);
+  void markReviewObjectsSaved();
+  [[nodiscard]] bool reviewObjectsDirty() const;
+  void applyCaptureReviewObject(const temporal::CaptureReviewObject&);
+  void addCaptureReviewRecording(const std::filesystem::path& path);
   void captureReviewSceneObjects(util::ReviewProject&, bool samplePlayingPosition) const;
   void captureReviewCameraLayout(util::ReviewProject&, bool requireReady) const;
   void prepareReviewCameraWorkspaceSwitch();

@@ -16,7 +16,9 @@
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/Platform.h"
-#include "Container/utility/ReviewScenePlacement.h"
+#include "Container/utility/ReviewObjectPlacement.h"
+#include "Container/utility/ReviewObjectSession.h"
+#include "Container/renderer/temporal/TemporalCapture.h"
 #include "Container/utility/SceneManager.h"
 #include "Container/utility/SwapChainManager.h"
 #include "Container/utility/TextureImageData.h"
@@ -50,6 +52,14 @@ namespace {
 
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
+using util::review::elements;
+using util::review::matrix;
+using util::review::placements;
+using util::review::PlacementOutOfBounds;
+using util::review::Placements;
+using util::review::OccurrenceFrames;
+using Operation = util::ReviewObjectOperation;
+using Outcome = util::ReviewObjectOutcome;
 using Action = ui::ReviewSceneObjectAction;
 using Asset = util::ReviewSceneAsset;
 using AssetKind = util::ReviewSceneAssetKind;
@@ -62,8 +72,6 @@ using SourceStatus = util::ReviewProjectSourceStatus;
 using AttachmentState = ui::ReviewSceneAttachmentState;
 using CandidateState = ui::ReviewSceneAssetCandidateState;
 using PlaybackStatus = video::PlaybackStatus;
-constexpr std::size_t maxHistoryStates = 24;
-constexpr uint64_t maxHistoryBytes = 32ull * 1024 * 1024;
 constexpr uint64_t maxImageBytes = 32ull * 1024 * 1024;
 constexpr uint64_t maxResidentImageBytes = 64ull * 1024 * 1024;
 constexpr std::size_t maxActiveVideoPanels = 8;
@@ -73,16 +81,6 @@ bool recordingAsset(AssetKind kind) {
 }
 
 std::string videoSlotKey(Id id) { return "video/" + std::to_string(id); }
-
-glm::dmat4 matrix(const std::array<double, 16>& value) {
-  return glm::make_mat4(value.data());
-}
-
-std::array<double, 16> elements(const glm::dmat4& value) {
-  std::array<double, 16> result;
-  std::copy_n(glm::value_ptr(value), result.size(), result.begin());
-  return result;
-}
 
 template<class Optional>
 Json optionalValue(const Optional& value) {
@@ -113,78 +111,6 @@ const char* assetKindName(AssetKind kind) {
     case AssetKind::CameraSession: return "cameraSession";
   }
   return "";
-}
-
-struct Placement {
-  glm::dmat4 world{1.0};
-  bool visible{true};
-  bool operator==(const Placement&) const = default;
-};
-
-using Placements = std::map<Id, Placement>;
-using OccurrenceFrames = std::map<Id, glm::dmat4>;
-
-bool representablePlacement(const glm::dmat4& world) {
-  const auto values = elements(world);
-  return std::ranges::all_of(values, util::BoundedReviewSceneCoordinate);
-}
-
-struct PlacementOutOfBounds : std::invalid_argument {
-  explicit PlacementOutOfBounds(Id node)
-      : std::invalid_argument("The combined object placement exceeds the renderer coordinate range."), id(node) {}
-  Id id;
-};
-
-Placements placements(const Objects& document, const OccurrenceFrames& occurrences = {}) {
-  // The checked document is a DAG; resolve each ancestor once without a
-  // recursion-depth dependency on the contents of the project file.
-  std::map<Id, const Node*> byId;
-  for (const auto& node : document.nodes) byId.emplace(node.id, &node);
-  Placements result;
-  std::vector<const Node*> chain;
-  for (const auto& node : document.nodes) {
-    if (result.contains(node.id)) continue;
-    const Node* next = &node;
-    while (next && !result.contains(next->id)) {
-      chain.push_back(next);
-      next = next->parent ? byId.at(*next->parent) : nullptr;
-    }
-    Placement parent = next ? result.at(next->id) : Placement{};
-    while (!chain.empty()) {
-      const auto* child = chain.back();
-      chain.pop_back();
-      if (child->attachment) {
-        const auto frame = occurrences.find(child->id);
-        const auto world = frame == occurrences.end() ? matrix(child->attachment->fallbackWorld) :
-            frame->second * matrix(child->localTransform);
-        parent = {world, child->visible};
-      } else {
-        parent = {parent.world * matrix(child->localTransform), parent.visible && child->visible};
-      }
-      if (!representablePlacement(parent.world)) throw PlacementOutOfBounds(child->id);
-      result.emplace(child->id, parent);
-    }
-  }
-  return result;
-}
-
-std::uint64_t snapshotBytes(const Objects& document) {
-  std::uint64_t bytes{};
-  for (const auto& node : document.nodes) {
-    bytes += sizeof(node) + node.name.size() + node.text.size() + node.vertices.size() * sizeof(node.vertices[0]) +
-        (node.asset ? node.asset->size() : 0);
-    if (node.video) bytes += node.video->robotId.size() + node.video->cameraId.size();
-    if (node.attachment)
-      bytes += node.attachment->sourceKey.size() + node.attachment->occurrence.size() + node.attachment->revision.digest.size();
-  }
-  for (const auto& asset : document.assets) {
-    bytes += sizeof(asset) + asset.id.size() + asset.path.native().size() * sizeof(fs::path::value_type) +
-        asset.fingerprint.digest.size();
-    for (const auto& dependency : asset.dependencies)
-      bytes += sizeof(dependency) + dependency.path.native().size() * sizeof(fs::path::value_type) +
-          dependency.fingerprint.digest.size();
-  }
-  return bytes;
 }
 
 struct ImageAsset {
@@ -352,14 +278,6 @@ struct AttachmentResolution {
   std::optional<glm::dmat4> frame;
   std::string detail;
 };
-
-void removeUnusedAssets(Objects& document) {
-  std::set<std::string_view> used;
-  for (const auto& node : document.nodes) if (node.asset) used.insert(*node.asset);
-  std::erase_if(document.assets, [&](const Asset& asset) {
-    return !recordingAsset(asset.kind) && !used.contains(asset.id);
-  });
-}
 
 class Projector {
 public:
@@ -714,17 +632,14 @@ struct RendererFrontend::AuthoredScene {
     std::string detail;
     std::unique_ptr<ReviewMediaJob> media;
     bool confirming{};
+    Id expectedRevision{}, expectedNode{};
   };
-  struct UndoState {
-    Objects document;
-    std::optional<Id> selected;
-    std::uint64_t bytes{};
-  };
-
-  Objects document;
+  util::ReviewObjectSession session;
+  const Objects& document{session.document()};
+  std::optional<ui::ReviewSceneObjectRequest> directRequest;
+  std::string lastOutcome, lastRoute;
   std::map<Id, size_t> nodeIndices;
   Placements world;
-  std::deque<UndoState> undo, redo;
   std::deque<FrameSlots> slots;
   std::map<std::string, ImagePreview, std::less<>> images;
   std::map<Id, ReviewVideoPanel> videos;
@@ -737,39 +652,30 @@ struct RendererFrontend::AuthoredScene {
   std::map<Id, std::string> bimErrors;
   std::map<Id, std::string> displayed;
   std::string status;
-  Id maxId{};
   std::uint64_t graphIdentity{};
   std::uint64_t imageSerial{};
   std::uint64_t videoSerial{};
   std::uint64_t relinkSerial{};
   bool visualsDirty{true};
 
-  Id nextId() {
-    using namespace std::chrono;
-    const auto clock = duration_cast<microseconds>(system_clock::now().time_since_epoch()).count();
-    if (maxId == (std::numeric_limits<Id>::max)()) throw std::runtime_error("The object ID range is exhausted.");
-    maxId = std::max(maxId + 1, clock > 0 ? static_cast<Id>(clock) : Id{1});
-    return maxId;
-  }
-
-  void remember(std::deque<UndoState>& history, std::optional<Id> selection) const {
-    const auto bytes = snapshotBytes(document);
-    history.push_back({document, selection, bytes});
-    std::uint64_t total = bytes;
-    for (auto prev = std::next(history.rbegin()); prev != history.rend(); ++prev) total += prev->bytes;
-    while (history.size() > 1 && (history.size() > maxHistoryStates || total > maxHistoryBytes)) {
-      total -= history.front().bytes;
-      history.pop_front();
-    }
-  }
-
-  void install(Objects next, Placements poses) {
-    std::map<Id, size_t> indices;
-    for (size_t i = 0; i < next.nodes.size(); ++i) indices.emplace(next.nodes[i].id, i);
-    document = std::move(next);
-    nodeIndices = std::move(indices);
-    world = std::move(poses);
+  void refreshDocument() {
+    world = placements(document);
+    nodeIndices.clear();
+    for (size_t i = 0; i < document.nodes.size(); ++i) nodeIndices.emplace(document.nodes[i].id, i);
     visualsDirty = true;
+  }
+
+  bool apply(util::ReviewObjectCommand command, const std::optional<util::ReviewObjectOccurrence>& current = {}) {
+    const auto result = session.apply(std::move(command), current);
+    status = result.message;
+    switch (result.outcome) {
+      case Outcome::Applied: lastOutcome = "applied"; refreshDocument(); break;
+      case Outcome::Unchanged: lastOutcome = "unchanged"; break;
+      case Outcome::Canceled: lastOutcome = "canceled"; break;
+      case Outcome::Rejected: lastOutcome = "rejected"; return false;
+      case Outcome::Stale: lastOutcome = "stale"; return false;
+    }
+    return true;
   }
 
   [[nodiscard]] const Node* node(Id id) const {
@@ -865,7 +771,8 @@ struct RendererFrontend::AuthoredScene {
       active.insert(node.id);
       auto& panel = videos[node.id];
       if (panel.source != asset->source) {
-        if (const auto position = panel.positionForSave(*node.video)) node.video->positionNs = *position;
+        if (const auto position = panel.positionForSave(*node.video))
+          session.observeVideoPosition(nodeIndices.at(node.id), *position);
         panel = {};
         panel.source = asset->source;
         try {
@@ -888,13 +795,14 @@ struct RendererFrontend::AuthoredScene {
       const auto index = nodeIndices.find(entry.first);
       if (index != nodeIndices.end() && document.nodes[index->second].video) {
         auto& video = *document.nodes[index->second].video;
-        if (const auto position = entry.second.positionForSave(video)) video.positionNs = *position;
+        if (const auto position = entry.second.positionForSave(video))
+          session.observeVideoPosition(index->second, *position);
       }
       return true;
     });
   }
 
-  void finishMediaRelink(std::optional<Id> selection) {
+  void finishMediaRelink() {
     if (!relink || !relink->media || !relink->media->ready()) return;
     auto& candidate = *relink;
     try {
@@ -904,16 +812,12 @@ struct RendererFrontend::AuthoredScene {
         throw std::invalid_argument("Choose a replacement of the same recording type.");
       resolved.asset.id = candidate.original.id;
       if (candidate.confirming) {
-        auto next = document;
-        const auto asset = std::ranges::find(next.assets, candidate.original.id, &Asset::id);
-        if (asset == next.assets.end() || *asset != candidate.original || candidate.replacement != resolved.asset)
+        if (candidate.replacement != resolved.asset)
           throw std::invalid_argument("The shared recording changed after inspection. Inspect it again.");
-        *asset = std::move(resolved.asset);
-        util::ValidateReviewSceneObjects(next);
-        auto poses = placements(next);
-        remember(undo, selection);
-        redo.clear();
-        install(std::move(next), std::move(poses));
+        if (!apply({.operation = Operation::ReplaceAsset, .expectedRevision = candidate.expectedRevision,
+                    .node = {.id = candidate.expectedNode}, .asset = std::move(resolved.asset),
+                    .previousAsset = candidate.original}))
+          throw std::invalid_argument(status);
         relink.reset();
       } else {
         candidate.replacement = std::move(resolved.asset);
@@ -939,21 +843,6 @@ struct RendererFrontend::AuthoredScene {
       std::map<std::string, std::optional<glm::dmat4>, std::less<>>& legacyFrames) const;
   void refreshAttachments(const RendererFrontend& renderer);
 
-  void switchHistory(std::deque<UndoState>& from, std::deque<UndoState>& to, ui::ReviewSceneObjectControls& controls) {
-    if (from.empty()) return;
-    // The camera workspace may have added recordings since this history entry.
-    for (const auto& asset : document.assets) {
-      if (recordingAsset(asset.kind) &&
-          std::ranges::find(from.back().document.assets, asset.id, &Asset::id) == from.back().document.assets.end())
-        from.back().document.assets.push_back(asset);
-    }
-    auto pose = placements(from.back().document);
-    remember(to, controls.selectedNode());
-    auto next = std::move(from.back());
-    from.pop_back();
-    install(std::move(next.document), std::move(pose));
-    controls.select(next.selected);
-  }
 };
 
 std::string RendererFrontend::AuthoredScene::legacyMeshKey(const RendererFrontend& renderer, uint32_t draw) const {
@@ -1113,7 +1002,8 @@ void RendererFrontend::AuthoredScene::refreshAttachments(const RendererFrontend&
   }
   for (auto& node : document.nodes) {
     const auto& next = placed.at(node.id);
-    if (node.attachment && frames.contains(node.id)) node.attachment->fallbackWorld = elements(next.world);
+    if (node.attachment && frames.contains(node.id))
+      session.observeFallback(nodeIndices.at(node.id), elements(next.world));
     if (node.kind == Kind::Model && next != world.at(node.id)) visualsDirty = true;
   }
   world = std::move(placed);
@@ -1133,18 +1023,18 @@ const util::ReviewSceneAsset* RendererFrontend::findReviewCameraAsset(std::strin
 void RendererFrontend::putReviewCameraAsset(util::ReviewSceneAsset asset) {
   if (!recordingAsset(asset.kind)) throw std::invalid_argument("Choose a recorded video or camera session.");
   if (!authoredScene_) authoredScene_ = std::make_shared<AuthoredScene>();
-  auto next = authoredScene_->document;
-  const auto found = std::ranges::find(next.assets, asset.id, &Asset::id);
-  if (found != next.assets.end()) {
-    if (found->kind != asset.kind) throw std::invalid_argument("A project asset cannot change its type.");
-    if (*found == asset) return;
-    *found = std::move(asset);
-  } else {
-    next.assets.push_back(std::move(asset));
-  }
-  util::ValidateReviewSceneObjects(next);
-  auto world = placements(next);
-  authoredScene_->install(std::move(next), std::move(world));
+  auto& state = *authoredScene_;
+  if (!state.apply({.operation = Operation::CommitRecording, .expectedRevision = state.session.revision(),
+                    .asset = std::move(asset)}))
+    throw std::invalid_argument(state.status);
+}
+
+bool RendererFrontend::reviewObjectsDirty() const {
+  return authoredScene_ && authoredScene_->session.dirty();
+}
+
+void RendererFrontend::markReviewObjectsSaved() {
+  if (authoredScene_) authoredScene_->session.markSaved();
 }
 
 void RendererFrontend::placeReviewCameraPanel(std::string_view assetId, const util::ReviewSceneVideo& settings,
@@ -1161,18 +1051,14 @@ void RendererFrontend::placeReviewCameraPanel(std::string_view assetId, const ut
       !svc_.config.liveRobotSensorPath.empty(), bimTwin_.has_value()).center;
   const glm::dmat4 projection(camera.unjitteredViewProj);
   const auto pose = Projector(projection).fitPanel(viewport, preferredOrigin, dimensions);
-  Node panel{.id = state.nextId(), .kind = Kind::Video, .asset = asset->id, .dimensions = dimensions, .video = settings};
+  Node panel{.kind = Kind::Video, .asset = asset->id, .dimensions = dimensions, .video = settings};
   panel.name = settings.cameraId.empty() ? "Video panel" : settings.robotId + " / " + settings.cameraId;
   panel.localTransform = elements(pose);
-  auto next = state.document;
-  next.nodes.push_back(panel);
-  util::ValidateReviewSceneObjects(next);
-  auto world = placements(next);
-  state.remember(state.undo, controls.selectedNode());
-  state.redo.clear();
-  state.install(std::move(next), std::move(world));
-  state.status.clear();
-  controls.select(panel.id);
+  if (!state.session.select(controls.selectedNode()) ||
+      !state.apply({.operation = Operation::Create, .expectedRevision = state.session.revision(),
+                    .node = std::move(panel)}))
+    throw std::invalid_argument(state.status.empty() ? "Select an authored object." : state.status);
+  controls.select(state.session.selected());
   controls.setVisible(true);
 }
 
@@ -1191,12 +1077,13 @@ void RendererFrontend::captureReviewSceneObjects(util::ReviewProject& project, b
 
 void RendererFrontend::restoreReviewSceneObjects(const util::ReviewSceneObjects& objects) {
   if (!authoredScene_ && objects.nodes.empty() && objects.assets.empty()) return;
-  auto poses = placements(objects);
   if (!authoredScene_) authoredScene_ = std::make_shared<AuthoredScene>();
   auto& state = *authoredScene_;
-  state.install(objects, std::move(poses));
-  state.undo.clear();
-  state.redo.clear();
+  state.session.restore(objects);
+  state.refreshDocument();
+  state.directRequest.reset();
+  state.lastOutcome.clear();
+  state.lastRoute.clear();
   state.images.clear();
   state.videos.clear();
   state.assetStates.clear();
@@ -1205,8 +1092,82 @@ void RendererFrontend::restoreReviewSceneObjects(const util::ReviewSceneObjects&
   state.selectedBinding.reset();
   state.nextAssetCheck = {};
   state.status.clear();
-  for (const auto& node : objects.nodes) state.maxId = std::max(state.maxId, node.id);
-  if (subs_.guiManager) subs_.guiManager->reviewSceneObjectControls().select(std::nullopt);
+  if (subs_.guiManager) {
+    auto& controls = subs_.guiManager->reviewSceneObjectControls();
+    controls.select(std::nullopt);
+    controls.setHistoryState(false, false, state.session.revision());
+  }
+}
+
+void RendererFrontend::applyCaptureReviewObject(const temporal::CaptureReviewObject& event) {
+  using Request = temporal::CaptureReviewObject::Action;
+  if (!subs_.guiManager) throw std::invalid_argument("Review object replay requires an editor session.");
+  if (!authoredScene_) authoredScene_ = std::make_shared<AuthoredScene>();
+  auto& state = *authoredScene_;
+  auto& controls = subs_.guiManager->reviewSceneObjectControls();
+  if (event.action == Request::SaveProject) {
+    if (svc_.config.saveReviewProjectPath.empty())
+      throw std::invalid_argument("Saving a review during replay requires --save-review-project.");
+    saveReviewProject(util::pathFromUtf8(svc_.config.saveReviewProjectPath));
+    return;
+  }
+  if (event.action == Request::AddRecording) {
+    state.lastRoute = "direct";
+    addCaptureReviewRecording(event.path);
+    return;
+  }
+  if (controls.hasDraftEdits()) {
+    state.lastRoute = event.viaControls ? "controls" : "direct";
+    state.lastOutcome = "rejected";
+    state.status = "Apply or reset the object draft before replaying another edit.";
+    return;
+  }
+  ui::ReviewSceneObjectRequest request;
+  request.expectedRevision = event.expectedRevision.value_or(state.session.revision());
+  const auto selected = controls.selectedNode();
+  if (event.expectedId && event.expectedId != selected) {
+    state.lastRoute = event.viaControls ? "controls" : "direct";
+    state.lastOutcome = "stale";
+    state.status = "The selected object changed. Refresh before editing.";
+    return;
+  }
+  if (selected) {
+    if (const auto* node = state.node(*selected)) request.node = *node;
+  }
+  switch (event.action) {
+    case Request::CreateNote:
+      request.action = Action::Create;
+      request.node = Node{.name = event.name, .kind = Kind::Note, .text = event.text};
+      break;
+    case Request::EditNote:
+      request.action = Action::Update;
+      request.node.kind = Kind::Note;
+      request.node.text = event.text;
+      break;
+    case Request::Update:
+      request.action = Action::Update;
+      if (event.localTransform) request.node.localTransform = *event.localTransform;
+      if (event.parent) request.node.parent = *event.parent ? event.parent : std::nullopt;
+      break;
+    case Request::Attach: request.action = Action::AttachToOccurrence; break;
+    case Request::Rebind: request.action = Action::RebindToOccurrence; break;
+    case Request::Detach: request.action = Action::DetachFromOccurrence; break;
+    case Request::Duplicate: request.action = Action::Duplicate; break;
+    case Request::Delete: request.action = Action::Delete; break;
+    case Request::Undo: request.action = Action::Undo; break;
+    case Request::Redo: request.action = Action::Redo; break;
+    default: throw std::invalid_argument("Unknown review replay command.");
+  }
+  if (event.action == Request::Attach || event.action == Request::Rebind) {
+    if (const auto binding = state.captureSelected(*this))
+      request.occurrence = util::ReviewObjectOccurrence{binding->target, elements(binding->frame), sceneGraph_.identity()};
+  }
+  if (event.viaControls) {
+    controls.setVisible(true);
+    controls.submitRequest(std::move(request));
+  } else {
+    state.directRequest = std::move(request);
+  }
 }
 
 void RendererFrontend::refreshReviewSceneModels() {
@@ -1220,7 +1181,8 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
   if (!authoredScene_ && !controls.visible()) return;
   if (!authoredScene_) authoredScene_ = std::make_shared<AuthoredScene>();
   auto& state = *authoredScene_;
-  state.finishMediaRelink(controls.selectedNode());
+  if (!state.session.select(controls.selectedNode())) controls.select(state.session.selected());
+  state.finishMediaRelink();
   state.refreshAssets();
   state.refreshVideoPanels();
   if (state.graphIdentity != sceneGraph_.identity()) {
@@ -1228,12 +1190,15 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
     state.meshes.clear();
     state.visualsDirty = true;
   }
-  state.selectedBinding = controls.visible() ? state.captureSelected(*this) : std::nullopt;
+  state.selectedBinding = (controls.visible() || state.directRequest) ? state.captureSelected(*this) : std::nullopt;
   ui::ReviewSceneObjectContext context;
   if (const auto* selected = controls.selectedNode() ? state.node(*controls.selectedNode()) : nullptr) {
     context.nodeId = selected->id;
-    context.canAttach = state.selectedBinding.has_value();
-    if (state.selectedBinding) context.selectionLabel = state.selectedBinding->label;
+    if (state.selectedBinding) {
+      context.occurrence = util::ReviewObjectOccurrence{state.selectedBinding->target,
+          elements(state.selectedBinding->frame), state.graphIdentity};
+      context.selectionLabel = state.selectedBinding->label;
+    }
     if (const auto attachment = state.attachments.find(selected->id); attachment != state.attachments.end()) {
       context.attachment = attachment->second.state;
       context.attachmentDetail = attachment->second.detail;
@@ -1270,7 +1235,8 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
       }
     }
   }
-  controls.draw(state.document, state.status, !state.undo.empty(), !state.redo.empty(), context);
+  context.revision = state.session.revision();
+  controls.draw(state.document, state.status, state.session.canUndo(), state.session.canRedo(), context);
 
   const auto prepareMesh = [this](const fs::path& path) {
     geometry::gltf::LoadOptions options;
@@ -1325,13 +1291,31 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
     }
     return source;
   };
-  for (auto& request : controls.consumeRequests()) {
+  auto requests = controls.consumeRequests();
+  const auto controlCount = requests.size();
+  if (state.directRequest) {
+    requests.push_back(std::move(*state.directRequest));
+    state.directRequest.reset();
+  }
+  for (size_t i = 0; i < requests.size(); ++i) {
+    auto& request = requests[i];
+    state.lastRoute = i < controlCount ? "controls" : "direct";
     try {
+      if (!state.session.select(controls.selectedNode()) ||
+          (request.expectedRevision && *request.expectedRevision != state.session.revision()) ||
+          (request.action != Action::Create && request.action != Action::Undo && request.action != Action::Redo &&
+           request.node.id != state.session.selected())) {
+        state.status = "The selected object or review document changed. Refresh before editing.";
+        state.lastOutcome = "stale";
+        continue;
+      }
+      util::ReviewObjectCommand command{.expectedRevision = request.expectedRevision.value_or(state.session.revision())};
       if (request.action == Action::Undo || request.action == Action::Redo) {
-        if (request.action == Action::Undo) state.switchHistory(state.undo, state.redo, controls);
-        else state.switchHistory(state.redo, state.undo, controls);
-        state.status.clear();
-        state.relink.reset();
+        command.operation = request.action == Action::Undo ? Operation::Undo : Operation::Redo;
+        if (state.apply(std::move(command))) {
+          controls.select(state.session.selected());
+          state.relink.reset();
+        }
         continue;
       }
 
@@ -1376,27 +1360,24 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
         continue;
       }
 
-      auto next = state.document;
-      std::optional<Id> selection = controls.selectedNode();
+      std::optional<util::ReviewObjectOccurrence> current;
       auto& node = request.node;
       if (request.action == Action::Create) {
-        node.id = state.nextId();
-        selection = node.id;
+        command.operation = Operation::Create;
         if (!request.assetPath.empty()) {
           const auto path = fs::absolute(request.assetPath).lexically_normal();
           const auto type = inferAssetKind(node.kind, path);
-          const auto existing = std::ranges::find_if(next.assets, [&](const Asset& asset) {
+          const auto existing = std::ranges::find_if(state.document.assets, [&](const Asset& asset) {
             return asset.path == path && asset.kind == type;
           });
-          if (existing != next.assets.end()) node.asset = existing->id;
+          if (existing != state.document.assets.end()) node.asset = existing->id;
           else {
-            auto asset = readSource(std::to_string(node.id), type, path, nullptr);
+            auto asset = readSource({}, type, path, nullptr);
             if (type == AssetKind::Image) {
               const auto aspect = double(asset.width) / asset.height;
               node.dimensions = {std::max(1.0, aspect), std::max(1.0, 1.0 / aspect)};
             }
-            node.asset = asset.id;
-            next.assets.push_back(std::move(asset));
+            command.asset = std::move(asset);
           }
         }
         if (node.kind != Kind::Model && matrix(node.localTransform) == glm::dmat4(1.0)) {
@@ -1406,22 +1387,23 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
           node.localTransform[13] = ahead.y;
           node.localTransform[14] = ahead.z;
         }
-        next.nodes.push_back(std::move(node));
       } else {
-        const auto found = std::ranges::find(next.nodes, node.id, &Node::id);
-        if (found == next.nodes.end()) throw std::invalid_argument("Select an authored object.");
+        const auto* found = state.node(node.id);
+        if (!found) throw std::invalid_argument("Select an authored object.");
         if (request.action == Action::RelinkMatchingAsset || request.action == Action::UseAssetRevision) {
           const auto expected = request.action == Action::RelinkMatchingAsset ? CandidateState::Matching : CandidateState::Changed;
           if (!state.relink || state.relink->token != request.candidateToken || state.relink->status != expected ||
               found->asset != state.relink->original.id)
             throw std::invalid_argument("Inspect the replacement before confirming it.");
-          const auto replace = std::ranges::find(next.assets, *found->asset, &Asset::id);
-          if (replace == next.assets.end() || *replace != state.relink->original)
+          const auto replace = std::ranges::find(state.document.assets, *found->asset, &Asset::id);
+          if (replace == state.document.assets.end() || *replace != state.relink->original)
             throw std::invalid_argument("The asset changed after inspection. Inspect the replacement again.");
           if (recordingAsset(replace->kind)) {
             state.relink->status = CandidateState::Inspecting;
             state.relink->detail = "Rechecking the inspected recording before relinking.";
             state.relink->confirming = true;
+            state.relink->expectedRevision = command.expectedRevision;
+            state.relink->expectedNode = node.id;
             state.relink->media = std::make_unique<ReviewMediaJob>(
                 std::packaged_task<PreparedReviewCameraAsset(std::stop_token)>(
                     [replacement = state.relink->replacement](std::stop_token stop) {
@@ -1433,78 +1415,45 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
             state.relink.reset();
             throw std::runtime_error("The replacement files changed after inspection. Inspect them again.");
           }
-          *replace = state.relink->replacement;
-          state.relink.reset();
+          command.operation = Operation::ReplaceAsset;
+          command.previousAsset = state.relink->original;
+          command.asset = state.relink->replacement;
         } else if (request.action == Action::SeekVideoPanel) {
           const auto panel = state.videos.find(node.id);
           if (!found->video || panel == state.videos.end() || !panel->second.canSeek)
             throw std::invalid_argument("Open the recorded media before seeking.");
-          found->video->positionNs = request.videoPositionNs;
-          panel->second.issuedPosition.reset();
-          panel->second.presented.reset();
+          command.operation = Operation::Update;
+          node = *found;
+          node.video->positionNs = request.videoPositionNs;
         } else if (request.action == Action::AttachToOccurrence || request.action == Action::RebindToOccurrence) {
-          if (found->kind == Kind::Model || !state.selectedBinding ||
-              found->attachment.has_value() != (request.action == Action::RebindToOccurrence))
-            throw std::invalid_argument("Select a model occurrence in the viewport before binding this overlay.");
-          const auto world = state.world.at(node.id).world;
-          const auto& binding = *state.selectedBinding;
-          found->attachment = binding.target;
-          found->attachment->fallbackWorld = elements(world);
-          found->localTransform = elements(glm::affineInverse(binding.frame) * world);
-          found->parent.reset();
-        } else if (request.action == Action::DetachFromOccurrence) {
-          if (!found->attachment) continue;
-          found->localTransform = elements(state.world.at(node.id).world);
-          found->attachment.reset();
-        } else if (request.action == Action::Update) {
-          if (node.kind != found->kind) throw std::invalid_argument("An authored object's type cannot change.");
-          node.attachment = found->attachment;
-          if (node.attachment && node.localTransform != found->localTransform) {
-            // An overlay can still be edited at its retained pose while its
-            // source is absent. Use the same last-known occurrence frame.
-            const auto prior = glm::affineInverse(matrix(found->localTransform));
-            const auto world = state.world.at(node.id).world;
-            node.attachment->fallbackWorld = elements(world * prior * matrix(node.localTransform));
-          }
-          if (node.parent != found->parent && node.localTransform == found->localTransform) {
-            const auto previousWorld = state.world.at(node.id).world;
-            if (node.parent && !state.world.contains(*node.parent))
-              throw std::invalid_argument("Choose a parent in the current project.");
-            const auto parentWorld = node.parent ? state.world.at(*node.parent).world : glm::dmat4(1.0);
-            node.localTransform = elements(glm::affineInverse(parentWorld) * previousWorld);
-          }
-          *found = std::move(node);
-        } else if (request.action == Action::Duplicate) {
-          auto copy = *found;
-          copy.id = state.nextId();
-          if (copy.name.size() <= 500) copy.name += " copy";
-          selection = copy.id;
-          next.nodes.push_back(std::move(copy));
-        } else if (request.action == Action::Delete) {
-          const auto parent = found->parent;
-          const auto inverse = parent ? glm::affineInverse(state.world.at(*parent).world) : glm::dmat4(1.0);
-          for (auto& child : next.nodes) {
-            if (child.parent != node.id) continue;
-            child.parent = parent;
-            child.localTransform = elements(inverse * state.world.at(child.id).world);
-          }
-          next.nodes.erase(found);
-          selection = parent;
-        }
+          command.operation = request.action == Action::AttachToOccurrence ? Operation::Attach : Operation::Rebind;
+          command.occurrence = std::move(request.occurrence);
+          if (const auto live = state.captureSelected(*this))
+            current = util::ReviewObjectOccurrence{live->target, elements(live->frame), sceneGraph_.identity()};
+        } else if (request.action == Action::DetachFromOccurrence) command.operation = Operation::Detach;
+        else if (request.action == Action::Update) command.operation = Operation::Update;
+        else if (request.action == Action::Duplicate) command.operation = Operation::Duplicate;
+        else if (request.action == Action::Delete) command.operation = Operation::Delete;
+        else throw std::invalid_argument("Unknown object operation.");
       }
-      removeUnusedAssets(next);
-      util::ValidateReviewSceneObjects(next);
-      if (next == state.document) continue;
-      auto poses = placements(next);
-      state.remember(state.undo, controls.selectedNode());
-      state.redo.clear();
-      state.install(std::move(next), std::move(poses));
-      state.status.clear();
-      controls.select(selection);
+      command.node = std::move(node);
+      const auto target = command.node.id;
+      if (!state.apply(std::move(command), current)) continue;
+      if (request.action == Action::SeekVideoPanel) {
+        auto& panel = state.videos.at(target);
+        panel.issuedPosition.reset();
+        panel.presented.reset();
+      }
+      if (request.action == Action::RelinkMatchingAsset || request.action == Action::UseAssetRevision)
+        state.relink.reset();
+      if (request.action == Action::Update) controls.cancelDraft();
+      controls.select(state.session.selected());
     } catch (const std::exception& error) {
+      state.lastOutcome = "rejected";
       state.status = error.what();
     }
   }
+  controls.setHistoryState(state.session.canUndo(), state.session.canRedo(), state.session.revision());
 
   state.refreshAssets();
   if (std::exchange(state.visualsDirty, false)) {
@@ -1849,8 +1798,10 @@ void RendererFrontend::appendReviewSceneObjectTelemetry(Json& json) const {
   }
   const auto selected = subs_.guiManager ? subs_.guiManager->reviewSceneObjectControls().selectedNode() : std::nullopt;
   json["authoredSceneObjects"] = {{"nodes", std::move(nodes)}, {"assets", std::move(assets)},
-      {"selected", optionalValue(selected)}, {"undoAvailable", !state.undo.empty()},
-      {"redoAvailable", !state.redo.empty()}, {"status", state.status},
+      {"selected", optionalValue(selected)}, {"undoAvailable", state.session.canUndo()},
+      {"redoAvailable", state.session.canRedo()}, {"status", state.status},
+      {"revision", state.session.revision()}, {"dirty", state.session.dirty()},
+      {"lastOutcome", state.lastOutcome}, {"lastRoute", state.lastRoute},
       {"selectedAttachmentTarget", state.selectedBinding ? jsonAttachment(state.selectedBinding->target) : Json(nullptr)}};
 }
 

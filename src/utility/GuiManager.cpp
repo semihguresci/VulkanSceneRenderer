@@ -6103,7 +6103,65 @@ void GuiManager::startFrame() {
   imguiFrameOpen_ = true;
   sceneEditGestureActive_ = false;
   lightEditControls_.processInput();
+  updateEditorHistoryRoute();
   processEditorKeyboardShortcuts();
+}
+
+static const char* historyScopeName(EditorHistoryScope scope) {
+  switch (scope) {
+    case EditorHistoryScope::AuthoredObjects: return kReviewSceneObjectWindow;
+    case EditorHistoryScope::DatasetRecipe: return kDatasetRecipeWindow;
+    case EditorHistoryScope::Scene: return "Native scene";
+  }
+  return "";
+}
+
+void GuiManager::updateEditorHistoryRoute() {
+  // Sample once for keyboard, menu and toolbar. Navigation can move to a
+  // menu or the toolbar button between mouse press and release.
+  const auto& gui = *ImGui::GetCurrentContext();
+  const bool holdingButton = std::exchange(historyButtonActive_, false);
+  std::optional<EditorHistoryScope> focused;
+  if (!holdingButton && gui.OpenPopupStack.empty()) {
+    focused = EditorHistoryScope::Scene;
+    for (auto* window = gui.NavWindow; window; window = window->ParentWindow) {
+      const std::string_view name = window->Name;
+      if (name == "##MainMenuBar" || (window->Flags & ImGuiWindowFlags_ChildMenu)) {
+        focused.reset();
+        break;
+      }
+      if (name == kReviewSceneObjectWindow && reviewSceneObjectControls_.visible()) {
+        focused = EditorHistoryScope::AuthoredObjects;
+        break;
+      }
+      if (name == kDatasetRecipeWindow && datasetRecipeVisible_) {
+        focused = EditorHistoryScope::DatasetRecipe;
+        break;
+      }
+    }
+  }
+  const bool recipeReady = !datasetRecipeState_.busy && !datasetRecipeRequest_;
+  editorHistory_ = routeEditorHistory(editorHistory_.scope, focused, gui.IO.WantTextInput,
+      {canUndoEdit_, canRedoEdit_}, reviewSceneObjectControls_.historyAvailability(),
+      {recipeReady && datasetRecipeState_.canUndo, recipeReady && datasetRecipeState_.canRedo});
+}
+
+void GuiManager::requestEditorHistory(EditHistoryRequest request) {
+  const bool redo = request == EditHistoryRequest::Redo;
+  if (request == EditHistoryRequest::None || !(redo ? editorHistory_.canRedo : editorHistory_.canUndo)) return;
+  switch (editorHistory_.scope) {
+    case EditorHistoryScope::Scene:
+      editHistoryRequest_ = request;
+      break;
+    case EditorHistoryScope::AuthoredObjects:
+      reviewSceneObjectControls_.submitRequest(
+          {.action = redo ? ReviewSceneObjectAction::Redo : ReviewSceneObjectAction::Undo});
+      break;
+    case EditorHistoryScope::DatasetRecipe:
+      using Command = DatasetRecipeRequest::Command;
+      submitDatasetRecipeRequest({.command = redo ? Command::Redo : Command::Undo});
+      break;
+  }
 }
 
 void GuiManager::processEditorKeyboardShortcuts() {
@@ -6112,23 +6170,16 @@ void GuiManager::processEditorKeyboardShortcuts() {
     return;
 
   constexpr auto reviewModifiers = ImGuiMod_Ctrl | ImGuiMod_Shift;
-  if (datasetRecipeVisible_ && datasetRecipeFocused_) {
-    using Command = DatasetRecipeRequest::Command;
-    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) {
-      if (datasetRecipeState_.draft && !datasetRecipeState_.busy)
-        submitDatasetRecipeRequest({.command = Command::Save});
-      return;
-    }
-    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Y) || ImGui::IsKeyChordPressed(reviewModifiers | ImGuiKey_Z)) {
-      if (datasetRecipeState_.canRedo && !datasetRecipeState_.busy)
-        submitDatasetRecipeRequest({.command = Command::Redo});
-      return;
-    }
-    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z)) {
-      if (datasetRecipeState_.canUndo && !datasetRecipeState_.busy)
-        submitDatasetRecipeRequest({.command = Command::Undo});
-      return;
-    }
+  if (datasetRecipeVisible_ && datasetRecipeFocused_ &&
+      ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) {
+    if (datasetRecipeState_.draft && !datasetRecipeState_.busy)
+      submitDatasetRecipeRequest({.command = DatasetRecipeRequest::Command::Save});
+    return;
+  }
+  if (editorHistory_.scope == EditorHistoryScope::AuthoredObjects &&
+      reviewSceneObjectControls_.hasDraftEdits() && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+    reviewSceneObjectControls_.cancelDraft();
+    return;
   }
   if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O))
     pendingOpenModel_ = true;
@@ -6157,11 +6208,11 @@ void GuiManager::processEditorKeyboardShortcuts() {
     openRendererDiagnostics();
   if (!savedScenePath_.empty() && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S))
     sceneSaveRequest_ = savedScenePath_;
-  if (canRedoEdit_ && (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Y) ||
-                       ImGui::IsKeyChordPressed(reviewModifiers | ImGuiKey_Z)))
-    editHistoryRequest_ = EditHistoryRequest::Redo;
-  else if (canUndoEdit_ && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z))
-    editHistoryRequest_ = EditHistoryRequest::Undo;
+  if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Y) ||
+      ImGui::IsKeyChordPressed(reviewModifiers | ImGuiKey_Z))
+    requestEditorHistory(EditHistoryRequest::Redo);
+  else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z))
+    requestEditorHistory(EditHistoryRequest::Undo);
 }
 
 void GuiManager::endFrame() {
@@ -10803,6 +10854,8 @@ void GuiManager::drawSceneControls(
       if (ImGui::MenuItem("Merge glTF...")) openMerge = true;
       if (ImGui::MenuItem("Merge BCF review archives…")) openBcfArchiveMerge();
       ImGui::Separator();
+      if (reviewRecoveryUiState_.nativeSceneDirty)
+        ImGui::TextDisabled("Unsaved glTF edits. Use Save scene as... to export.");
       if (ImGui::MenuItem("Save scene", "Ctrl+S", false, !savedScenePath_.empty()))
         sceneSaveRequest_ = savedScenePath_;
       if (ImGui::MenuItem("Save scene as...")) saveAs = true;
@@ -10810,10 +10863,11 @@ void GuiManager::drawSceneControls(
       ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Edit")) {
-      if (ImGui::MenuItem("Undo", "Ctrl+Z", false, canUndoEdit_))
-        editHistoryRequest_ = EditHistoryRequest::Undo;
-      if (ImGui::MenuItem("Redo", "Ctrl+Y", false, canRedoEdit_))
-        editHistoryRequest_ = EditHistoryRequest::Redo;
+      ImGui::SeparatorText(historyScopeName(editorHistory_.scope));
+      if (ImGui::MenuItem("Undo", "Ctrl+Z", false, editorHistory_.canUndo))
+        requestEditorHistory(EditHistoryRequest::Undo);
+      if (ImGui::MenuItem("Redo", "Ctrl+Y", false, editorHistory_.canRedo))
+        requestEditorHistory(EditHistoryRequest::Redo);
       ImGui::EndMenu();
     }
     reviewSceneObjectControls_.drawCreateMenu();
@@ -10928,7 +10982,8 @@ void GuiManager::drawSceneControls(
     if (documentName.empty() && (reviewRecoveryUiState_.dirty || reviewRecoveryUiState_.recovered))
       documentName = "Review project";
     if (reviewRecoveryUiState_.recovered) documentName += " (Recovered)";
-    if (reviewRecoveryUiState_.dirty) documentName += " *";
+    if (reviewRecoveryUiState_.dirty) documentName += "   Review *";
+    if (reviewRecoveryUiState_.nativeSceneDirty) documentName += "   glTF *";
     if (!documentName.empty()) {
       const auto spacing = ImGui::GetStyle().ItemSpacing.x;
       const auto right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - spacing;
@@ -10943,6 +10998,10 @@ void GuiManager::drawSceneControls(
           if (reviewState) {
             if (!summary.empty()) summary += '\n';
             summary += reviewState;
+          }
+          if (reviewRecoveryUiState_.nativeSceneDirty) {
+            if (!summary.empty()) summary += '\n';
+            summary += "Unsaved native glTF edits. Use File > Save scene as... to export the scene.";
           }
           ShowWrappedTooltip(summary);
         }
@@ -11121,19 +11180,25 @@ void GuiManager::drawSceneControls(
         ImGui::GetWindowPos().y - ImGui::GetStyle().WindowPadding.y, 0.0f);
     return true;
   };
-  ImGui::BeginDisabled(!canUndoEdit_);
-  if (ImGui::Button("Undo (Ctrl+Z)"))
-    editHistoryRequest_ = EditHistoryRequest::Undo;
-  if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && !undoEditLabel_.empty())
-    ImGui::SetTooltip("Undo %s", undoEditLabel_.c_str());
-  ImGui::EndDisabled();
+  const auto historyButton = [&](const char* label, EditHistoryRequest request, bool enabled,
+                                 const std::string& actionLabel) {
+    ImGui::BeginDisabled(!enabled);
+    if (ImGui::Button(label)) {
+      requestEditorHistory(request);
+      // Repeated clicks should continue to address the chosen document.
+      if (editorHistory_.scope != EditorHistoryScope::Scene)
+        ImGui::SetWindowFocus(historyScopeName(editorHistory_.scope));
+    }
+    historyButtonActive_ |= ImGui::IsItemActive();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) &&
+        editorHistory_.scope == EditorHistoryScope::Scene && !actionLabel.empty())
+      ImGui::SetTooltip("%s %s", request == EditHistoryRequest::Undo ? "Undo" : "Redo", actionLabel.c_str());
+    ImGui::EndDisabled();
+  };
+  ImGui::TextDisabled("History · %s", historyScopeName(editorHistory_.scope));
+  historyButton("Undo (Ctrl+Z)", EditHistoryRequest::Undo, editorHistory_.canUndo, undoEditLabel_);
   ImGui::SameLine();
-  ImGui::BeginDisabled(!canRedoEdit_);
-  if (ImGui::Button("Redo (Ctrl+Y)"))
-    editHistoryRequest_ = EditHistoryRequest::Redo;
-  if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && !redoEditLabel_.empty())
-    ImGui::SetTooltip("Redo %s", redoEditLabel_.c_str());
-  ImGui::EndDisabled();
+  historyButton("Redo (Ctrl+Y)", EditHistoryRequest::Redo, editorHistory_.canRedo, redoEditLabel_);
   ImGui::Separator();
   sectionAnchor(ControlsSection::Project);
   if (ImGui::Combo("Import scale", &importScaleIndex_,
