@@ -21,7 +21,7 @@ FRAMES = {label: frame for frame, label in enumerate((
     "idle", "complete", "select", "export", "marker_off", "marker_restored",
     "same_category", "start", "cancel", "drain", "restart", "reselect",
     "replace_selected", "replacement_results", "restore_scene", "start_before_replace", "replace_pending",
-    "restore_for_saved_sets", "saved_sets"), start=1)}
+    "restart_after_replace", "restore_for_saved_sets", "saved_sets"), start=1)}
 PICTURES = ("export", "marker_off", "marker_restored")
 PENETRATION_CENTER = (.5, 1., 0.)
 XRAY_WIDTH, XRAY_HEIGHT = 768, 576
@@ -122,6 +122,7 @@ def capture_sequence(sequence, model, replacement, viewpoint):
         dict(frame=FRAMES["restore_scene"], reload=str(model)),
         start("start_before_replace", wait=False),
         event("replace_pending", "wait") | dict(reload=str(replacement)),
+        start("restart_after_replace"),
         dict(frame=FRAMES["restore_for_saved_sets"], reload=str(model)),
         event("saved_sets", "start", guidsA=[guid(4), guid(3)], guidsB=[guid(3), guid(4), guid(5)], wait=True),
     ]
@@ -141,7 +142,8 @@ def read_states(base, model, replacement):
         state = json.loads(capture_path(base, label).with_suffix(".telemetry.json").read_bytes())
         require(state["validationEnabled"] and state["technique"] == TECHNIQUE and
                 state["resolution"] == [WIDTH, HEIGHT], f"Wrong capture state at {label}")
-        expected_model = replacement if label in ("replace_selected", "replacement_results", "replace_pending") else model
+        replaced = label in ("replace_selected", "replacement_results", "replace_pending", "restart_after_replace")
+        expected_model = replacement if replaced else model
         require(Path(state["scene"]["auxiliary"]).resolve() == expected_model, f"Wrong BIM model at {label}")
         states[label] = state
     return states
@@ -161,8 +163,47 @@ def check_results(state, expected, *, checked, skipped):
     require({frozenset(pair["objects"]) for pair in pairs} == set(expected), pairs)
 
 
+def check_analysis_requests(states, feature, starts):
+    # A worker may already have finished by the first telemetry frame. The
+    # request and source it published must match regardless of that timing.
+    request_id, source = 0, None
+    for label, frame in states.items():
+        state = frame[feature]
+        if label in starts:
+            require(state["requestId"] > request_id, f"Reused {feature} request at {label}: {state}")
+            request_id, source = state["requestId"], state["sourceRevision"]
+            require(all(type(source[key]) is int and source[key] >= 0
+                        for key in ("asset", "geometry", "metadata", "transform")) and source["asset"] > 0,
+                    f"Invalid {feature} source: {source}")
+        require(state["requestId"] == request_id, f"Unexpected {feature} request at {label}: {state}")
+        if label in starts or state["status"] == "complete":
+            # Cross-check the independently published scene provider as well as
+            # the launch witness. Selection and export must keep that identity.
+            revisions = [(p["geometryAssetId"], p["geometryRevision"]) for p in frame["assetResidency"]["providers"]
+                         if p["id"] == "auxiliary-bim-scene"]
+            require(revisions == [(source["asset"], source["geometry"])],
+                    f"{feature} source at {label} differs from live geometry: {source}, {revisions}")
+        if state["status"] == "complete":
+            require(state["admittedRequestId"] == request_id > 0 and
+                    state["admittedSourceRevision"] == state["sourceRevision"] == source,
+                    f"Wrong {feature} publication at {label}: {state}")
+        else:
+            require(state["admittedRequestId"] == 0 and state.get("admittedSourceRevision") is None,
+                    f"Stale {feature} publication at {label}: {state}")
+        if state["stopping"]:
+            require(label == "cancel", f"{feature} did not retire at {label}: {state}")
+
+
 def check_lifecycle(states):
     result = {label: state["bimClash"] for label, state in states.items()}
+    check_analysis_requests(states, "bimClash", {
+        "complete", "same_category", "start", "restart", "replacement_results", "start_before_replace",
+        "restart_after_replace", "saved_sets"})
+    # Restoring the original path after two replacements is a new installation.
+    for key in ("asset", "metadata"):
+        revisions = [result[label]["admittedSourceRevision"][key]
+                     for label in ("restart", "replacement_results", "restart_after_replace", "saved_sets")]
+        require(len(set(revisions)) == len(revisions), f"Clash {key} reused across reloads: {revisions}")
     cross_category = {frozenset((guid(1), guid(2))): (4., PENETRATION_CENTER),
                       frozenset((guid(3), guid(4))): (1., (6., 2., 0.))}
     for label in ("complete", "restart"):
@@ -170,8 +211,10 @@ def check_lifecycle(states):
     check_results(result["same_category"], {frozenset((guid(11), guid(12))): (4., (30.5, 1., 0.))},
                   checked=1, skipped=1)
     check_results(result["saved_sets"], {frozenset((guid(3), guid(4))): (1., (6., 2., 0.))}, checked=1, skipped=0)
-    check_results(result["replacement_results"], {}, checked=0, skipped=0)
-    for label in ("idle", "cancel", "drain", "replace_selected", "replacement_results", "restore_scene", "replace_pending"):
+    for label in ("replacement_results", "restart_after_replace"):
+        check_results(result[label], {}, checked=0, skipped=0)
+    for label in ("idle", "cancel", "drain", "replace_selected", "replacement_results", "restore_scene",
+                  "replace_pending", "restart_after_replace", "restore_for_saved_sets"):
         state = result[label]
         require(state["pairs"] == [] and state["selected"] is None and state["markerDrawCount"] == 0,
                 f"Stale clash state at {label}: {state}")
@@ -179,8 +222,9 @@ def check_lifecycle(states):
     for label in ("start", "start_before_replace"):
         require(result[label]["status"] in ("running", "complete"), result[label])
     for label in ("cancel", "drain"):
-        require(result[label]["status"] == "cancelled", result[label])
-    for label in ("replace_selected", "restore_scene", "replace_pending"):
+        require(result[label]["status"] == "cancelled" and result[label]["message"] == "Clash check cancelled",
+                result[label])
+    for label in ("replace_selected", "restore_scene", "replace_pending", "restore_for_saved_sets"):
         require(result[label]["status"] == "idle", result[label])
     for label in ("select", "export", "marker_off", "marker_restored", "reselect"):
         state = result[label]

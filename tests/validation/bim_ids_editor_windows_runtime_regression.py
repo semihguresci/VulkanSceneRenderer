@@ -29,6 +29,20 @@ FOCUS_LOCK_MESSAGE = 'Deactivate the render setup before framing a BIM element.'
 WALL_CENTER = (12., 1.2, 0.)
 WALL_CORNERS = tuple(product((10.5, 13.5), (0., 2.4), (-.1, .1)))
 
+# The private probe can hold a real, computed report until the ordinary Cancel
+# action requests stop. This guarantees the ordering even for a tiny IDS file.
+HELD_VALIDATION = r'''
+        auto result = ids::ValidateFiles(source.model.path, source.idsPath, source.model.fingerprint, stop);
+        if (holdNextIdsReport.exchange(false)) {
+          std::mutex mutex;
+          std::unique_lock lock(mutex);
+          std::condition_variable_any released;
+          idsReportComputed.count_down();
+          released.wait(lock, stop, [] { return false; });
+        }
+        return result;
+'''
+
 REQUEST = r'''
   auto request = gui.consumeBimIdsValidationUiRequests();
   static unsigned sequence = 1;
@@ -41,6 +55,11 @@ REQUEST = r'''
       action = data.at("action").get<std::string>();
       if (action == "stage") request.loadIdsPath = data.at("path").get<std::string>();
       else if (action == "run") request.run = true;
+      else if (action == "run-held") {
+        holdNextIdsReport = true;
+        request.run = true;
+      }
+      else if (action == "cancel") request.cancel = true;
       else if (action == "select") request.selectFinding = data.at("row").get<size_t>();
       else if (action == "frame") request.frameFinding = data.at("row").get<size_t>();
       else if (action == "lock-camera") {
@@ -81,11 +100,19 @@ OBSERVATION = r'''
     }
     Json response{{"action", action}, {"error", error}, {"build", rendererBuildMetadata()},
                   {"model", state.modelPath}, {"ids", state.idsPath}, {"canRun", state.canRun},
+                  {"request", review.lastRequestId()}, {"admitted", nullptr},
+                  {"reportComputed", idsReportComputed.try_wait()},
                   {"working", state.running}, {"reportReady", state.reportReady}, {"outcome", state.outcome},
                   {"diagnostic", state.diagnostic}, {"failed", state.diagnosticIsError}, {"findings", findings},
                   {"selectedRow", state.selectedFinding ? Json(*state.selectedFinding) : Json(nullptr)},
                   {"selectedElement", selectedElement}, {"camera", camera},
                   {"eye", {eye.x, eye.y, eye.z}}, {"direction", {direction.x, direction.y, direction.z}}};
+    if (const auto& admitted = review.admitted()) {
+      const auto& source = admitted->witness;
+      response["admitted"] = {{"request", admitted->requestId}, {"model", util::pathToUtf8(source.model.path)},
+          {"asset", source.model.assetId}, {"modelSha256", source.model.fingerprint.digest},
+          {"ids", util::pathToUtf8(source.idsPath)}, {"idsSha256", review.result()->idsFingerprint.digest}};
+    }
     appendRenderSetupTelemetry(response);
     appendCameraProjectionTelemetry(response);
     std::ofstream output("project-response-" + std::to_string(sequence++) + ".json", std::ios::binary);
@@ -99,7 +126,10 @@ def build_probe(build, work):
     unit = REPO / 'src/renderer/core/RendererFrontendBimIdsValidation.cpp'
     code = unit.read_text(encoding='utf-8')
     code = replace_once(code, 'namespace ids = util::ids;\n',
-                        'namespace ids = util::ids;\nui::BimIdsValidationUiState publishedIdsUi;\n')
+                        'namespace ids = util::ids;\nui::BimIdsValidationUiState publishedIdsUi;\n'
+                        'std::atomic_bool holdNextIdsReport{};\nstd::latch idsReportComputed{1};\n')
+    code = replace_once(code, '        return ids::ValidateFiles(source.model.path, source.idsPath, source.model.fingerprint, stop);\n',
+                        HELD_VALIDATION)
     code = replace_once(code, '  subs_.guiManager->setBimIdsValidationUiState(std::move(state));\n',
                         '  publishedIdsUi = state;\n  subs_.guiManager->setBimIdsValidationUiState(std::move(state));\n')
     code = replace_once(code, '  const auto request = gui.consumeBimIdsValidationUiRequests();\n', REQUEST)
@@ -108,6 +138,7 @@ def build_probe(build, work):
     end = '  publishBimIdsValidationUi();\n}\n\n} // namespace container::renderer'
     code = replace_once(code, end, '  publishBimIdsValidationUi();\n' + OBSERVATION + '}\n\n} // namespace container::renderer')
     code = ('#include "Container/renderer/core/RendererBuildMetadata.h"\n'
+            '#include <atomic>\n#include <condition_variable>\n#include <latch>\n#include <mutex>\n'
             '#include <fstream>\n#include <GLFW/glfw3.h>\n' + code)
     target = 'src/CMakeFiles/VulkanSceneRenderer_renderer.dir/renderer/core/' + unit.name + '.obj'
     return link_probe(ninja, build, work, [compile_copy(ninja, build, work, unit, code, target)])
@@ -137,9 +168,14 @@ def verify_bcf(viewpoint, source, reason, camera_type='PerspectiveCamera'):
 def validate(editor, ids_path, outcome):
     staged = editor.command('stage', path=str(ids_path))
     assert staged['ids'] == str(ids_path) and staged['canRun'] and not staged['reportReady'] and not staged['failed'], staged
-    editor.command('run')
+    started = editor.command('run')
     completed = editor.state('validation completes', lambda state: not state['working'])
     assert completed['reportReady'] and completed['outcome'] == outcome and not completed['failed'], completed
+    receipt = completed['admitted']
+    assert receipt and receipt['request'] == started['request'] > staged['request'], completed
+    assert receipt['asset'] and Path(receipt['model']) == Path(staged['model']), receipt
+    assert receipt['modelSha256'] == digest(Path(staged['model'])), receipt
+    assert Path(receipt['ids']) == ids_path and receipt['idsSha256'] == digest(ids_path), receipt
     return completed
 
 
@@ -177,7 +213,20 @@ def exercise(probe, validator, work, expected_revision):
             revision = initial['build']['revision']
             assert revision.startswith(expected_revision) and not revision.endswith('-dirty'), initial
 
+        staged = editor.command('stage', path=str(invalid))
+        assert staged['canRun'] and not staged['reportReady'], staged
+        held = editor.command('run-held')
+        computed = editor.state('worker holds the first report', lambda state: state['reportComputed'])
+        assert computed['working'] and computed['admitted'] is None and not computed['reportReady'], computed
+        stopping = editor.command('cancel')
+        assert stopping['working'] and stopping['diagnostic'] == 'Cancelling IDS validation…', stopping
+        retired = editor.state('cancelled validation retires', lambda state: not state['working'])
+        assert retired['canRun'] and retired['diagnostic'] == 'IDS validation cancelled.', retired
+        assert retired['admitted'] is None and not retired['reportReady'] and not retired['findings'], retired
         completed = validate(editor, failing, 'Failed')
+        assert completed['admitted']['request'] > held['request'], completed
+        assert completed['admitted']['modelSha256'] == source_hashes[model], completed
+        assert completed['admitted']['idsSha256'] == source_hashes[failing], completed
         row, = (index for index, finding in enumerate(completed['findings'])
                 if finding['requirement'] == REQUIREMENT and finding['identity'] == f'{PROPERTY_WALL} / {SOURCE_ID}')
         finding = completed['findings'][row]

@@ -2,7 +2,7 @@
 
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/utility/BcfViewpoint.h"
-#include "Container/utility/BimIdsReport.h"
+#include "Container/utility/BimIdsAnalysis.h"
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/Platform.h"
 
@@ -14,13 +14,6 @@ namespace {
 
 namespace ids = util::ids;
 
-struct IdsModelRevision {
-  std::filesystem::path path;
-  util::ContentFingerprint fingerprint;
-  uint64_t metadataRevision{};
-  bool operator==(const IdsModelRevision&) const = default;
-};
-
 bool HasExtension(const std::filesystem::path& path, std::string_view extension) {
   auto actual = util::pathToUtf8(path.extension());
   std::ranges::transform(actual, actual.begin(), [](char c) {
@@ -29,7 +22,7 @@ bool HasExtension(const std::filesystem::path& path, std::string_view extension)
   return actual == extension;
 }
 
-std::optional<IdsModelRevision> ActiveIdsModel(const BimManager* bim) {
+std::optional<ids::ModelRevision> ActiveIdsModel(const BimManager* bim) {
   if (!bim || !bim->hasScene() || !HasExtension(bim->loadedSourcePath(), ".ifc"))
     return std::nullopt;
   const auto fingerprints = bim->modelSourceFingerprints();
@@ -38,7 +31,8 @@ std::optional<IdsModelRevision> ActiveIdsModel(const BimManager* bim) {
   std::error_code error;
   const auto path = std::filesystem::absolute(bim->loadedSourcePath(), error).lexically_normal();
   if (error) return std::nullopt;
-  return IdsModelRevision{path, fingerprints.front(), bim->metadataRevision()};
+  return ids::ModelRevision{path, fingerprints.front(), bim->geometryAssetId().value(), bim->geometryRevision(),
+                            bim->metadataRevision(), bim->transformRevision()};
 }
 
 ui::BimIdsUiFindingStatus FindingStatus(ids::Outcome outcome, std::string_view reason) {
@@ -116,35 +110,23 @@ IdsFindingLocation LocateFinding(const ids::Report& report, size_t row) {
 
 } // namespace
 
-struct RendererFrontend::BimIdsReview {
-  std::optional<IdsModelRevision> model;
-  bool loadingModel{};
-  std::string idsPath;
-  std::stop_source stop;
-  std::future<ids::ValidationRun> job;
-  std::optional<ids::ValidationRun> result;
-  std::optional<size_t> selected;
-  std::string diagnostic;
-  bool diagnosticIsError{};
-};
-
 void RendererFrontend::publishBimIdsValidationUi() {
   if (!subs_.guiManager || !bimIdsReview_) return;
   const auto& review = *bimIdsReview_;
   ui::BimIdsValidationUiState state;
-  state.running = review.job.valid();
-  state.canRun = review.model && !review.idsPath.empty() && !review.loadingModel && !state.running;
-  state.reportReady = bool(review.result);
+  state.running = review.busy();
+  state.canRun = review.canRun();
+  state.reportReady = bool(review.result());
   state.selectedFinding = review.selected;
-  state.idsPath = review.idsPath;
+  state.idsPath = util::pathToUtf8(review.idsPath());
   state.diagnostic = review.diagnostic;
   state.diagnosticIsError = review.diagnosticIsError;
-  if (review.model) state.modelPath = util::pathToUtf8(review.model->path);
+  if (review.model()) state.modelPath = util::pathToUtf8(review.model()->path);
   else if (state.diagnostic.empty()) state.diagnostic = "Open a single native IFC model to check its information requirements.";
-  if (review.result) {
-    const auto& report = review.result->report;
+  if (review.result()) {
+    const auto& report = review.result()->report;
     state.outcome = ReviewOutcome(report.outcome);
-    const BimManager* bim = review.model && !review.loadingModel ? subs_.bimManager.get() : nullptr;
+    const BimManager* bim = review.model() && !review.loadingModel() ? subs_.bimManager.get() : nullptr;
     for (const auto& diagnostic : report.diagnostics) {
       auto& row = state.findings.emplace_back();
       row.status = FindingStatus(diagnostic.outcome, diagnostic.reason);
@@ -184,52 +166,15 @@ void RendererFrontend::publishBimIdsValidationUi() {
 }
 
 void RendererFrontend::pollBimIdsValidation() {
-  if (!subs_.guiManager) return;
-  bool publish = !bimIdsReview_;
-  if (!bimIdsReview_) bimIdsReview_ = std::make_shared<BimIdsReview>();
-  auto& review = *bimIdsReview_;
-  const auto model = ActiveIdsModel(subs_.bimManager.get());
-  if (review.model != model) {
-    if (review.job.valid()) review.stop.request_stop();
-    review.model = model;
-    review.result.reset();
-    review.selected.reset();
-    review.diagnostic.clear();
-    review.diagnosticIsError = false;
-    publish = true;
-  }
-  const bool loadingModel = modelLoadPending();
-  if (review.loadingModel != loadingModel) {
-    review.loadingModel = loadingModel;
-    publish = true;
-  }
-  if (review.job.valid() && review.job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-    try {
-      auto result = review.job.get();
-      if (!review.stop.stop_requested()) {
-        review.result = std::move(result);
-        review.diagnostic.clear();
-        review.diagnosticIsError = false;
-      }
-    } catch (const std::exception& error) {
-      if (!review.stop.stop_requested()) {
-        review.diagnostic = error.what();
-        review.diagnosticIsError = true;
-      }
-    }
-    if (review.stop.stop_requested()) {
-      review.diagnostic = review.idsPath.empty() ? "" : "IDS validation cancelled.";
-      review.diagnosticIsError = false;
-    }
-    publish = true;
-  }
-  if (publish) publishBimIdsValidationUi();
+  const bool initial = !bimIdsReview_;
+  if (initial) bimIdsReview_ = std::make_shared<ids::BimIdsAnalysis>();
+  if (bimIdsReview_->poll(ActiveIdsModel(subs_.bimManager.get()), modelLoadPending()) || initial)
+    publishBimIdsValidationUi();
 }
 
 void RendererFrontend::stopBimIdsValidation() {
   if (!bimIdsReview_) return;
-  bimIdsReview_->stop.request_stop();
-  if (bimIdsReview_->job.valid()) bimIdsReview_->job.wait();
+  bimIdsReview_->shutdown();
   bimIdsReview_.reset();
 }
 
@@ -242,44 +187,28 @@ void RendererFrontend::processBimIdsValidationUi() {
       !request.selectFinding && !request.frameFinding && !request.exportJsonPath && !request.exportBcfPath)
     return;
   try {
+    review.refreshSource(ActiveIdsModel(subs_.bimManager.get()), modelLoadPending());
     if (request.clear || request.loadIdsPath) {
-      std::string next = request.loadIdsPath.value_or(std::string{});
+      std::filesystem::path next;
       if (request.loadIdsPath) {
-        const auto path = util::pathFromUtf8(next);
-        if (!HasExtension(path, ".ids") || !std::filesystem::is_regular_file(path))
+        next = util::pathFromUtf8(*request.loadIdsPath);
+        if (!HasExtension(next, ".ids") || !std::filesystem::is_regular_file(next))
           throw std::runtime_error("Choose an existing .ids file.");
       }
-      if (review.job.valid()) review.stop.request_stop();
-      review.idsPath = std::move(next);
-      review.result.reset();
-      review.selected.reset();
-      review.diagnostic.clear();
-      review.diagnosticIsError = false;
+      review.stage(std::move(next));
     }
-    if (request.cancel && review.job.valid()) {
-      review.stop.request_stop();
-      review.diagnostic = "Cancelling IDS validation…";
-      review.diagnosticIsError = false;
-    }
+    if (request.cancel) review.cancel();
     if (request.run) {
-      if (!review.model || review.loadingModel || review.idsPath.empty() || review.job.valid())
-        throw std::runtime_error("Load an IFC model and choose an IDS file to start validation.");
-      review.stop = {};
-      review.job = std::async(std::launch::async, [model = *review.model, idsPath = util::pathFromUtf8(review.idsPath),
-                                                 stop = review.stop.get_token()] {
-        return ids::ValidateFiles(model.path, idsPath, model.fingerprint, stop);
+      review.start([](const ids::ValidationSource& source, std::stop_token stop) {
+        return ids::ValidateFiles(source.model.path, source.idsPath, source.model.fingerprint, stop);
       });
-      review.result.reset();
-      review.selected.reset();
-      review.diagnostic = "Checking IFC information requirements…";
-      review.diagnosticIsError = false;
     }
-    if (request.selectFinding && review.result) review.selected = request.selectFinding;
+    if (request.selectFinding && review.result()) review.selected = request.selectFinding;
     if (request.frameFinding || request.exportBcfPath) {
-      if (!review.result || !review.model || review.loadingModel || !subs_.bimManager)
+      if (!review.result() || !review.model() || review.loadingModel() || !subs_.bimManager)
         throw std::runtime_error("The IFC model for this finding is no longer active.");
       const auto row = request.frameFinding ? request.frameFinding : review.selected;
-      const auto location = row ? LocateFinding(review.result->report, *row) : IdsFindingLocation{};
+      const auto location = row ? LocateFinding(review.result()->report, *row) : IdsFindingLocation{};
       const auto target = location.finding ? FindTarget(*subs_.bimManager, *location.finding) : std::nullopt;
       if (!target) throw std::runtime_error("The finding has no unique drawable IFC occurrence.");
       if (request.frameFinding) {
@@ -314,8 +243,8 @@ void RendererFrontend::processBimIdsValidationUi() {
       }
     }
     if (request.exportJsonPath) {
-      if (!review.result) throw std::runtime_error("Complete IDS validation before exporting a report.");
-      ids::WriteReport(util::pathFromUtf8(*request.exportJsonPath), *review.result);
+      if (!review.result()) throw std::runtime_error("Complete IDS validation before exporting a report.");
+      ids::WriteReport(util::pathFromUtf8(*request.exportJsonPath), *review.result());
       gui.setStatusMessage("Saved IDS report to " + *request.exportJsonPath);
     }
   } catch (const std::exception& error) {

@@ -6,6 +6,14 @@ if(CONTAINER_VULKAN_CONTEXT_ONLY)
     return()
 endif()
 
+# The BIM job owners consume CPU snapshots. Native extraction and the
+# algorithm-specific libraries stay with their existing desktop adapters.
+find_package(Threads REQUIRED)
+add_library(VulkanSceneRenderer_bim_analysis INTERFACE)
+target_compile_features(VulkanSceneRenderer_bim_analysis INTERFACE cxx_std_23)
+target_include_directories(VulkanSceneRenderer_bim_analysis INTERFACE "${CMAKE_SOURCE_DIR}/include")
+target_link_libraries(VulkanSceneRenderer_bim_analysis INTERFACE Dep_Math Threads::Threads)
+
 add_library(VulkanSceneRenderer_launch OBJECT launch/LaunchRequest.cpp)
 target_compile_features(VulkanSceneRenderer_launch PUBLIC cxx_std_23)
 target_include_directories(VulkanSceneRenderer_launch PUBLIC "${CMAKE_SOURCE_DIR}/include")
@@ -434,6 +442,7 @@ target_link_libraries(VulkanSceneRenderer_renderer PUBLIC
     VulkanSceneRenderer_ecs
 )
 target_link_libraries(VulkanSceneRenderer_renderer PRIVATE manifold::manifold
+    VulkanSceneRenderer_bim_analysis
     VulkanSceneRenderer_review_project VulkanSceneRenderer_bim_ids VulkanSceneRenderer_ifc_federation
     VulkanSceneRenderer_photo_registration_document
     VulkanSceneRenderer_terrain_io VulkanSceneRenderer_site_map VulkanSceneRenderer_survey)
