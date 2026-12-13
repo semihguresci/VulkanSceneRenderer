@@ -583,9 +583,9 @@ foreach ($relativePath in $helpPaths.Keys) {
         throw "Missing Windows package help source file: $relativePath"
     }
 }
-$shaders = @(Get-ChildItem -LiteralPath (Join-Path $runtimeDirectory 'spv_shaders') -Filter '*.spv' -File |
-    Where-Object { $dlssRrEnabled -or $_.Name -notin @('reference_pathtrace_rr.comp.spv', 'reference_pathtrace_empty_rr.comp.spv') })
-if ($shaders.Count -eq 0) { throw 'No compiled shaders were found.' }
+. (Join-Path $PSScriptRoot 'WindowsPackageShaders.ps1')
+$shaderHashes = Read-ContainerPackageShaders -BuildDirectory $buildTreeDirectory -RuntimeDirectory $runtimeDirectory `
+    -RequiredFiles $requiredFiles
 # These notices come from the actual selected imported-target prefixes, not an
 # unrelated aggregate vcpkg share/ directory that may retain older packages.
 $coreLibraries = @(
@@ -648,7 +648,9 @@ if ($LASTEXITCODE -ne 0) {
 }
 $shippedFfmpeg = @(Confirm-ContainerFfmpegRuntime -Directory $stagingDirectory -SelectedRuntime $ffmpegRuntime `
     -VideoDecoderEnabled $videoFeatures['DECODER'])
-foreach ($directory in @('spv_shaders', 'materials', 'hdr')) {
+$shaders = @(Copy-ContainerPackageShaders -RuntimeDirectory $runtimeDirectory -StagingDirectory $stagingDirectory `
+    -ShaderHashes $shaderHashes)
+foreach ($directory in @('materials', 'hdr')) {
     Copy-Item -LiteralPath (Join-Path $runtimeDirectory $directory) -Destination $stagingDirectory -Recurse
 }
 $modelsDirectory = New-Item -ItemType Directory -Path (Join-Path $stagingDirectory 'models')
@@ -846,13 +848,16 @@ $hashedRuntimeFiles = @(
     Get-ChildItem -LiteralPath $guideImages.FullName -Recurse -File
     $runtimeDlls
     $ffmpegEvidenceFiles
-    Get-ChildItem -LiteralPath (Join-Path $stagingDirectory 'spv_shaders') -Filter '*.spv' -File
+    $shaders
     $ltcAssets
 )
 $runtimeHashes = [ordered]@{}
 foreach ($file in ($hashedRuntimeFiles | Sort-Object FullName)) {
     $relativePath = $file.FullName.Substring($stagingDirectory.Length + 1).Replace([char]92, [char]47)
     $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($relativePath.StartsWith('spv_shaders/') -and $hash -ne $shaderHashes[$relativePath]) {
+        throw "The staged shader changed after the Release inventory check: $relativePath"
+    }
     if ($relativePath -ieq 'VulkanSceneRenderer.exe' -and $hash -cne $rendererHash) {
         throw 'The staged renderer executable changed after the Release identity check. Refresh the runtime and use a fresh package output directory.'
     }

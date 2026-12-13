@@ -80,6 +80,34 @@ and `saveProject` requires `--save-review-project`. These two actions use
 the camera and project services directly. Inspect `authoredSceneObjects`
 telemetry for the outcome, route, revision and dirty state.
 
+Give each review action its own frame. To capture a geometry-bound distance,
+load a scene with both endpoints visible, leave the two-point ruler idle and
+provide world coordinates. The renderer projects each point to the viewport
+and measures between the actual surface hits. Check the stored anchors,
+units and measured value in the saved project.
+
+```json
+[
+  {"frame": 4, "reviewObject": {"action": "measureDistance", "endpoints": [[1, 1, -2], [4, 1, -2]]}},
+  {"frame": 6, "reviewObject": {"action": "saveProject"}}
+]
+```
+
+For a missing source, send `inspectRelink` with its `sourceKey` and the
+replacement `path`. On a later frame, send `confirmMatchingRelink` with the
+same fields. Confirmation requires an identical source revision. A changed
+source needs manual review. Check `reviewProject.sources` and
+`reviewProject.measurements` before saving.
+
+To restore a checkpoint, launch with `--review-project` and an explicit
+`--review-recovery-dir`. Wait for discovery, then send `recoverCheckpoint`
+with `checkpoint` set to the chosen `reviewRecovery.candidates[].id`.
+The checkpoint must belong to the input project, and the session must be
+clean. Allow time for asynchronous inspection and verify
+`reviewRecovery.recovered` before sending `saveProject`. Choose a fresh
+`--save-review-project` path because the initial launch also writes a copy
+before the first capture event.
+
 Run `review_project_tests` and `edit_history_tests` in the CPU build. On
 Windows, the following PowerShell commands run the Vulkan replay with FFmpeg
 on the path and the Khronos validation layer available. The second test

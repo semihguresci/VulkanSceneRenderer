@@ -39,6 +39,7 @@
       "samples": {"enum": [1, 2, 4, 8]}, "exposure": {"type": "number", "minimum": 0},
       "volumetricFogMode": {"enum": ["off", "low", "high", "transmittance", "scattering", "froxels"]},
       "depthProbe": {"$ref": "#/$defs/viewportPixel"},
+      "reviewObject": {"$ref": "#/$defs/reviewObject"},
       "viewportPointer": {"type": "object", "additionalProperties": false, "required": ["action", "pixel"],
         "properties": {
           "action": {"enum": ["select", "hover"]},
@@ -204,6 +205,8 @@
       "addPrimitive": {"$ref": "#/$defs/addPrimitive"}
     }, "not": {"anyOf": [{"required": ["referenceOidn", "referenceOptix"]},
                         {"required": ["fsr", "dlss"]}]}, "allOf": [{
+      "if": {"required": ["reviewObject"]}, "then": {"maxProperties": 2}
+    }, {
       "if": {"required": ["referenceDlss"], "anyOf": [{"required": ["referenceOidn"]},
                                                      {"required": ["referenceOptix"]}]},
       "then": {"required": ["referenceDenoiserHandoffSamples"],
@@ -316,6 +319,41 @@
     "objectScale": {"type": "array", "description": "Interpolated per-axis multipliers of the captured authored basis. Each axis must keep its sign across adjacent keys; runtime validation enforces this relationship.", "items": {"type": "object", "additionalProperties": false, "required": ["frame", "scale"], "properties": {"frame": {"$ref": "#/$defs/frame"}, "scale": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number", "minimum": -3.4028234663852886e+38, "maximum": 3.4028234663852886e+38, "not": {"const": 0}}}}}}
   },
   "$defs": {
+    "reviewId": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+    "reviewString": {"type": "string", "minLength": 1, "pattern": "^[^\\u0000]*$"},
+    "reviewObject": {
+      "type": "object", "required": ["action"], "additionalProperties": false,
+      "properties": {
+        "action": {"type": "string"}, "viaControls": {"type": "boolean"},
+        "expectedId": {"$ref": "#/$defs/reviewId"}, "expectedRevision": {"$ref": "#/$defs/reviewId"},
+        "name": {"$ref": "#/$defs/reviewString", "maxLength": 512},
+        "text": {"type": "string", "maxLength": 16384, "pattern": "^[^\\u0000]*$"},
+        "parent": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+        "localTransform": {"type": "array", "minItems": 16, "maxItems": 16, "items": {"type": "number"}},
+        "path": {"$ref": "#/$defs/reviewString"}, "sourceKey": {"$ref": "#/$defs/reviewString"},
+        "checkpoint": {"$ref": "#/$defs/reviewString"},
+        "endpoints": {"type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": true,
+                      "items": {"$ref": "#/$defs/vec3"}}
+      },
+      "oneOf": [
+        {"properties": {"action": {"const": "createNote"}}, "required": ["name", "text"],
+         "propertyNames": {"enum": ["action", "name", "text", "viaControls", "expectedRevision"]}},
+        {"properties": {"action": {"const": "editNote"}}, "required": ["text"],
+         "propertyNames": {"enum": ["action", "text", "viaControls", "expectedRevision", "expectedId"]}},
+        {"properties": {"action": {"const": "update"}}, "anyOf": [{"required": ["parent"]}, {"required": ["localTransform"]}],
+         "propertyNames": {"enum": ["action", "parent", "localTransform", "viaControls", "expectedRevision", "expectedId"]}},
+        {"properties": {"action": {"enum": ["attach", "rebind", "detach", "duplicate", "delete"]}},
+         "propertyNames": {"enum": ["action", "viaControls", "expectedRevision", "expectedId"]}},
+        {"properties": {"action": {"enum": ["undo", "redo"]}},
+         "propertyNames": {"enum": ["action", "viaControls", "expectedRevision"]}},
+        {"properties": {"action": {"const": "saveProject"}}, "maxProperties": 1},
+        {"properties": {"action": {"const": "addRecording"}}, "required": ["path"], "maxProperties": 2},
+        {"properties": {"action": {"const": "measureDistance"}}, "required": ["endpoints"], "maxProperties": 2},
+        {"properties": {"action": {"enum": ["inspectRelink", "confirmMatchingRelink"]}},
+         "required": ["sourceKey", "path"], "maxProperties": 3},
+        {"properties": {"action": {"const": "recoverCheckpoint"}}, "required": ["checkpoint"], "maxProperties": 2}
+      ]
+    },
     "cameraSelection": {
       "type": "object", "additionalProperties": false, "minProperties": 1, "maxProperties": 1,
       "description": "Select an active authored camera by exact source node index or unique node name, or return to the viewport camera. Selection does not edit a camera definition or add history.",

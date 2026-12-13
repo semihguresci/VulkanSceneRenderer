@@ -64,6 +64,47 @@ TEST(TemporalCapture, ReviewCommandsRetainIdentityGuardsAndRequireTheirOwnFrame)
   EXPECT_THROW((void)CaptureSequence(combined), std::invalid_argument);
 }
 
+TEST(TemporalCapture, ReviewMeasurementsRelinkAndRecoveryRequireExplicitInputs) {
+  using Action = container::temporal::CaptureReviewObject::Action;
+  const auto input = json::parse(R"({"schemaVersion":1,"frames":6,"events":[
+    {"frame":2,"reviewObject":{"action":"measureDistance","endpoints":[[1,2,-3],[4,2,-3]]}},
+    {"frame":3,"reviewObject":{"action":"inspectRelink","sourceKey":"bim","path":"relocated.ifc"}},
+    {"frame":4,"reviewObject":{"action":"confirmMatchingRelink","sourceKey":"bim","path":"relocated.ifc"}},
+    {"frame":5,"reviewObject":{"action":"recoverCheckpoint","checkpoint":"recovery-123"}}
+  ]})");
+  const CaptureSequence sequence(input);
+  const auto ruler = sequence.sample(2).event.reviewObject;
+  ASSERT_TRUE(ruler);
+  EXPECT_EQ(ruler->action, Action::MeasureDistance);
+  EXPECT_EQ(ruler->endpoints[1], glm::dvec3(4, 2, -3));
+  const auto inspect = sequence.sample(3).event.reviewObject;
+  ASSERT_TRUE(inspect);
+  EXPECT_EQ(inspect->action, Action::InspectRelink);
+  EXPECT_EQ(inspect->path, "relocated.ifc");
+  const auto confirm = sequence.sample(4).event.reviewObject;
+  ASSERT_TRUE(confirm);
+  EXPECT_EQ(confirm->action, Action::ConfirmMatchingRelink);
+  EXPECT_EQ(confirm->sourceKey, "bim");
+  const auto recover = sequence.sample(5).event.reviewObject;
+  ASSERT_TRUE(recover);
+  EXPECT_EQ(recover->action, Action::RecoverCheckpoint);
+  EXPECT_EQ(recover->checkpoint, "recovery-123");
+
+  const auto badCommands = json::parse(R"([
+    {"action":"measureDistance"}, {"action":"measureDistance","endpoints":[[1,2,3]]},
+    {"action":"measureDistance","endpoints":[[1,2,3],[1,2,3]]},
+    {"action":"measureDistance","endpoints":[[1,2,3],[true,2,3]]},
+    {"action":"measureDistance","endpoints":[[1,2,3],[1,2]]},
+    {"action":"inspectRelink","path":"a.ifc"}, {"action":"confirmMatchingRelink","path":"","sourceKey":"bim"},
+    {"action":"recoverCheckpoint","checkpoint":""}, {"action":"recoverCheckpoint","checkpoint":"id","path":"other"}
+  ])");
+  for (const auto& command : badCommands) {
+    auto invalid = input;
+    invalid["events"][0]["reviewObject"] = command;
+    EXPECT_THROW((void)CaptureSequence(invalid), std::invalid_argument) << command;
+  }
+}
+
 TEST(TemporalCapture, GeometryUploadCheckpointRequiresAnUnpublishedModel) {
   const auto input = json::parse(R"({"schemaVersion":1,"frames":4,"events":[
     {"frame":2,"guiReload":"incoming.gltf","guiWaitForUploadChunks":2},

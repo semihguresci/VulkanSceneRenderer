@@ -1598,6 +1598,17 @@ public:
   }
   void setReviewProjectUiState(ReviewProjectUiState state);
   [[nodiscard]] ReviewSceneObjectControls& reviewSceneObjectControls() noexcept { return reviewSceneObjectControls_; }
+  [[nodiscard]] bool requestMatchingRelink(std::string sourceKey, std::string path, bool confirm) {
+    if (reviewProjectRequest_ || reviewProjectUiState_.busy) return false;
+    const auto& pending = reviewProjectUiState_.pendingRelink;
+    if (confirm && (!pending || pending->match != ReviewProjectRelinkMatch::Identical ||
+                    pending->sourceKey != sourceKey || pending->replacementPath != path))
+      return false;
+    reviewProjectRequest_ = ReviewProjectRequest{confirm ? ReviewProjectCommand::ConfirmRelink
+                                                         : ReviewProjectCommand::InspectRelink,
+                                                std::move(path), std::move(sourceKey)};
+    return true;
+  }
   [[nodiscard]] std::optional<ReviewProjectRequest> consumeReviewProjectRequest() {
     return std::exchange(reviewProjectRequest_, std::nullopt);
   }
@@ -1609,6 +1620,18 @@ public:
   void openReviewInspectionSheet(std::optional<uint32_t> measurementId = {});
   void drawReviewInspectionSheet(const GuiPanelBounds &workArea);
   void setReviewRecoveryUiState(ReviewRecoveryUiState state);
+  [[nodiscard]] bool requestCheckpointRecovery(const std::string& id, const std::string& manualProject) {
+    if (reviewRecoveryRequest_ || reviewRecoveryUiState_.busy || reviewRecoveryUiState_.dirty ||
+        reviewRecoveryUiState_.nativeSceneDirty)
+      return false;
+    for (const auto& candidate : reviewRecoveryUiState_.candidates) {
+      if (candidate.id == id && !candidate.unavailable && candidate.projectPath == manualProject) {
+        reviewRecoveryRequest_ = ReviewRecoveryRequest{ReviewRecoveryCommand::Recover, id};
+        return true;
+      }
+    }
+    return false;
+  }
   [[nodiscard]] std::optional<ReviewRecoveryRequest> consumeReviewRecoveryRequest() {
     return std::exchange(reviewRecoveryRequest_, std::nullopt);
   }
@@ -1869,6 +1892,9 @@ public:
   void updateMeasurementCandidate(std::optional<MeasurementCandidate> candidate);
   void setMeasurementCandidateAnnotationSource(std::optional<container::util::ReviewMeasurementAnchorSource> source);
   bool commitMeasurementCandidate();
+  [[nodiscard]] bool canStartDistanceMeasurement() const {
+    return measurementMode_ == MeasurementMode::TwoPoint && !measurementEditingIndex_ && measurementPoints_.empty();
+  }
   bool undoMeasurementPoint();
   bool finishMeasurement();
   void cancelMeasurement();

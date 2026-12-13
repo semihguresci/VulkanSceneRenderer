@@ -1166,6 +1166,9 @@ add_custom_test(scene_lighting_defaults_tests
 )
 
 if(Python3_Interpreter_FOUND)
+    add_test(NAME candidate_qualification_tests
+        COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/candidate_qualification_tests.py")
+    set_tests_properties(candidate_qualification_tests PROPERTIES LABELS "cpu;packaging" TIMEOUT 60)
     add_test(NAME renderer_launch_cli_tests
         COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/renderer_launch_cli_tests.py"
             --exe "$<TARGET_FILE:VulkanSceneRenderer>")
@@ -4443,6 +4446,11 @@ if(WIN32)
                 -TestWorkDirectory "${CMAKE_BINARY_DIR}/selected-dependency-package-tests")
         set_tests_properties(windows_package_selected_dependencies_tests PROPERTIES
             LABELS "packaging;dependencies" TIMEOUT 90)
+        add_test(NAME windows_package_shaders_tests
+            COMMAND "${CONTAINER_PACKAGE_PWSH}" -NoProfile -File
+                "${TEST_CMAKE_DIR}/windows_package_shaders_tests.ps1"
+                -TestWorkDirectory "${CMAKE_BINARY_DIR}/shader-package-tests")
+        set_tests_properties(windows_package_shaders_tests PROPERTIES LABELS "packaging;shaders" TIMEOUT 90)
         add_test(NAME windows_package_tinyusdz_tests
             COMMAND "${CONTAINER_PACKAGE_PWSH}" -NoProfile -File
                 "${TEST_CMAKE_DIR}/windows_package_tinyusdz_tests.ps1"

@@ -52,7 +52,8 @@ if ($Profile -eq 'baseline') {
         'renderer_launch_description', 'renderer_launch_cli_tests',
         'renderer_lighting_cli_tests', 'render_queue_tests', 'container_version_consumer', 'sensor_capture_recipe_tests',
         'sensor_capture_batch_tests', 'installed_capture_api_cpu_regression', 'vulkan_diagnostics_tests',
-        'windows_package_selected_dependencies_tests', 'windows_package_tinyusdz_tests')
+        'windows_package_selected_dependencies_tests', 'windows_package_tinyusdz_tests',
+        'candidate_qualification_tests', 'windows_package_shaders_tests')
 } else {
     if ($options.ENABLE_VIDEO_DECODER -ne 'ON' -or -not $VideoFixtures -or
         -not (Test-Path -LiteralPath (Join-Path $VideoFixtures 'manifest.json') -PathType Leaf)) {
