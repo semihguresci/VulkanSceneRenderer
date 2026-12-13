@@ -21,7 +21,7 @@
 #include "Container/renderer/bim/BimMetadataIndex.h"
 #include "Container/renderer/bim/BimStatisticsCache.h"
 #include "Container/renderer/picking/PickClip.h"
-#include "Container/renderer/scene/SceneController.h"
+#include "Container/renderer/resources/SceneBufferUpload.h"
 #include "Container/robotics/BimSensorLabels.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/FileLoader.h"
@@ -6660,7 +6660,7 @@ void BimManager::prepareDrawCompaction(
     slot.uploadScratch[index] = gpuCommand;
   }
 
-  SceneController::writeToBuffer(
+  scene_buffer::writeToBuffer(
       allocationManager_, slot.inputBuffer, slot.uploadScratch.data(),
       sizeof(container::gpu::GpuDrawIndexedIndirectCommand) * inputDrawCount);
 
@@ -7094,8 +7094,8 @@ void BimManager::resizeObjectFrames(uint32_t imageCount) {
   try {
     for (auto& buffer : buffers) {
       size_t capacity = 0;
-      SceneController::ensureObjectBufferCapacity(allocationManager_, buffer, capacity, objectData_.size());
-      SceneController::writeToBuffer(allocationManager_, buffer,
+      scene_buffer::ensureObjectBufferCapacity(allocationManager_, buffer, capacity, objectData_.size());
+      scene_buffer::writeToBuffer(allocationManager_, buffer,
           objectData_.data(), sizeof(container::gpu::ObjectData) * objectData_.size());
     }
     if (visibilityDescriptorPool_) resizeVisibilityFrames(imageCount);
@@ -7129,7 +7129,7 @@ void BimManager::uploadObjectFrame(uint32_t imageIndex,
   auto* mapped = static_cast<std::byte*>(buffer.allocation_info.pMappedData);
   if (temporal || snapshot.temporal || snapshot.revision < fullObjectRevision_ || !mapped) {
     const auto objects = temporal ? temporalObjects : std::span<const container::gpu::ObjectData>(objectData_);
-    SceneController::writeToBuffer(allocationManager_, buffer, objects.data(), objects.size_bytes());
+    scene_buffer::writeToBuffer(allocationManager_, buffer, objects.data(), objects.size_bytes());
   } else {
     // Physics edits typically change only a few product fragments. Flush the
     // contiguous records that changed since this image's last acquire.

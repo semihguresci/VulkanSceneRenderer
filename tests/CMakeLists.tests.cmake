@@ -253,6 +253,7 @@ endif()
 include("${CMAKE_CURRENT_LIST_DIR}/TestDependencies.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/CpuComponents.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/platform/VulkanContext.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/platform/SceneRuntime.cmake")
 
 add_executable(asl_pose_replay_tests ${CMAKE_SOURCE_DIR}/tests/asl/pose_replay_tests.cpp)
 target_link_libraries(asl_pose_replay_tests PRIVATE VulkanSceneRenderer_asl_pose GTest::gtest)
@@ -992,7 +993,7 @@ set_property(TEST ddgi_manager_gpu_tests PROPERTY REQUIRED_FILES
 
 add_custom_test(scene_merge_generation_gpu_tests
     ${CMAKE_SOURCE_DIR}/tests/renderer/scene/scene_merge_generation_gpu_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_scene
+    VulkanSceneRenderer_scene Dep_Windowing
 )
 set_tests_properties(scene_merge_generation_gpu_tests PROPERTIES
     LABELS "requires-vulkan;requires-display;gltf;scene;merge"
@@ -2238,7 +2239,7 @@ set_tests_properties(camera_pose_scene_generation_gpu_tests PROPERTIES
     LABELS "requires-vulkan;requires-display;gltf;camera;authoring" TIMEOUT 180 RUN_SERIAL TRUE)
 add_custom_test(camera_view_pose_generation_gpu_tests
     ${CMAKE_SOURCE_DIR}/tests/renderer/scene/camera_view_pose_generation_gpu_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_scene)
+    VulkanSceneRenderer_scene Dep_Windowing)
 target_compile_definitions(camera_view_pose_generation_gpu_tests PRIVATE
     CONTAINER_CAMERA_PROJECTION_SHADER_PATH="${CONTAINER_CAMERA_PROJECTION_SPIRV}")
 add_dependencies(camera_view_pose_generation_gpu_tests shaders_all)
@@ -2777,7 +2778,7 @@ add_custom_test(material_sampler_key_tests
 
 add_custom_test(material_sampler_gpu_tests
     ${TEST_RENDERER_CORE_DIR}/material_sampler_gpu_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_gpu_resource VulkanSceneRenderer_geometry
+    VulkanSceneRenderer_gpu_resource VulkanSceneRenderer_geometry Dep_Windowing
 )
 target_compile_definitions(material_sampler_gpu_tests PRIVATE
     CONTAINER_MATERIAL_SAMPLER_SHADER_DIR="${CMAKE_BINARY_DIR}")
@@ -2799,7 +2800,7 @@ add_custom_command(
 add_custom_target(extended_pbr_contract_shader DEPENDS "${EXTENDED_PBR_CONTRACT_SPIRV}")
 add_custom_test(extended_pbr_gpu_tests
     ${TEST_RENDERER_CORE_DIR}/extended_pbr_gpu_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_gpu_resource VulkanSceneRenderer_geometry nlohmann_json::nlohmann_json
+    VulkanSceneRenderer_gpu_resource VulkanSceneRenderer_geometry nlohmann_json::nlohmann_json Dep_Windowing
 )
 target_compile_definitions(extended_pbr_gpu_tests PRIVATE
     CONTAINER_EXTENDED_PBR_SHADER_DIR="${CMAKE_BINARY_DIR}"
@@ -2833,7 +2834,7 @@ endforeach()
 add_custom_target(extended_pbr_resolve_contract_shader DEPENDS ${EXTENDED_PBR_RESOLVE_OUTPUTS})
 add_custom_test(extended_pbr_resolve_gpu_tests
     ${TEST_RENDERER_CORE_DIR}/extended_pbr_resolve_gpu_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_gpu_resource VulkanSceneRenderer_geometry)
+    VulkanSceneRenderer_gpu_resource VulkanSceneRenderer_geometry Dep_Windowing)
 target_compile_definitions(extended_pbr_resolve_gpu_tests PRIVATE
     CONTAINER_EXTENDED_PBR_SHADER_DIR="${CMAKE_BINARY_DIR}")
 add_dependencies(extended_pbr_resolve_gpu_tests extended_pbr_resolve_contract_shader)
@@ -2842,7 +2843,7 @@ set_tests_properties(extended_pbr_resolve_gpu_tests PROPERTIES
 
 add_custom_test(texture_upload_gpu_tests
     ${TEST_RENDERER_CORE_DIR}/texture_upload_gpu_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_gpu_resource VulkanSceneRenderer_geometry
+    VulkanSceneRenderer_gpu_resource VulkanSceneRenderer_geometry Dep_Windowing
 )
 set_tests_properties(texture_upload_gpu_tests PROPERTIES
     LABELS "requires-vulkan;materials;textures" RUN_SERIAL TRUE TIMEOUT 120)

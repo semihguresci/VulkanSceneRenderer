@@ -4,7 +4,7 @@
 #include "Container/renderer/pipeline/PipelineRegistry.h"
 #include "Container/renderer/resources/FrameResourceRegistry.h"
 #include "Container/renderer/scene/DrawCommand.h"
-#include "Container/utility/GuiManager.h"
+#include "Container/renderer/core/RenderDisplay.h"
 #include "Container/utility/SceneData.h"
 
 #include <gtest/gtest.h>
@@ -389,7 +389,7 @@ TEST(ForwardRasterLightingPassRecorderTests,
   EXPECT_TRUE(readiness.ready);
   EXPECT_EQ(readiness.skipReason, RenderPassSkipReason::None);
 
-  using Mode = container::ui::GBufferViewMode;
+  using Mode = container::renderer::GBufferViewMode;
   params.bim.draws.transparentDrawCommands = &transparentBimDraws;
   params.debug.displayMode = static_cast<uint32_t>(Mode::ShadowCascades);
   EXPECT_TRUE(checkForwardRasterLightingPassReadiness(params).ready);

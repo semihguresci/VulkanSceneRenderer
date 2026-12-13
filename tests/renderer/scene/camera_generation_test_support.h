@@ -114,7 +114,7 @@ class CameraProjectionGenerationGpu:public ::testing::Test {
   }
   void load(tinygltf::Model source) {
     const auto path=temp/"camera.glb";tinygltf::TinyGLTF writer;if(!writer.WriteGltfSceneToFile(&source,path.string(),true,true,true,true)) throw std::runtime_error("Cannot write camera fixture");
-    player.reset();manager.reset();graph=SceneGraph{};manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::app::AppConfig{});
+    player.reset();manager.reset();graph=SceneGraph{};manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::renderer::SceneOptions{});
     manager->initialize(path.string(),1,2);manager->populateSceneGraph(graph);
     const auto importedRoots=graph.rootNodes();
     const auto editor=graph.createNode(glm::mat4(1),0,false,SceneGraph::kInvalidNode,"Scene Root");

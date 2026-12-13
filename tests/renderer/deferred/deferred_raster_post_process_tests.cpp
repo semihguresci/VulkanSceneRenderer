@@ -1,7 +1,7 @@
 #include "Container/renderer/deferred/DeferredRasterPostProcess.h"
 
 #include "Container/renderer/deferred/DeferredRasterFrameState.h"
-#include "Container/utility/GuiManager.h"
+#include "Container/renderer/core/RenderDisplay.h"
 
 #include <gtest/gtest.h>
 
@@ -169,7 +169,7 @@ TEST(DeferredRasterPostProcessTests, IncludesShadowSplitsOnlyWhenRequested) {
 
 TEST(DeferredRasterPostProcessTests, FrameStateAppliesDisplayModePolicy) {
   DeferredPostProcessFrameInputs inputs{};
-  inputs.displayMode = container::ui::GBufferViewMode::Overview;
+  inputs.displayMode = container::renderer::GBufferViewMode::Overview;
   inputs.bloomPassActive = true;
   inputs.bloomReady = true;
   inputs.bloomEnabled = true;
@@ -190,7 +190,7 @@ TEST(DeferredRasterPostProcessTests, FrameStateAppliesDisplayModePolicy) {
   EXPECT_EQ(overviewState.pushConstants.depthSliceCount,
             container::gpu::kClusterDepthSlices);
 
-  inputs.displayMode = container::ui::GBufferViewMode::Lit;
+  inputs.displayMode = container::renderer::GBufferViewMode::Lit;
   const auto litState = buildDeferredPostProcessFrameState(inputs);
   EXPECT_TRUE(litState.bloomActive);
   EXPECT_TRUE(litState.tileCullActive);
@@ -208,14 +208,14 @@ TEST(DeferredRasterPostProcessTests, FrameStateUsesShadowDebugModesForSplits) {
   }
 
   DeferredPostProcessFrameInputs inputs{};
-  inputs.displayMode = container::ui::GBufferViewMode::Lit;
+  inputs.displayMode = container::renderer::GBufferViewMode::Lit;
   inputs.shadowData = &shadowData;
   const auto litState = buildDeferredPostProcessFrameState(inputs);
 
-  inputs.displayMode = container::ui::GBufferViewMode::Overview;
+  inputs.displayMode = container::renderer::GBufferViewMode::Overview;
   const auto overviewState = buildDeferredPostProcessFrameState(inputs);
 
-  inputs.displayMode = container::ui::GBufferViewMode::ShadowTexelDensity;
+  inputs.displayMode = container::renderer::GBufferViewMode::ShadowTexelDensity;
   const auto shadowDebugState = buildDeferredPostProcessFrameState(inputs);
 
   for (uint32_t i = 0; i < container::gpu::kShadowCascadeCount; ++i) {
@@ -229,7 +229,7 @@ TEST(DeferredRasterPostProcessTests, FrameStateUsesShadowDebugModesForSplits) {
 
 TEST(DeferredRasterPostProcessTests,
      OverviewModeRequestsInputsForEmbeddedDebugPanels) {
-  const auto overview = container::ui::GBufferViewMode::Overview;
+  const auto overview = container::renderer::GBufferViewMode::Overview;
 
   EXPECT_TRUE(displayModeRecordsShadowAtlas(overview));
   EXPECT_TRUE(displayModeRecordsTileCull(overview));
@@ -254,8 +254,8 @@ TEST(DeferredRasterPostProcessTests,
   params.bim.nativeCurveDraws.opaqueDrawCommands = &curves;
   params.bim.primitivePasses.curves.enabled = true;
   params.bim.primitivePasses.curves.depthTest = true;
-  const auto overview = container::ui::GBufferViewMode::Overview;
-  const auto reactive = container::ui::GBufferViewMode::TemporalReactive;
+  const auto overview = container::renderer::GBufferViewMode::Overview;
+  const auto reactive = container::renderer::GBufferViewMode::TemporalReactive;
 
   EXPECT_TRUE(shouldRecordTransparentOit(params, nullptr, overview));
   EXPECT_TRUE(shouldRecordTransparentOit(params, nullptr, reactive));
@@ -267,15 +267,15 @@ TEST(DeferredRasterPostProcessTests,
 
 TEST(DeferredRasterPostProcessTests,
      HeadlessDisplayModeUsesExplicitFallbackWhenGuiIsUnavailable) {
-  EXPECT_EQ(currentDisplayMode(nullptr, container::ui::GBufferViewMode::Lit),
-            container::ui::GBufferViewMode::Lit);
+  EXPECT_EQ(currentDisplayMode(nullptr, container::renderer::GBufferViewMode::Lit),
+            container::renderer::GBufferViewMode::Lit);
 
   std::vector<container::renderer::DrawCommand> transparentDraws(1);
   FrameRecordParams params{};
   params.draws.transparentDrawCommands = &transparentDraws;
 
   EXPECT_FALSE(shouldRecordTransparentOit(
-      params, nullptr, container::ui::GBufferViewMode::ShadowTexelDensity));
+      params, nullptr, container::renderer::GBufferViewMode::ShadowTexelDensity));
 }
 
 TEST(DeferredRasterPostProcessTests,

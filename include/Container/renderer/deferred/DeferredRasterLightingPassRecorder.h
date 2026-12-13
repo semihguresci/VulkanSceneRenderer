@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Container/renderer/core/RenderOverlay.h"
 #include "Container/common/CommonVulkan.h"
 
 #include <array>
@@ -10,25 +11,18 @@ namespace container::scene {
 class BaseCamera;
 } // namespace container::scene
 
-namespace container::ui {
-class GuiManager;
-enum class GBufferViewMode : uint32_t;
-} // namespace container::ui
-
 namespace container::renderer {
 
 class DebugOverlayRenderer;
 class LightingManager;
-class SceneController;
 struct FrameRecordParams;
 
 struct DeferredRasterLightingPassServices {
   VkExtent2D framebufferExtent{};
   const LightingManager *lightingManager{nullptr};
-  const SceneController *sceneController{nullptr};
   const container::scene::BaseCamera *camera{nullptr};
-  const container::ui::GuiManager *guiManager{nullptr};
-  std::optional<container::ui::GBufferViewMode> fallbackDisplayMode{};
+  const RenderOverlay *overlay{nullptr};
+  std::optional<GBufferViewMode> fallbackDisplayMode{};
   const DebugOverlayRenderer *debugOverlay{nullptr};
   bool tileCullPassActive{false};
   bool screenReflectionsPassActive{false};

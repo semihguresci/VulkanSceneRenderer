@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Container/app/AppConfig.h"
 #include "Container/app/BimTwinHistoryReplay.h"
 #include "Container/robotics/BimSensorLabels.h"
 #include "Container/robotics/OpticalFlow.h"
@@ -153,9 +154,6 @@ struct PhysicsBodySettings;
 }
 
 // Forward declarations — full headers are only needed in RendererFrontend.cpp.
-namespace container::app {
-struct AppConfig;
-} // namespace container::app
 
 namespace container::renderer {
 struct BopGeometry;
@@ -270,9 +268,8 @@ struct RendererFrontendCreateInfo {
   container::window::InputManager *inputManager{nullptr};
 };
 
-// RendererFrontend owns the renderer-facing lifetime graph. The application
-// handles window/input setup, while this class creates render passes, frame
-// resources, scene systems, pipelines, and per-frame submission state.
+// Desktop adapter. Composes application settings, editor state, input and
+// presentation with the window-independent renderer runtime.
 class RendererFrontend {
 public:
   explicit RendererFrontend(RendererFrontendCreateInfo info);

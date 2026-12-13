@@ -271,7 +271,7 @@ TEST(RenderTechniqueRegistry, DefaultRegistryRegistersDeferredAndForwardRaster) 
 
 TEST(RenderTechniqueRegistry, BimPlanPresentationFollowsDepthAndDisplayMode) {
   using namespace container::renderer;
-  using container::ui::GBufferViewMode;
+  using container::renderer::GBufferViewMode;
   for (const auto technique : {RenderTechniqueId::RayTracing, RenderTechniqueId::PathTracing}) {
     EXPECT_EQ(bimFloorPlanViewportRoute(technique, GBufferViewMode::Lit, true),
               BimFloorPlanViewportRoute::PresentationOverlay);

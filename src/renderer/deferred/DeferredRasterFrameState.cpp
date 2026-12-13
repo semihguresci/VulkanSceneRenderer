@@ -1,11 +1,11 @@
 #include "Container/renderer/deferred/DeferredRasterFrameState.h"
+#include "Container/renderer/core/RenderOverlay.h"
 #include "Container/renderer/bim/BimLightingOverlayRecorder.h"
 
 #include "Container/renderer/deferred/DeferredRasterPipelineBridge.h"
 #include "Container/renderer/deferred/DeferredRasterResourceBridge.h"
 #include "Container/renderer/effects/OitManager.h"
 #include "Container/renderer/effects/ScreenReflectionPass.h"
-#include "Container/utility/GuiManager.h"
 
 #include <algorithm>
 #include <cmath>
@@ -76,55 +76,55 @@ bool hasBimTransparentGeometry(const FrameRecordParams &p) {
          bimScene.indexSlice.buffer != VK_NULL_HANDLE && hasTransparent;
 }
 
-container::ui::GBufferViewMode
-currentDisplayMode(const container::ui::GuiManager *guiManager) {
-  return currentDisplayMode(guiManager,
-                            container::ui::GBufferViewMode::Overview);
+GBufferViewMode
+currentDisplayMode(const RenderOverlay *overlay) {
+  return currentDisplayMode(overlay,
+                            GBufferViewMode::Overview);
 }
 
-container::ui::GBufferViewMode
-currentDisplayMode(const container::ui::GuiManager *guiManager,
-                   container::ui::GBufferViewMode fallbackDisplayMode) {
-  return guiManager ? guiManager->gBufferViewMode() : fallbackDisplayMode;
+GBufferViewMode
+currentDisplayMode(const RenderOverlay *overlay,
+                   GBufferViewMode fallbackDisplayMode) {
+  return overlay ? overlay->gBufferViewMode() : fallbackDisplayMode;
 }
 
-bool displayModeRecordsShadowAtlas(container::ui::GBufferViewMode mode) {
+bool displayModeRecordsShadowAtlas(GBufferViewMode mode) {
   return static_cast<uint32_t>(mode) >= 100u ||
-         mode == container::ui::GBufferViewMode::Lit ||
-         mode == container::ui::GBufferViewMode::Overview;
+         mode == GBufferViewMode::Lit ||
+         mode == GBufferViewMode::Overview;
 }
 
-bool displayModeRecordsTileCull(container::ui::GBufferViewMode mode) {
+bool displayModeRecordsTileCull(GBufferViewMode mode) {
   return static_cast<uint32_t>(mode) >= 100u ||
-         mode == container::ui::GBufferViewMode::Lit ||
-         mode == container::ui::GBufferViewMode::Overview ||
-         mode == container::ui::GBufferViewMode::TileLightHeatMap;
+         mode == GBufferViewMode::Lit ||
+         mode == GBufferViewMode::Overview ||
+         mode == GBufferViewMode::TileLightHeatMap;
 }
 
-bool displayModeRecordsGtao(container::ui::GBufferViewMode mode) {
+bool displayModeRecordsGtao(GBufferViewMode mode) {
   return static_cast<uint32_t>(mode) >= 100u ||
-         mode == container::ui::GBufferViewMode::Lit ||
-         mode == container::ui::GBufferViewMode::Overview;
+         mode == GBufferViewMode::Lit ||
+         mode == GBufferViewMode::Overview;
 }
 
-bool displayModeRecordsExposureAdaptation(container::ui::GBufferViewMode mode) {
+bool displayModeRecordsExposureAdaptation(GBufferViewMode mode) {
   return static_cast<uint32_t>(mode) >= 100u ||
-         mode == container::ui::GBufferViewMode::Lit ||
-         mode == container::ui::GBufferViewMode::Overview;
+         mode == GBufferViewMode::Lit ||
+         mode == GBufferViewMode::Overview;
 }
 
-bool displayModeRecordsBloom(container::ui::GBufferViewMode mode) {
+bool displayModeRecordsBloom(GBufferViewMode mode) {
   return static_cast<uint32_t>(mode) >= 100u ||
-         mode == container::ui::GBufferViewMode::Lit ||
-         mode == container::ui::GBufferViewMode::Overview;
+         mode == GBufferViewMode::Lit ||
+         mode == GBufferViewMode::Overview;
 }
 
 namespace {
 
-bool displayModeRecordsOit(container::ui::GBufferViewMode mode) {
-  using Mode = container::ui::GBufferViewMode;
+bool displayModeRecordsOit(GBufferViewMode mode) {
+  using Mode = GBufferViewMode;
   return mode == Mode::Lit || mode == Mode::Overview ||
-         container::ui::isOitDiagnosticView(mode) || mode >= Mode::TemporalVelocity;
+         isOitDiagnosticView(mode) || mode >= Mode::TemporalVelocity;
 }
 
 float finiteOr(float value, float fallback) {
@@ -158,19 +158,19 @@ sanitizeExposureSettings(container::gpu::ExposureSettings settings) {
 
 bool rasterFrameAllowsOit(const FrameRecordParams &p) {
   return !p.debug.fullWireframe() &&
-         displayModeRecordsOit(static_cast<container::ui::GBufferViewMode>(p.debug.displayMode));
+         displayModeRecordsOit(static_cast<GBufferViewMode>(p.debug.displayMode));
 }
 
 bool shouldRecordTransparentOit(const FrameRecordParams &p,
-                                const container::ui::GuiManager *guiManager) {
-  return shouldRecordTransparentOit(p, guiManager,
-                                    container::ui::GBufferViewMode::Overview);
+                                const RenderOverlay *overlay) {
+  return shouldRecordTransparentOit(p, overlay,
+                                    GBufferViewMode::Overview);
 }
 
 bool shouldRecordTransparentOit(
-    const FrameRecordParams &p, const container::ui::GuiManager *guiManager,
-    container::ui::GBufferViewMode fallbackDisplayMode) {
-  const auto displayMode = currentDisplayMode(guiManager, fallbackDisplayMode);
+    const FrameRecordParams &p, const RenderOverlay *overlay,
+    GBufferViewMode fallbackDisplayMode) {
+  const auto displayMode = currentDisplayMode(overlay, fallbackDisplayMode);
   if (!displayModeRecordsOit(displayMode) || capturesRawScreenReflectionDiagnostic(p)) {
     return false;
   }

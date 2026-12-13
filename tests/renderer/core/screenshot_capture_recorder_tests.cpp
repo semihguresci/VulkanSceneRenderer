@@ -1,7 +1,10 @@
 #include "Container/renderer/core/ScreenshotCaptureRecorder.h"
+#include "Container/renderer/core/SceneDataCapture.h"
+#include "Container/utility/SceneGraph.h"
 #include "Container/utility/CaptureOutputBundle.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <array>
 #include <chrono>
@@ -35,6 +38,35 @@ VkImage fakeSwapChainImage() {
 
 VkBuffer fakeReadbackBuffer() {
   return reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(0x3));
+}
+
+TEST(SceneDataCapture, RasterRowsMapVisibleIdsToTheSubmittedScene) {
+  using container::renderer::encodeSceneDataCapture;
+  using container::renderer::SceneDataCapturePixel;
+  using container::scene::SceneGraph;
+
+  SceneGraph graph;
+  const auto first = graph.createNode(glm::mat4(1), 0, true, 0, "Hidden");
+  const auto second = graph.createNode(glm::mat4(1), 0, true, 1, "Visible");
+  graph.getNode(second)->sourceNodeIndex = 42;
+  // Raster row zero deliberately maps to the second scene node.
+  const std::array rows{second, first};
+  std::array<SceneDataCapturePixel, 2> pixels{{{}, {1, 0, 0, 1, 1}}};
+  const auto frame = encodeSceneDataCapture(pixels, 2, 1, rows, graph);
+  ASSERT_FALSE(frame.exrBytes().empty());
+  const auto lookup = nlohmann::json::parse(frame.lookupJson);
+  const auto& objects = lookup.at("objects");
+  ASSERT_EQ(objects.size(), 1u);
+  EXPECT_EQ(objects[0].at("id"), 1);
+  EXPECT_EQ(objects[0].at("graphNode"), second);
+  EXPECT_EQ(objects[0].at("sourceNode"), 42);
+  EXPECT_EQ(objects[0].at("name"), "Visible");
+
+  pixels[1].objectId = 3;
+  EXPECT_THROW((void)encodeSceneDataCapture(pixels, 2, 1, rows, graph), std::runtime_error);
+  pixels[1].objectId = 1;
+  graph.getNode(second)->retired = true;
+  EXPECT_THROW((void)encodeSceneDataCapture(pixels, 2, 1, rows, graph), std::runtime_error);
 }
 
 TEST(ScreenshotCaptureRecorderTests, RejectsIncompleteCopyInputs) {

@@ -153,6 +153,10 @@ if(ENABLE_GLTF_DRACO)
     container_stage_runtime_dlls(ContainerDracoWorker)
 endif()
 
+if(CONTAINER_RUNTIME_ONLY)
+    return()
+endif()
+
 add_library(VulkanSceneRenderer_openvdb_processing
     OpenVdbProcessing.cpp
     OpenVdbParticles.cpp

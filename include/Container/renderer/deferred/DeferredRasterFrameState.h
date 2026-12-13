@@ -1,15 +1,11 @@
 #pragma once
 
+#include "Container/renderer/core/RenderOverlay.h"
 #include "Container/renderer/core/FrameRecorder.h"
 
 #include <array>
 #include <cstdint>
 #include <vector>
-
-namespace container::ui {
-class GuiManager;
-enum class GBufferViewMode : uint32_t;
-}  // namespace container::ui
 
 namespace container::renderer {
 
@@ -24,31 +20,31 @@ namespace container::renderer {
 [[nodiscard]] std::array<const FrameDrawLists*, 3> bimSurfaceDrawListSet(
     const FrameBimResources& bim);
 
-[[nodiscard]] container::ui::GBufferViewMode currentDisplayMode(
-    const container::ui::GuiManager* guiManager);
-[[nodiscard]] container::ui::GBufferViewMode currentDisplayMode(
-    const container::ui::GuiManager* guiManager,
-    container::ui::GBufferViewMode fallbackDisplayMode);
+[[nodiscard]] GBufferViewMode currentDisplayMode(
+    const RenderOverlay* overlay);
+[[nodiscard]] GBufferViewMode currentDisplayMode(
+    const RenderOverlay* overlay,
+    GBufferViewMode fallbackDisplayMode);
 [[nodiscard]] bool displayModeRecordsShadowAtlas(
-    container::ui::GBufferViewMode mode);
+    GBufferViewMode mode);
 [[nodiscard]] bool displayModeRecordsTileCull(
-    container::ui::GBufferViewMode mode);
-[[nodiscard]] bool displayModeRecordsGtao(container::ui::GBufferViewMode mode);
+    GBufferViewMode mode);
+[[nodiscard]] bool displayModeRecordsGtao(GBufferViewMode mode);
 [[nodiscard]] bool displayModeRecordsExposureAdaptation(
-    container::ui::GBufferViewMode mode);
+    GBufferViewMode mode);
 [[nodiscard]] bool displayModeRecordsBloom(
-    container::ui::GBufferViewMode mode);
+    GBufferViewMode mode);
 
 [[nodiscard]] container::gpu::ExposureSettings sanitizeExposureSettings(
     container::gpu::ExposureSettings settings);
 [[nodiscard]] bool rasterFrameAllowsOit(const FrameRecordParams &p);
 [[nodiscard]] bool shouldRecordTransparentOit(
     const FrameRecordParams& p,
-    const container::ui::GuiManager* guiManager);
+    const RenderOverlay* overlay);
 [[nodiscard]] bool shouldRecordTransparentOit(
     const FrameRecordParams& p,
-    const container::ui::GuiManager* guiManager,
-    container::ui::GBufferViewMode fallbackDisplayMode);
+    const RenderOverlay* overlay,
+    GBufferViewMode fallbackDisplayMode);
 
 [[nodiscard]] RenderPassReadiness renderPassReady();
 [[nodiscard]] RenderPassReadiness renderPassNotNeeded();

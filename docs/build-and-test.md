@@ -89,11 +89,49 @@ build, `ENABLE_PHYSICS` and `ENABLE_ROBOTICS_URDF` independently select
 Jolt simulation and TinyXML2-based URDF support. Enabling both adds
 URDF physics bindings. The importer fixtures remain in the desktop suite.
 
+## Offscreen scene runtime
+
+Use `runtime-release` to build the shared C++23 scene library and its external
+host. The host submits opaque indexed meshes and a view-projection matrix,
+then reads back a depth-tested image with a diagnostic color per object.
+The [runtime contract and installation guide](adr/0002-vulkan-runtime-boundary.md)
+covers the public API, supported inputs, threading, failure recovery and how
+to build a consumer from the installed example.
+
+From the repository root in an x64 Visual Studio developer shell, use
+CMake 3.27+, Ninja, Python 3.10+, a Vulkan 1.4 SDK, `slangc` and a bootstrapped
+`VCPKG_ROOT`. Use a separate build directory for each profile. The preset
+sets `CONTAINER_RUNTIME_ONLY=ON` before vcpkg runs and selects the
+`vulkan-context` and `renderer` features. It omits GLFW, ImGui and the editor.
+
+```powershell
+cmake --preset runtime-release
+$build = 'out/build/runtime-release'
+cmake --build $build --target scene_runtime_host --parallel 4
+ctest --test-dir $build -C Release -R '^(scene_runtime_boundaries|installed_scene_runtime)$' --no-tests=error --output-on-failure
+cmake --install $build --config Release --component RuntimeSdk --prefix "$PWD/out/install/runtime-release"
+```
+
+These two checks run without a GPU. The
+[boundary checker](../tests/platform/check_scene_runtime_boundary.py)
+inspects the generated target graph, compiled source ownership, resolved
+link dependencies and public includes. The installation check relocates
+the package and builds the example from the new prefix.
+
+On a compatible Vulkan device, make the Khronos validation layer available
+and run the GPU regression. CTest also runs the installation fixture so
+the test can compare captures from the in-tree and relocated hosts.
+
+```powershell
+$env:CONTAINER_RUN_GPU_SCENE_RUNTIME = '1'
+ctest --test-dir $build -C Release -R '^scene_runtime_gpu$' --no-tests=error --output-on-failure -V
+```
+
 ## Vulkan context without desktop dependencies
 
 The [Vulkan host example](../tests/platform/vulkan_context_lifecycle.cpp)
 submits offscreen frames with the desktop renderer's context and command
-buffers. See [ADR 0002](adr/0002-vulkan-runtime-boundary.md) for the build,
+buffers. See [ADR 0002](adr/0002-vulkan-runtime-boundary.md#context-only-profile) for the build,
 GPU checks, supported scope and lifetime rules. This profile requires Vulkan
 1.4 and omits the editor, shader compiler and model importers.
 

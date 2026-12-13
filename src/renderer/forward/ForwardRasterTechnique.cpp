@@ -1,4 +1,5 @@
 #include "Container/renderer/forward/ForwardRasterTechnique.h"
+#include "Container/renderer/core/RenderOverlay.h"
 #include "Container/renderer/raytracing/RayShadowManager.h"
 #include "Container/renderer/lighting/DdgiManager.h"
 #include "Container/renderer/temporal/TemporalManager.h"
@@ -41,7 +42,6 @@
 #include "Container/renderer/shadow/ShadowManager.h"
 #include "Container/renderer/shadow/ShadowPassRecorder.h"
 #include "Container/renderer/shadow/ShadowPipelineBridge.h"
-#include "Container/utility/GuiManager.h"
 #include "Container/utility/SceneData.h"
 
 #include <algorithm>
@@ -901,7 +901,7 @@ void recordForwardRasterExposureAdaptation(
   }
 
   recordForwardRasterSceneColorReadBarrier(cmd, p);
-  const auto extent = sharedContext.swapchainExtent();
+  const auto extent = sharedContext.targetExtent();
   exposureManager->dispatch(
       p.runtime.imageIndex, cmd,
       temporalSceneColorView(
@@ -936,7 +936,7 @@ void recordForwardRasterBloom(
   }
 
   recordForwardRasterSceneColorReadBarrier(cmd, p);
-  const auto extent = sharedContext.swapchainExtent();
+  const auto extent = sharedContext.targetExtent();
   bloomManager->dispatch(
       cmd, p.runtime.imageIndex,
       temporalSceneColorView(
@@ -948,9 +948,9 @@ void recordForwardRasterBloom(
     const FrameRecordParams &p,
     const DeferredRasterFrameGraphContext &sharedContext) {
   const LightingManager *lightingManager = sharedContext.lightingManager();
-  const container::ui::GuiManager *guiManager = sharedContext.guiManager();
-  if (lightingManager == nullptr || guiManager == nullptr ||
-      !guiManager->showLightGizmos()) {
+  const RenderOverlay *overlay = sharedContext.overlay();
+  if (lightingManager == nullptr || overlay == nullptr ||
+      !overlay->showLightGizmos()) {
     return false;
   }
   return lightingManager->lightGizmoIconsReady() &&
@@ -1020,7 +1020,7 @@ void recordForwardRasterTransformGizmoOverlay(VkCommandBuffer cmd,
 [[nodiscard]] RenderPassReadiness forwardRasterPostProcessReadiness(
     const FrameRecordParams &p,
     const DeferredRasterFrameGraphContext &sharedContext) {
-  const VkExtent2D extent = sharedContext.swapchainExtent();
+  const VkExtent2D extent = sharedContext.targetExtent();
   const auto descriptorSets = forwardRasterPostProcessDescriptorSets(p);
   const bool descriptorSetsReady =
       std::ranges::all_of(descriptorSets, [](VkDescriptorSet descriptorSet) {
@@ -1047,7 +1047,7 @@ void recordForwardRasterTransformGizmoOverlay(VkCommandBuffer cmd,
 void recordForwardRasterPostProcessPass(
     VkCommandBuffer cmd, const FrameRecordParams &p,
     const DeferredRasterFrameGraphContext &sharedContext) {
-  const VkExtent2D extent = sharedContext.swapchainExtent();
+  const VkExtent2D extent = sharedContext.targetExtent();
   const auto postProcessSets = forwardRasterPostProcessDescriptorSets(p);
   const container::gpu::ExposureSettings exposureSettings =
       sanitizeExposureSettings(p.postProcess.exposureSettings);
@@ -1068,7 +1068,7 @@ void recordForwardRasterPostProcessPass(
        .descriptorSets = postProcessSets,
        .frameInputs =
            {.displayMode = isReferenceRayTechnique(p.runtime.activeTechnique)
-                ? static_cast<container::ui::GBufferViewMode>(p.debug.displayMode) : sharedContext.displayMode(),
+                ? static_cast<GBufferViewMode>(p.debug.displayMode) : sharedContext.displayMode(),
             .bloomPassActive = sharedContext.isPassActive(RenderPassId::Bloom),
             .bloomReady = bloomManager != nullptr && bloomManager->isReady(),
             .bloomEnabled = bloomManager != nullptr && bloomManager->enabled(),
@@ -1114,17 +1114,17 @@ void recordForwardRasterPostProcessPass(
            recordBimSelectionDisplay(passCmd, p, postProcessSets[0]);
          recordBimSunHoursOverlay(passCmd, p, extent);
          if (p.screenshot.viewportOnly) {
-           if (auto* gui = sharedContext.guiManager())
-             gui->endFrame();
+           if (auto* overlay = sharedContext.overlay())
+             overlay->endFrame();
            return;
          }
          if (p.services.ddgiManager && !isReferenceRayTechnique(p.runtime.activeTechnique))
            p.services.ddgiManager->recordDebug(passCmd, p.runtime.imageIndex,
                                                postProcessSets[0]);
          recordForwardRasterLightGizmoOverlay(passCmd, p, sharedContext,
-                                              sharedContext.swapchainExtent());
+                                              sharedContext.targetExtent());
          recordForwardRasterTransformGizmoOverlay(
-             passCmd, p, sharedContext.swapchainExtent());
+             passCmd, p, sharedContext.targetExtent());
          sharedContext.renderGui(passCmd);
        }}));
 }
@@ -1219,39 +1219,39 @@ TechniqueDebugModel ForwardRasterTechnique::debugModel() const {
   model.displayModes = {
       {.id = "lit",
        .label = "Lit",
-       .value = static_cast<uint32_t>(container::ui::GBufferViewMode::Lit)},
+       .value = static_cast<uint32_t>(GBufferViewMode::Lit)},
       {.id = "depth",
        .label = "Depth",
-       .value = static_cast<uint32_t>(container::ui::GBufferViewMode::Depth)},
+       .value = static_cast<uint32_t>(GBufferViewMode::Depth)},
       {.id = "transparency",
        .label = "Transparency",
        .value =
-           static_cast<uint32_t>(container::ui::GBufferViewMode::Transparency)},
+           static_cast<uint32_t>(GBufferViewMode::Transparency)},
       {.id = "revealage",
        .label = "Revealage",
        .value =
-           static_cast<uint32_t>(container::ui::GBufferViewMode::Revealage)},
+           static_cast<uint32_t>(GBufferViewMode::Revealage)},
       {.id = "capture-coverage",
        .label = "Capture Coverage",
-       .value = static_cast<uint32_t>(container::ui::GBufferViewMode::CaptureCoverage)},
+       .value = static_cast<uint32_t>(GBufferViewMode::CaptureCoverage)},
       {.id = "capture-overlap",
        .label = "Capture Overlap",
-       .value = static_cast<uint32_t>(container::ui::GBufferViewMode::CaptureOverlap)},
+       .value = static_cast<uint32_t>(GBufferViewMode::CaptureOverlap)},
       {.id = "capture-occlusion",
        .label = "Capture Occlusion",
-       .value = static_cast<uint32_t>(container::ui::GBufferViewMode::CaptureOcclusion)},
+       .value = static_cast<uint32_t>(GBufferViewMode::CaptureOcclusion)},
       {.id = "overview",
        .label = "Overview",
        .value =
-           static_cast<uint32_t>(container::ui::GBufferViewMode::Overview)},
+           static_cast<uint32_t>(GBufferViewMode::Overview)},
       {.id = "shadow-cascades",
        .label = "Shadow Cascades",
        .value = static_cast<uint32_t>(
-           container::ui::GBufferViewMode::ShadowCascades)},
+           GBufferViewMode::ShadowCascades)},
       {.id = "shadow-texel-density",
        .label = "Shadow Texel Density",
        .value = static_cast<uint32_t>(
-           container::ui::GBufferViewMode::ShadowTexelDensity)},
+           GBufferViewMode::ShadowTexelDensity)},
   };
   model.displayModes.insert(
       model.displayModes.end(),

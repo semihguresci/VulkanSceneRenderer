@@ -1,4 +1,5 @@
 #include "Container/renderer/effects/OitManager.h"
+#include "Container/renderer/core/RenderDisplay.h"
 #include "Container/renderer/bim/BimLightingOverlayRecorder.h"
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/deferred/DeferredRasterPipelineBridge.h"
@@ -10,7 +11,6 @@
 #include "Container/renderer/resources/FrameResourceManager.h"
 #include "Container/renderer/scene/PbrAuxiliaryPass.h"
 #include "Container/renderer/temporal/TemporalManager.h"
-#include "Container/utility/GuiManager.h"
 #include "Container/utility/PipelineManager.h"
 
 #include <algorithm>
@@ -47,10 +47,10 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
   constexpr auto forward = RenderTechniqueId::ForwardRaster;
   constexpr auto deferred = RenderTechniqueId::DeferredRaster;
   const auto technique = frame.runtime.activeTechnique;
-  using View = container::ui::GBufferViewMode;
+  using View = GBufferViewMode;
   const auto mode = static_cast<View>(frame.debug.displayMode);
   if ((technique != forward && technique != deferred) ||
-      (mode != View::Lit && mode != View::Overview && !container::ui::isOitDiagnosticView(mode)) ||
+      (mode != View::Lit && mode != View::Overview && !isOitDiagnosticView(mode)) ||
       mode == View::CaptureOcclusion ||
       frame.debug.fullWireframe() ||
       temporalSceneColorLayout(frame) == VK_IMAGE_LAYOUT_GENERAL)

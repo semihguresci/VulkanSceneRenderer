@@ -73,6 +73,8 @@
 #include "Container/renderer/bim/MeasurementSolidVolume.h"
 #include "Container/renderer/core/FrameConcurrencyPolicy.h"
 #include "Container/renderer/core/FrameRecorder.h"
+#include "Container/renderer/core/FrameSubmission.h"
+#include "Container/renderer/platform/FramePresentation.h"
 #include "Container/renderer/core/RenderExtraction.h"
 #include "Container/renderer/core/RenderPassGpuProfiler.h"
 #include "Container/renderer/core/RendererGpuMeasurementService.h"
@@ -1512,25 +1514,6 @@ glm::dmat4 measurementTileProjection(const glm::dmat4& projection, const VkViewp
   return transform * projection;
 }
 
-bool displayModeRecordsShadowAtlas(container::ui::GBufferViewMode mode) {
-  return static_cast<uint32_t>(mode) >= 100u ||
-         mode == container::ui::GBufferViewMode::Lit ||
-         mode == container::ui::GBufferViewMode::Overview;
-}
-
-bool displayModeRecordsTileCull(container::ui::GBufferViewMode mode) {
-  return static_cast<uint32_t>(mode) >= 100u ||
-         mode == container::ui::GBufferViewMode::Lit ||
-         mode == container::ui::GBufferViewMode::Overview ||
-         mode == container::ui::GBufferViewMode::TileLightHeatMap;
-}
-
-bool displayModeRecordsGtao(container::ui::GBufferViewMode mode) {
-  return static_cast<uint32_t>(mode) >= 100u ||
-         mode == container::ui::GBufferViewMode::Lit ||
-         mode == container::ui::GBufferViewMode::Overview;
-}
-
 std::string bimSelectionLabel(const BimElementMetadataView &metadata) {
   std::string label =
       "Selected BIM object " + std::to_string(metadata.objectIndex);
@@ -2202,18 +2185,17 @@ void RendererFrontend::initialize() {
       std::make_unique<DeferredRasterFrameGraphContext>(
           DeferredRasterFrameGraphServices{
               .graph = &subs_.frameRecorder->graph(),
-              .swapChainManager = &svc_.swapChainManager,
+              .target = &svc_.swapChainManager,
               .oitManager = subs_.oitManager.get(),
               .lightingManager = subs_.lightingManager.get(),
               .environmentManager = subs_.environmentManager.get(),
-              .sceneController = subs_.sceneController.get(),
               .gpuCullManager = subs_.gpuCullManager.get(),
               .bloomManager = subs_.bloomManager.get(),
               .exposureManager = subs_.exposureManager.get(),
               .camera = subs_.cameraController
                             ? subs_.cameraController->camera()
                             : nullptr,
-              .guiManager = subs_.guiManager.get(),
+              .overlay = subs_.guiManager.get(),
               .fallbackDisplayMode = configuredDisplayMode(svc_.config)});
   subs_.frameResourceRegistry = std::make_unique<FrameResourceRegistry>();
   subs_.frameRuntimeResourceRegistry =
@@ -2765,15 +2747,13 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
 
   // An offscreen target is owned by the frame slot and becomes reusable when
   // that slot's submit fence retires. It has no acquire or present operation.
-  uint32_t imageIndex = offscreen ? static_cast<uint32_t>(frame_.currentFrame) : 0;
+  FramePresentation presentation(svc_.swapChainManager);
   phaseStart = TelemetryClock::now();
   VkResult result = VK_SUCCESS;
   if (!offscreen) {
     result = std::exchange(captureAcquireOutOfDate_, false)
         ? VK_ERROR_OUT_OF_DATE_KHR
-        : svc_.swapChainManager.acquire(
-              UINT64_MAX, frame_.currentFrame,
-              subs_.frameSyncManager->imageAvailable(frame_.currentFrame), imageIndex);
+        : presentation.acquire(UINT64_MAX, frame_.currentFrame, *subs_.frameSyncManager);
   }
   if (telemetry) {
     telemetry->setCpuPhase(RendererTelemetryPhase::AcquireImage,
@@ -2799,6 +2779,8 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
     gfxJournal_.acquireFailed(static_cast<int32_t>(result));
     gpu::requireVkSuccess(result, "Could not acquire the swapchain image");
   }
+  const uint32_t imageIndex = offscreen ? static_cast<uint32_t>(frame_.currentFrame)
+                                        : presentation.imageIndex();
   if (telemetry) {
     telemetry->setImageIndex(imageIndex);
   }
@@ -3213,50 +3195,19 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
     }
   }
 
-  VkSubmitInfo2 submitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-  VkPerformanceQuerySubmitInfoKHR performanceSubmitInfo{};
-  if (subs_.renderPassGpuProfiler &&
-      subs_.renderPassGpuProfiler->usesPerformanceQueries()) {
-    performanceSubmitInfo.sType =
-        VK_STRUCTURE_TYPE_PERFORMANCE_QUERY_SUBMIT_INFO_KHR;
-    performanceSubmitInfo.counterPassIndex = 0u;
-    submitInfo.pNext = &performanceSubmitInfo;
+  FrameSubmission submission{
+      .commandBuffer = svc_.commandBufferManager.buffer(imageIndex),
+      .presentation = presentation.synchronization(),
+      .performanceQueries = subs_.renderPassGpuProfiler &&
+                            subs_.renderPassGpuProfiler->usesPerformanceQueries()};
+  if (subs_.ddgiManager) {
+    submission.asyncWait = subs_.ddgiManager->graphicsWait();
+    submission.asyncSignal = subs_.ddgiManager->graphicsSignal();
   }
-
-  std::array<VkSemaphoreSubmitInfo, 2> frameWaits{};
-  if (!offscreen) {
-    auto& wait = frameWaits[submitInfo.waitSemaphoreInfoCount++];
-    wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-    wait.semaphore = subs_.frameSyncManager->imageAvailable(frame_.currentFrame);
-    wait.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-  }
-  if (subs_.ddgiManager)
-    if (const auto giWait = subs_.ddgiManager->graphicsWait())
-      frameWaits[submitInfo.waitSemaphoreInfoCount++] = *giWait;
-  submitInfo.pWaitSemaphoreInfos = frameWaits.data();
-
-  VkCommandBuffer cmdHandle = svc_.commandBufferManager.buffer(imageIndex);
-  VkCommandBufferSubmitInfo commandInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-  commandInfo.commandBuffer = cmdHandle;
-  submitInfo.commandBufferInfoCount = 1;
-  submitInfo.pCommandBufferInfos = &commandInfo;
-
-  std::array<VkSemaphoreSubmitInfo, 2> frameSignals{};
-  if (!offscreen) {
-    auto& signal = frameSignals[submitInfo.signalSemaphoreInfoCount++];
-    signal.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-    signal.semaphore = svc_.swapChainManager.renderFinishedForImage(imageIndex);
-    signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-  }
-  if (subs_.ddgiManager)
-    if (const auto giSignal = subs_.ddgiManager->graphicsSignal())
-      frameSignals[submitInfo.signalSemaphoreInfoCount++] = *giSignal;
-  submitInfo.pSignalSemaphoreInfos = frameSignals.data();
 
   phaseStart = TelemetryClock::now();
   const VkFence submittedFrameFence = resetRetiredFrameFence();
-  gpu::requireVkSuccess(vkQueueSubmit2(svc_.ctx.deviceWrapper->graphicsQueue(), 1, &submitInfo,
-                                      submittedFrameFence), "Could not submit the renderer frame");
+  submission.submit(svc_.ctx.deviceWrapper->graphicsQueue(), submittedFrameFence);
   commitVideoReviewUpload();
   commitLiveCameraUploads();
   commitReviewSceneObjectUploads();
@@ -3397,7 +3348,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
 
   if (!offscreen) {
     phaseStart = TelemetryClock::now();
-    result = svc_.swapChainManager.present(svc_.ctx.deviceWrapper->presentQueue(), imageIndex);
+    result = presentation.present(svc_.ctx.deviceWrapper->presentQueue());
     if (telemetry) {
       telemetry->setCpuPhase(RendererTelemetryPhase::Present, elapsedMilliseconds(phaseStart));
     }
@@ -8828,16 +8779,15 @@ void RendererFrontend::drawModelLoadProgressFrame() {
   if (svc_.nativeWindow) glfwGetFramebufferSize(svc_.nativeWindow, &width, &height);
   if (width <= 0 || height <= 0) return;
   subs_.frameSyncManager->waitForAllFrames();
-  uint32_t imageIndex = 0;
+  FramePresentation presentation(svc_.swapChainManager);
   // A resized/minimized surface is recovered by the regular frame loop after
   // commit. Bounded acquire keeps event processing alive in the meantime.
-  const auto acquire = svc_.swapChainManager.acquire(
-      1000000, frame_.currentFrame,
-      subs_.frameSyncManager->imageAvailable(frame_.currentFrame), imageIndex);
+  const auto acquire = presentation.acquire(1000000, frame_.currentFrame, *subs_.frameSyncManager);
   if (acquire == VK_TIMEOUT || acquire == VK_NOT_READY || acquire == VK_ERROR_OUT_OF_DATE_KHR)
     return;
   if (acquire != VK_SUCCESS && acquire != VK_SUBOPTIMAL_KHR)
     gpu::requireVkSuccess(acquire, "Could not acquire the loading view");
+  const auto imageIndex = presentation.imageIndex();
   if (subs_.ddgiManager) subs_.ddgiManager->retireImage(imageIndex);
   const auto command = svc_.commandBufferManager.buffer(imageIndex);
   if (vkResetCommandBuffer(command, 0) != VK_SUCCESS)
@@ -8864,27 +8814,12 @@ void RendererFrontend::drawModelLoadProgressFrame() {
   endDynamicRendering(command);
   if (vkEndCommandBuffer(command) != VK_SUCCESS)
     throw std::runtime_error("Failed to end loading view commands");
-  VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-  wait.semaphore = subs_.frameSyncManager->imageAvailable(frame_.currentFrame);
-  wait.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-  VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-  signal.semaphore = svc_.swapChainManager.renderFinishedForImage(imageIndex);
-  signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-  VkCommandBufferSubmitInfo commandInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-  commandInfo.commandBuffer = command;
-  VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-  submit.waitSemaphoreInfoCount = 1;
-  submit.pWaitSemaphoreInfos = &wait;
-  submit.commandBufferInfoCount = 1;
-  submit.pCommandBufferInfos = &commandInfo;
-  submit.signalSemaphoreInfoCount = 1;
-  submit.pSignalSemaphoreInfos = &signal;
+  const FrameSubmission submission{.commandBuffer = command,
+                                   .presentation = presentation.synchronization()};
   const VkFence fence = resetRetiredFrameFence();
-  gpu::requireVkSuccess(vkQueueSubmit2(svc_.ctx.deviceWrapper->graphicsQueue(), 1, &submit, fence),
-                       "Could not submit the loading view");
+  submission.submit(svc_.ctx.deviceWrapper->graphicsQueue(), fence, "Could not submit the loading view");
   frame_.imagesInFlight[imageIndex] = fence;
-  const auto present = svc_.swapChainManager.present(svc_.ctx.deviceWrapper->presentQueue(),
-      imageIndex);
+  const auto present = presentation.present(svc_.ctx.deviceWrapper->presentQueue());
   if (present != VK_SUCCESS && present != VK_SUBOPTIMAL_KHR && present != VK_ERROR_OUT_OF_DATE_KHR)
     gpu::requireVkSuccess(present, "Could not present the loading view");
   // Keep loading-view submissions out of scene temporal/history counters.
@@ -13757,6 +13692,11 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
   p.pushConstants = pushConstants_.state();
   p.swapchain.swapChainFramebuffers = &svc_.swapChainManager.framebuffers();
   p.scene.diagCubeObjectIndex = sceneState_.diagCubeObjectIndex;
+  if (subs_.sceneController) {
+    p.scene.diagnosticCube = {.vertexSlice = subs_.sceneController->diagCubeVertexSlice(),
+                              .indexSlice = subs_.sceneController->diagCubeIndexSlice(),
+                              .indexCount = subs_.sceneController->diagCubeIndexCount()};
+  }
   const auto *activeCamera = subs_.sceneController
                                  ? subs_.sceneController->world().activeCamera()
                                  : nullptr;

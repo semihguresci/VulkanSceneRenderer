@@ -1,4 +1,5 @@
 #include "Container/renderer/temporal/TemporalManager.h"
+#include "Container/renderer/core/RenderDisplay.h"
 #include "Container/renderer/pipeline/PreparedGraphicsPipelines.h"
 #include "Container/renderer/temporal/TemporalVelocityVertexInput.h"
 #include "Container/geometry/Vertex.h"
@@ -904,7 +905,7 @@ void TemporalManager::recordResolve(VkCommandBuffer cmd,
     return hasDrawCommands(draws.hoveredDrawCommands) ||
            hasDrawCommands(draws.selectedDrawCommands);
   };
-  const auto displayMode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
+  const auto displayMode = static_cast<GBufferViewMode>(p.debug.displayMode);
   const bool floorPlanInSceneColor = p.bim.floorPlan.enabled &&
       bimFloorPlanUsesRasterSceneOverlay(p.runtime.activeTechnique, displayMode, p.bim.floorPlan.depthTest);
   recordedDisplayOverlays_ = !recordedSceneLinear_ &&

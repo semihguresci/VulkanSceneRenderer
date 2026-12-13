@@ -1,4 +1,5 @@
 #pragma once
+#include "Container/renderer/core/RenderOverlay.h"
 #include "Container/renderer/lighting/SkySettings.h"
 #include "Container/renderer/effects/DisplayGrade.h"
 #include "Container/renderer/effects/GaussianSplatFootprintFilter.h"
@@ -138,40 +139,12 @@ struct GltfInspectorSource {
   uint64_t generation{};
 };
 
-enum class GBufferViewMode : uint32_t {
-  Lit = 0,
-  Albedo = 1,
-  Normals = 2,
-  Material = 3,
-  Depth = 4,
-  Emissive = 5,
-  Transparency = 6,
-  Revealage = 7,
-  Overview = 8,
-  SurfaceNormals = 9,
-  ObjectSpaceNormals = 10,
-  ShadowCascades = 11,
-  TileLightHeatMap = 12,
-  ShadowTexelDensity = 13,
-  CaptureCoverage = 15,
-  CaptureOverlap = 16,
-  CaptureOcclusion = 17,
-  TemporalVelocity = 100,
-  TemporalHistoryAge = 101,
-  TemporalRejection = 102,
-  TemporalBlend = 103,
-  TemporalReactive = 104,
-};
-
-[[nodiscard]] constexpr bool isCaptureDiagnosticView(GBufferViewMode mode) noexcept {
-  return mode == GBufferViewMode::CaptureCoverage || mode == GBufferViewMode::CaptureOverlap ||
-         mode == GBufferViewMode::CaptureOcclusion;
-}
-
-[[nodiscard]] constexpr bool isOitDiagnosticView(GBufferViewMode mode) noexcept {
-  return mode == GBufferViewMode::Transparency || mode == GBufferViewMode::Revealage ||
-         isCaptureDiagnosticView(mode);
-}
+using renderer::GBufferViewMode;
+using renderer::isCaptureDiagnosticView;
+using renderer::isOitDiagnosticView;
+using renderer::ViewportTool;
+using renderer::TransformSpace;
+using renderer::TransformAxis;
 
 enum class SceneViewportMode : uint32_t {
   Editor = 0,
@@ -181,14 +154,6 @@ enum class SceneViewportMode : uint32_t {
 enum class WireframeMode : uint32_t {
   Overlay = 0,
   Full = 1,
-};
-
-enum class ViewportTool : uint32_t {
-  Select = 0,
-  Translate = 1,
-  Rotate = 2,
-  Scale = 3,
-  Measure = 4,
 };
 
 enum class ComponentAlignmentMode { Points, StraightEdges, PlanarFaces };
@@ -401,18 +366,6 @@ struct MeasurementBoxSummary {
   std::vector<SurfaceSolidVolumeSummary> solids;
   container::renderer::MeasurementScale measurementScale{};
   std::string diagnostic;
-};
-
-enum class TransformSpace : uint32_t {
-  Local = 0,
-  World = 1,
-};
-
-enum class TransformAxis : uint32_t {
-  Free = 0,
-  X = 1,
-  Y = 2,
-  Z = 3,
 };
 
 enum class ViewportGesture : uint32_t {
@@ -1613,7 +1566,7 @@ struct RenderSetupUiState {
 
 [[nodiscard]] bool isGltfMergePath(std::string_view path);
 
-class GuiManager {
+class GuiManager : public container::renderer::RenderOverlay {
 public:
   enum class EditHistoryRequest { None, Undo, Redo };
   struct MaterialVariantControls {
@@ -1682,7 +1635,7 @@ public:
     return sceneEditGestureActive_ || lightEditControls_.gestureActive();
   }
   GuiManager();
-  ~GuiManager();
+  ~GuiManager() override;
 
   void initialize(VkInstance instance, VkDevice device,
                   VkPhysicalDevice physicalDevice, VkQueue graphicsQueue,
@@ -1756,8 +1709,8 @@ public:
 
   void startFrame();
   [[nodiscard]] bool frameOpen() const noexcept { return imguiFrameOpen_; }
-  void endFrame();
-  void render(VkCommandBuffer commandBuffer);
+  void endFrame() override;
+  void render(VkCommandBuffer commandBuffer) override;
   [[nodiscard]] bool consumeShaderReloadRequest() {
     return std::exchange(shaderReloadRequested_, false);
   }
@@ -2097,18 +2050,18 @@ public:
   [[nodiscard]] bool renderPreviewMode() const {
     return sceneViewportMode_ == SceneViewportMode::RenderPreview;
   }
-  [[nodiscard]] bool editorOverlaysEnabled() const {
+  [[nodiscard]] bool editorOverlaysEnabled() const override {
     return sceneViewportMode_ == SceneViewportMode::Editor &&
            !renderPreviewMode();
   }
-  [[nodiscard]] bool showGeometryOverlay() const {
+  [[nodiscard]] bool showGeometryOverlay() const override {
     return editorOverlaysEnabled() && showGeometryOverlay_;
   }
   void setEditorDiagnostics(bool vertices, bool normalValidation) {
     showGeometryOverlay_ = vertices;
     normalValidationSettings_.enabled = normalValidation;
   }
-  [[nodiscard]] bool showLightGizmos() const {
+  [[nodiscard]] bool showLightGizmos() const override {
     return editorOverlaysEnabled() && showLightGizmos_;
   }
   [[nodiscard]] bool showNormalDiagCube() const {
@@ -2118,10 +2071,10 @@ public:
     return editorOverlaysEnabled() && normalValidationSettings_.enabled;
   }
   [[nodiscard]] const container::gpu::NormalValidationSettings &
-  normalValidationSettings() const {
+  normalValidationSettings() const override {
     return normalValidationSettings_;
   }
-  [[nodiscard]] GBufferViewMode gBufferViewMode() const {
+  [[nodiscard]] GBufferViewMode gBufferViewMode() const override {
     return gBufferViewMode_;
   }
   void setGBufferViewMode(GBufferViewMode mode) { gBufferViewMode_ = mode; }

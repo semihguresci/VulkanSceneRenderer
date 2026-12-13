@@ -214,14 +214,13 @@ ContainerLogger::ContainerLogger() {
   renderer_logger_ = std::make_shared<spdlog::logger>("Renderer", sinks.begin(), sinks.end());
   vulkan_logger_ = std::make_shared<spdlog::logger>("Vulkan", sinks.begin(), sinks.end());
 
-  spdlog::register_logger(renderer_logger_);
-  spdlog::register_logger(vulkan_logger_);
-
+  // An embedding application's spdlog registry may already own these names.
+  // Keep the loggers local and leave host registrations intact on unload.
   renderer_logger_->set_level(spdlog::level::trace);
   vulkan_logger_->set_level(spdlog::level::trace);
 }
 
-ContainerLogger::~ContainerLogger() { spdlog::drop_all(); }
+ContainerLogger::~ContainerLogger() = default;
 
 SpdLogger& ContainerLogger::renderer() { return renderer_logger_; }
 SpdLogger& ContainerLogger::vulkan() { return vulkan_logger_; }

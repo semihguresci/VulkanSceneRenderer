@@ -1,7 +1,7 @@
 #include "Container/renderer/deferred/DeferredRasterTransformGizmo.h"
+#include "Container/renderer/core/RenderDisplay.h"
 
 #include "Container/renderer/scene/SceneViewport.h"
-#include "Container/utility/GuiManager.h"
 
 namespace container::renderer {
 
@@ -85,19 +85,19 @@ void recordDeferredTransformGizmoDraw(
 
 }  // namespace
 
-uint32_t deferredTransformGizmoVertexCount(container::ui::ViewportTool tool) {
-  if (tool == container::ui::ViewportTool::Rotate) {
+uint32_t deferredTransformGizmoVertexCount(ViewportTool tool) {
+  if (tool == ViewportTool::Rotate) {
     return kTransformGizmoRotateVertexCount;
   }
-  if (tool == container::ui::ViewportTool::Scale) {
+  if (tool == ViewportTool::Scale) {
     return kTransformGizmoScaleVertexCount;
   }
   return kTransformGizmoAxisVertexCount;
 }
 
 bool deferredTransformGizmoUsesSolidArrowheads(
-    container::ui::ViewportTool tool) {
-  return tool == container::ui::ViewportTool::Translate;
+    ViewportTool tool) {
+  return tool == ViewportTool::Translate;
 }
 
 void updateDeferredTransformGizmoPushConstants(

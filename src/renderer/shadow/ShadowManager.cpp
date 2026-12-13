@@ -1,7 +1,6 @@
 #include "Container/renderer/shadow/ShadowManager.h"
 #include "Container/renderer/lighting/AreaLightShadowSampling.h"
 #include "Container/renderer/lighting/LocalShadowLayerAllocator.h"
-#include "Container/renderer/scene/SceneController.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/Camera.h"
 #include "Container/utility/PipelineManager.h"

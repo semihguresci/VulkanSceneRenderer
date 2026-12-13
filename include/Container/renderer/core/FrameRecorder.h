@@ -17,6 +17,7 @@
 #include "Container/renderer/debug/DebugOverlayPushConstants.h"
 #include "Container/renderer/deferred/DeferredRasterLighting.h"
 #include "Container/renderer/scene/DrawCommand.h"
+#include "Container/renderer/scene/SceneDiagnosticCubeRecorder.h"
 #include "Container/renderer/scene/TransformGizmoState.h"
 #include "Container/utility/SceneData.h"
 #include "Container/utility/VulkanMemoryManager.h"
@@ -99,6 +100,7 @@ struct FrameSceneGeometry {
   // Same vertex/index correspondence as vertexSlice, from the last submitted
   // frame. A null buffer reuses vertexSlice for ordinary rigid geometry.
   container::gpu::BufferSlice previousVertexSlice{};
+  SceneDiagnosticCubeGeometry diagnosticCube{};
 };
 
 struct FrameDrawLists {

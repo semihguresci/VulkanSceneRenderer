@@ -5,16 +5,14 @@
   ],
   "default-features": [
     "desktop",
+    "renderer",
     "vulkan-context",
     "tests"
   ],
   "features": {
     "desktop": {
-      "description": "Renderer, importers, editor and desktop tools",
+      "description": "Desktop window and editor adapters",
       "dependencies": [
-        "tinyxml2",
-        "earcut-hpp",
-        "manifold",
         "glfw3",
         {
           "name": "imgui",
@@ -22,7 +20,15 @@
             "glfw-binding",
             "vulkan-binding"
           ]
-        },
+        }
+      ]
+    },
+    "renderer": {
+      "description": "Scene rendering, shaders and importers",
+      "dependencies": [
+        "tinyxml2",
+        "earcut-hpp",
+        "manifold",
         "shader-slang",
         {
           "name": "tinygltf",

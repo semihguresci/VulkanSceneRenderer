@@ -1,10 +1,10 @@
 #include "Container/renderer/deferred/DeferredRasterPostProcess.h"
+#include "Container/renderer/core/RenderDisplay.h"
 
 #include "Container/renderer/deferred/DeferredRasterFrameState.h"
 #include "Container/renderer/effects/OitManager.h"
 #include "Container/renderer/resources/FrameResourceRegistry.h"
 #include "Container/renderer/scene/SceneViewport.h"
-#include "Container/utility/GuiManager.h"
 
 #include <algorithm>
 #include <cmath>
@@ -46,10 +46,10 @@ glm::vec3 whiteBalanceGain(const DisplayGrade &grade) {
 }
 
 [[nodiscard]] bool
-displayModeUsesShadowCascadeSplits(container::ui::GBufferViewMode mode) {
-  return mode == container::ui::GBufferViewMode::Overview ||
-         mode == container::ui::GBufferViewMode::ShadowCascades ||
-         mode == container::ui::GBufferViewMode::ShadowTexelDensity;
+displayModeUsesShadowCascadeSplits(GBufferViewMode mode) {
+  return mode == GBufferViewMode::Overview ||
+         mode == GBufferViewMode::ShadowCascades ||
+         mode == GBufferViewMode::ShadowTexelDensity;
 }
 
 [[nodiscard]] uint32_t tileCountXForFramebufferWidth(uint32_t width) {
@@ -202,7 +202,7 @@ bool recordDeferredPostProcessPassCommands(
   // Keep the 128-byte push constant ABI. The low bits still select the display mode.
   if (inputs.captureSceneLinear) {
     postProcessState.pushConstants.outputMode |= 0x80000000u;
-    if (frameInputs.displayMode == container::ui::GBufferViewMode::Lit) {
+    if (frameInputs.displayMode == GBufferViewMode::Lit) {
       // Lit does not use the cascade splits. Carry the readback extent when
       // the source texture and the capture target have different resolutions.
       postProcessState.pushConstants.cascadeSplits[0] = static_cast<float>(inputs.extent.width);

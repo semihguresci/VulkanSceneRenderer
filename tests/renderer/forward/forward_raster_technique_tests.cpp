@@ -501,7 +501,7 @@ TEST(ForwardRasterTechniqueTests,
   EXPECT_TRUE(contains(source, "recordForwardRasterLocalShadowPass"));
   EXPECT_TRUE(contains(source, "recordForwardRasterDepthReadOnlyTransition"));
   EXPECT_TRUE(
-      contains(source, "recordForwardRasterLightingPassCommands(cmd, p, oitActive)"));
+      contains(source, "recordForwardRasterLightingPassCommands(cmd, p, oitActive, refraction)"));
   EXPECT_TRUE(contains(source, "checkForwardRasterLightingPassReadiness(p)"));
   EXPECT_TRUE(contains(source, "recordForwardRasterExposureAdaptation"));
   EXPECT_TRUE(contains(source, "recordForwardRasterBloom"));
@@ -509,7 +509,7 @@ TEST(ForwardRasterTechniqueTests,
   EXPECT_TRUE(contains(source, "recordDeferredPostProcessPassCommands"));
   EXPECT_TRUE(contains(source, "sharedContext.displayMode()"));
   EXPECT_FALSE(contains(
-      source, ".displayMode = container::ui::GBufferViewMode::Lit"));
+      source, ".displayMode = GBufferViewMode::Lit"));
   EXPECT_TRUE(contains(source, "recordForwardRasterLightGizmoOverlay"));
   EXPECT_TRUE(contains(source, "recordForwardRasterTransformGizmoOverlay"));
   EXPECT_TRUE(contains(source, "buildDeferredRasterSceneColorReadBarrierPlan"));

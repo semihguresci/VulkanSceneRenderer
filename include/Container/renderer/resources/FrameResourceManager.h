@@ -15,7 +15,7 @@
 namespace container::gpu {
 class AllocationManager;
 class PipelineManager;
-class SwapChainManager;
+class FrameTarget;
 class VulkanDevice;
 struct AllocatedBuffer;
 }  // namespace container::gpu
@@ -103,7 +103,7 @@ class FrameResourceManager {
       std::shared_ptr<container::gpu::VulkanDevice> device,
       container::gpu::AllocationManager&            allocationManager,
       container::gpu::PipelineManager&            pipelineManager,
-      container::gpu::SwapChainManager&                     swapChainManager,
+      const container::gpu::FrameTarget&           target,
       VkCommandPool                                  commandPool);
 
   ~FrameResourceManager();
@@ -119,8 +119,8 @@ class FrameResourceManager {
   [[nodiscard]] VkDescriptorSetLayout oitLayout()         const { return oitLayout_; }
   [[nodiscard]] VkSampler             gBufferSampler()    const { return gBufferSampler_; }
 
-  // Create / recreate per-swapchain-image attachments, descriptor sets, and
-  // OIT storage. Call after swapchain resize or any layout-affecting resource
+  // Create / recreate per-image attachments, descriptor sets, and
+  // OIT storage. Call after target resize or any layout-affecting resource
   // change.
   void create(const GBufferFormats&                    formats,
               RenderingPassHandle                             depthPrepassPass,
@@ -268,7 +268,7 @@ class FrameResourceManager {
   std::shared_ptr<container::gpu::VulkanDevice> device_;
   container::gpu::AllocationManager*            allocationMgr_{nullptr};
   container::gpu::PipelineManager*            pipelineMgr_{nullptr};
-  container::gpu::SwapChainManager*                     swapChain_{nullptr};
+  const container::gpu::FrameTarget&           target_;
   VkCommandPool                                  commandPool_{VK_NULL_HANDLE};
   AttachmentImage sceneRefractionDepthFallback_{};
 

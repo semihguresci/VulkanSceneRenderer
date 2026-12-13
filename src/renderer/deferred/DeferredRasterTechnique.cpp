@@ -1,4 +1,5 @@
 #include "Container/renderer/deferred/DeferredRasterTechnique.h"
+#include "Container/renderer/core/RenderOverlay.h"
 #include "Container/renderer/raytracing/RayShadowManager.h"
 #include "Container/renderer/lighting/DdgiManager.h"
 #include "Container/renderer/temporal/TemporalManager.h"
@@ -40,7 +41,6 @@
 #include "Container/renderer/pipeline/PipelineRegistry.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
 #include "Container/renderer/resources/FrameResourceRegistry.h"
-#include "Container/renderer/scene/SceneController.h"
 #include "Container/renderer/scene/PbrAuxiliaryPass.h"
 #include "Container/renderer/scene/SceneViewport.h"
 #include "Container/renderer/shadow/ShadowCullManager.h"
@@ -50,7 +50,6 @@
 #include "Container/renderer/shadow/ShadowPassRecorder.h"
 #include "Container/renderer/shadow/ShadowPipelineBridge.h"
 #include "Container/renderer/shadow/ShadowResourceBridge.h"
-#include "Container/utility/GuiManager.h"
 
 #include <algorithm>
 #include <array>
@@ -611,7 +610,7 @@ deferredRasterPostProcessDescriptorSets(const FrameRecordParams &p) {
 RenderPassReadiness deferredRasterPostProcessReadiness(
     const FrameRecordParams &p,
     const DeferredRasterFrameGraphContext &deferred) {
-  const VkExtent2D extent = deferred.swapchainExtent();
+  const VkExtent2D extent = deferred.targetExtent();
   const auto descriptorSets = deferredRasterPostProcessDescriptorSets(p);
   const bool descriptorSetsReady =
       std::all_of(descriptorSets.begin(), descriptorSets.end(),
@@ -642,17 +641,6 @@ deferredRasterSceneOpaqueGeometry(const FrameRecordParams &p) {
           .vertexSlice = p.scene.vertexSlice,
           .indexSlice = p.scene.indexSlice,
           .indexType = p.scene.indexType};
-}
-
-SceneDiagnosticCubeGeometry deferredRasterSceneDiagnosticCubeGeometry(
-    const SceneController *sceneController) {
-  if (sceneController == nullptr) {
-    return {};
-  }
-  return {.vertexSlice = sceneController->diagCubeVertexSlice(),
-          .indexSlice = sceneController->diagCubeIndexSlice(),
-          .indexType = VK_INDEX_TYPE_UINT32,
-          .indexCount = sceneController->diagCubeIndexCount()};
 }
 
 RenderingPassHandle deferredRasterSceneRenderPass(const FrameRecordParams &p,
@@ -714,14 +702,12 @@ VkPipeline deferredRasterScenePrimaryPipeline(const FrameRecordParams &p,
 }
 
 SceneDiagnosticCubeRecordInputs deferredRasterSceneDiagnosticCubeInputs(
-    const FrameRecordParams &p, SceneRasterPassKind kind,
-    const SceneController *sceneController) {
+    const FrameRecordParams &p, SceneRasterPassKind kind) {
   container::gpu::BindlessPushConstants pushConstants{};
   if (p.pushConstants.bindless != nullptr) {
     pushConstants = *p.pushConstants.bindless;
   }
-  return {.geometry =
-              deferredRasterSceneDiagnosticCubeGeometry(sceneController),
+  return {.geometry = p.scene.diagnosticCube,
           .pipeline = deferredRasterScenePrimaryPipeline(p, kind),
           .pipelineLayout = deferredRasterPipelineLayout(
               p, DeferredRasterPipelineLayoutId::Scene),
@@ -790,8 +776,8 @@ bool deferredRasterLightGizmoPickReady(
   if (lightingManager == nullptr || lightingManager->editableLights().empty()) {
     return false;
   }
-  const container::ui::GuiManager *guiManager = deferred.guiManager();
-  if (guiManager == nullptr || !guiManager->showLightGizmos()) {
+  const RenderOverlay *overlay = deferred.overlay();
+  if (overlay == nullptr || !overlay->showLightGizmos()) {
     return false;
   }
   return lightingManager->lightGizmoIconsReady() &&
@@ -884,8 +870,8 @@ bool deferredRasterLightGizmoOverlayReady(
   if (lightingManager == nullptr) {
     return false;
   }
-  const container::ui::GuiManager *guiManager = deferred.guiManager();
-  if (guiManager == nullptr || !guiManager->showLightGizmos()) {
+  const RenderOverlay *overlay = deferred.overlay();
+  if (overlay == nullptr || !overlay->showLightGizmos()) {
     return false;
   }
   return lightingManager->lightGizmoIconsReady() &&
@@ -938,8 +924,7 @@ deferredRasterScenePassInputs(const FrameRecordParams &p,
               p, DeferredRasterPipelineLayoutId::Scene),
           .pushConstants = p.pushConstants.bindless,
           .imageIndex = p.runtime.imageIndex,
-          .diagnosticCube = deferredRasterSceneDiagnosticCubeInputs(
-              p, kind, deferred.sceneController()),
+          .diagnosticCube = deferredRasterSceneDiagnosticCubeInputs(p, kind),
           .gpuCullManager = deferred.gpuCullManager(),
           .frustumCullActive = deferred.isPassActive(RenderPassId::FrustumCull),
           .occlusionCullActive =
@@ -1415,65 +1400,65 @@ TechniqueDebugModel DeferredRasterTechnique::debugModel() const {
   model.displayModes = {
       {.id = "lit",
        .label = "Lit",
-       .value = static_cast<uint32_t>(container::ui::GBufferViewMode::Lit)},
+       .value = static_cast<uint32_t>(GBufferViewMode::Lit)},
       {.id = "albedo",
        .label = "Albedo",
-       .value = static_cast<uint32_t>(container::ui::GBufferViewMode::Albedo)},
+       .value = static_cast<uint32_t>(GBufferViewMode::Albedo)},
       {.id = "normals",
        .label = "Normals",
-       .value = static_cast<uint32_t>(container::ui::GBufferViewMode::Normals)},
+       .value = static_cast<uint32_t>(GBufferViewMode::Normals)},
       {.id = "material",
        .label = "Material",
        .value =
-           static_cast<uint32_t>(container::ui::GBufferViewMode::Material)},
+           static_cast<uint32_t>(GBufferViewMode::Material)},
       {.id = "depth",
        .label = "Depth",
-       .value = static_cast<uint32_t>(container::ui::GBufferViewMode::Depth)},
+       .value = static_cast<uint32_t>(GBufferViewMode::Depth)},
       {.id = "emissive",
        .label = "Emissive",
        .value =
-           static_cast<uint32_t>(container::ui::GBufferViewMode::Emissive)},
+           static_cast<uint32_t>(GBufferViewMode::Emissive)},
       {.id = "transparency",
        .label = "Transparency",
        .value =
-           static_cast<uint32_t>(container::ui::GBufferViewMode::Transparency)},
+           static_cast<uint32_t>(GBufferViewMode::Transparency)},
       {.id = "revealage",
        .label = "Revealage",
        .value =
-           static_cast<uint32_t>(container::ui::GBufferViewMode::Revealage)},
+           static_cast<uint32_t>(GBufferViewMode::Revealage)},
       {.id = "capture-coverage",
        .label = "Capture Coverage",
-       .value = static_cast<uint32_t>(container::ui::GBufferViewMode::CaptureCoverage)},
+       .value = static_cast<uint32_t>(GBufferViewMode::CaptureCoverage)},
       {.id = "capture-overlap",
        .label = "Capture Overlap",
-       .value = static_cast<uint32_t>(container::ui::GBufferViewMode::CaptureOverlap)},
+       .value = static_cast<uint32_t>(GBufferViewMode::CaptureOverlap)},
       {.id = "capture-occlusion",
        .label = "Capture Occlusion",
-       .value = static_cast<uint32_t>(container::ui::GBufferViewMode::CaptureOcclusion)},
+       .value = static_cast<uint32_t>(GBufferViewMode::CaptureOcclusion)},
       {.id = "overview",
        .label = "Overview",
        .value =
-           static_cast<uint32_t>(container::ui::GBufferViewMode::Overview)},
+           static_cast<uint32_t>(GBufferViewMode::Overview)},
       {.id = "surface-normals",
        .label = "Surface Normals",
        .value = static_cast<uint32_t>(
-           container::ui::GBufferViewMode::SurfaceNormals)},
+           GBufferViewMode::SurfaceNormals)},
       {.id = "object-space-normals",
        .label = "Object Normals",
        .value = static_cast<uint32_t>(
-           container::ui::GBufferViewMode::ObjectSpaceNormals)},
+           GBufferViewMode::ObjectSpaceNormals)},
       {.id = "shadow-cascades",
        .label = "Shadow Cascades",
        .value = static_cast<uint32_t>(
-           container::ui::GBufferViewMode::ShadowCascades)},
+           GBufferViewMode::ShadowCascades)},
       {.id = "tile-light-heat-map",
        .label = "Tile Light Heat Map",
        .value = static_cast<uint32_t>(
-           container::ui::GBufferViewMode::TileLightHeatMap)},
+           GBufferViewMode::TileLightHeatMap)},
       {.id = "shadow-texel-density",
        .label = "Shadow Texel Density",
        .value = static_cast<uint32_t>(
-           container::ui::GBufferViewMode::ShadowTexelDensity)},
+           GBufferViewMode::ShadowTexelDensity)},
   };
   model.displayModes.insert(
       model.displayModes.end(),
@@ -2056,7 +2041,7 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
         static_cast<void>(recordDeferredRasterSceneColorReadBarrierCommands(
             cmd, sceneColorReadPlan));
 
-        const auto extent = deferred->swapchainExtent();
+        const auto extent = deferred->targetExtent();
         deferred->exposureManager()->dispatch(p.runtime.imageIndex, cmd,
                                               sceneColorView, extent.width,
                                               extent.height,
@@ -2084,7 +2069,7 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
     static_cast<void>(recordDeferredRasterSceneColorReadBarrierCommands(
         cmd, sceneColorReadPlan));
 
-    const auto extent = deferred->swapchainExtent();
+    const auto extent = deferred->targetExtent();
     deferred->bloomManager()->dispatch(cmd, p.runtime.imageIndex, sceneColorView,
                                        extent.width, extent.height,
                                        temporalSceneColorLayout(p));
@@ -2093,7 +2078,7 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
   graph.addPass(RenderPassId::PostProcess, [deferred](VkCommandBuffer cmd,
                                                       const FrameRecordParams &p) {
     const auto ppSets = deferredRasterPostProcessDescriptorSets(p);
-    const auto extent = deferred->swapchainExtent();
+    const auto extent = deferred->targetExtent();
     const container::gpu::ExposureSettings exposureSettings =
         sanitizeExposureSettings(p.postProcess.exposureSettings);
     BloomManager *bloomManager = deferred->bloomManager();
@@ -2143,23 +2128,23 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
          .recordAfterFullscreenDraw = [deferred, &p, extent,
                                        ppSets, hasSelectionStroke](VkCommandBuffer passCmd) {
            recordBimTechnicalPresentationLines(passCmd, p, extent, deferred->debugOverlay());
-           recordBimPresentationLineOverlays(passCmd, p, deferred->swapchainExtent(), deferred->debugOverlay());
-           recordBimXrayClashOverlay(passCmd, p, deferred->swapchainExtent(), deferred->debugOverlay());
+           recordBimPresentationLineOverlays(passCmd, p, deferred->targetExtent(), deferred->debugOverlay());
+           recordBimXrayClashOverlay(passCmd, p, deferred->targetExtent(), deferred->debugOverlay());
            if (hasSelectionStroke)
              recordBimSelectionDisplay(passCmd, p, ppSets[0]);
            recordBimSunHoursOverlay(passCmd, p, extent);
            if (p.screenshot.viewportOnly) {
-             if (auto* gui = deferred->guiManager())
-               gui->endFrame();
+             if (auto* overlay = deferred->overlay())
+               overlay->endFrame();
              return;
            }
            if (p.services.ddgiManager)
              p.services.ddgiManager->recordDebug(passCmd, p.runtime.imageIndex,
                                                  ppSets[0]);
            recordDeferredRasterLightGizmoOverlay(
-               passCmd, p, *deferred, deferred->swapchainExtent());
+               passCmd, p, *deferred, deferred->targetExtent());
            recordDeferredRasterTransformGizmoOverlay(
-               passCmd, p, deferred->swapchainExtent());
+               passCmd, p, deferred->targetExtent());
            deferred->renderGui(passCmd);
          }}));
   });

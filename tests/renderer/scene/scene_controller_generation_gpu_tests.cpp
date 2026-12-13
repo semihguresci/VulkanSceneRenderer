@@ -1,3 +1,4 @@
+#include <Container/app/AppConfig.h>
 #include <Container/common/CommonGLFW.h>
 #include <Container/utility/AllocationManager.h>
 #include <Container/utility/PipelineManager.h>
@@ -252,7 +253,7 @@ class SceneControllerGenerationGpu : public ::testing::Test {
     loadPath(path);
   }
   void loadPath(const std::filesystem::path& path) {
-    manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::app::AppConfig{});
+    manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::renderer::SceneOptions{});
     manager->initialize(path.string(),2.0f,2);
     manager->populateSceneGraph(graph);
     const auto oldRoots=graph.rootNodes();

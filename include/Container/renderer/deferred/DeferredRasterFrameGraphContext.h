@@ -1,26 +1,19 @@
 #pragma once
 
+#include "Container/renderer/core/RenderOverlay.h"
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/debug/DebugOverlayRenderer.h"
 #include "Container/renderer/deferred/DeferredRasterLightingPassRecorder.h"
 #include "Container/renderer/deferred/DeferredTransparentOitFramePassRecorder.h"
 #include "Container/renderer/shadow/ShadowCascadeFramePassRecorder.h"
+#include "Container/utility/FrameTarget.h"
 
 #include <initializer_list>
 #include <optional>
 
-namespace container::gpu {
-class SwapChainManager;
-} // namespace container::gpu
-
 namespace container::scene {
 class BaseCamera;
 } // namespace container::scene
-
-namespace container::ui {
-class GuiManager;
-enum class GBufferViewMode : uint32_t;
-} // namespace container::ui
 
 namespace container::renderer {
 
@@ -30,21 +23,19 @@ class ExposureManager;
 class GpuCullManager;
 class LightingManager;
 class OitManager;
-class SceneController;
 
 struct DeferredRasterFrameGraphServices {
   RenderGraph *graph{nullptr};
-  container::gpu::SwapChainManager *swapChainManager{nullptr};
+  const container::gpu::FrameTarget *target{nullptr};
   const OitManager *oitManager{nullptr};
   const LightingManager *lightingManager{nullptr};
   const EnvironmentManager *environmentManager{nullptr};
-  const SceneController *sceneController{nullptr};
   GpuCullManager *gpuCullManager{nullptr};
   BloomManager *bloomManager{nullptr};
   ExposureManager *exposureManager{nullptr};
   const container::scene::BaseCamera *camera{nullptr};
-  container::ui::GuiManager *guiManager{nullptr};
-  std::optional<container::ui::GBufferViewMode> fallbackDisplayMode{};
+  RenderOverlay *overlay{nullptr};
+  std::optional<GBufferViewMode> fallbackDisplayMode{};
 };
 
 // Deferred-raster compatibility facade. The generic FrameRecorder owns only
@@ -56,9 +47,9 @@ public:
       DeferredRasterFrameGraphServices services);
 
   [[nodiscard]] RenderGraphBuilder graphBuilder() const;
-  [[nodiscard]] VkExtent2D swapchainExtent() const;
+  [[nodiscard]] VkExtent2D targetExtent() const;
   [[nodiscard]] VkExtent2D sceneExtent(const FrameRecordParams &p) const;
-  [[nodiscard]] container::ui::GBufferViewMode displayMode() const;
+  [[nodiscard]] GBufferViewMode displayMode() const;
   [[nodiscard]] const OitManager *oitManager() const;
   [[nodiscard]] DeferredTransparentOitFramePassRecorder
   transparentOitFramePassRecorder() const;
@@ -70,9 +61,8 @@ public:
   [[nodiscard]] ExposureManager *exposureManager() const;
   [[nodiscard]] const EnvironmentManager *environmentManager() const;
   [[nodiscard]] const LightingManager *lightingManager() const;
-  [[nodiscard]] container::ui::GuiManager *guiManager() const;
+  [[nodiscard]] RenderOverlay *overlay() const;
   [[nodiscard]] const container::scene::BaseCamera *camera() const;
-  [[nodiscard]] const SceneController *sceneController() const;
   [[nodiscard]] const DebugOverlayRenderer *debugOverlay() const;
   [[nodiscard]] DeferredRasterLightingPassRecorder lightingPassRecorder(
       const FrameRecordParams &p) const;

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Container/app/AppConfig.h"
+#include "Container/renderer/core/SceneOptions.h"
 #include "Container/common/CommonVulkan.h"
 #include "Container/common/CommonVMA.h"
 #include "Container/geometry/Vertex.h"
@@ -116,7 +116,7 @@ class AllocationManager {
 
   void initialize(VkInstance instance, VkPhysicalDevice physicalDevice,
                   VkDevice device, VkQueue graphicsQueue,
-                  VkCommandPool commandPool, const app::AppConfig& config);
+                  VkCommandPool commandPool, const renderer::AllocationOptions& config);
 
   void cleanup();
   // False pumps events during a transfer; true may draw the loading view.
@@ -298,7 +298,7 @@ class AllocationManager {
   VkDevice device_{VK_NULL_HANDLE};
   VkQueue graphicsQueue_{VK_NULL_HANDLE};
   VkCommandPool commandPool_{VK_NULL_HANDLE};
-  app::AppConfig config_{};
+  renderer::AllocationOptions config_{};
 
   SceneAssetBudget assetBudget_;
   std::unique_ptr<VulkanMemoryManager> memoryManager_;

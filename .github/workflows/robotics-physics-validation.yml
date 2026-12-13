@@ -83,13 +83,13 @@ jobs:
           }
           "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
 
-      - name: Provision the pinned Windows preview loader
-        if: github.event_name == 'workflow_dispatch' && inputs.preview_version != '' && matrix.profile == 'physics-only'
+      - name: Provision the pinned Windows loader for the runtime host or preview
+        if: matrix.profile == 'minimal' || (github.event_name == 'workflow_dispatch' && inputs.preview_version != '' && matrix.profile == 'physics-only')
         shell: pwsh
         env:
           PREVIEW_VERSION: ${{ inputs.preview_version }}
         run: |
-          if ($env:PREVIEW_VERSION -cnotmatch '\Av?[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?\z') {
+          if ('${{ matrix.profile }}' -eq 'physics-only' -and $env:PREVIEW_VERSION -cnotmatch '\Av?[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?\z') {
             throw 'preview_version must look like 0.3.0-preview.1.'
           }
           $component = 'VulkanRT-X64-1.4.363.0-Components'
@@ -108,7 +108,11 @@ jobs:
           $loader = Join-Path $env:RUNNER_TEMP 'robotics-preview-loader'
           New-Item -ItemType Directory -Path $loader | Out-Null
           Copy-Item -LiteralPath "$components/x64/vulkan-1.dll", "$components/VulkanRT-License.txt" -Destination $loader
-          "PREVIEW_LOADER_ROOT=$loader" >> $env:GITHUB_ENV
+          if ('${{ matrix.profile }}' -eq 'minimal') {
+            "RUNTIME_LOADER_ROOT=$loader" >> $env:GITHUB_ENV
+          } else {
+            "PREVIEW_LOADER_ROOT=$loader" >> $env:GITHUB_ENV
+          }
 
       - name: Prepare the FFmpeg software decoder and generated video fixtures
         if: matrix.profile == 'urdf-only'
@@ -197,6 +201,28 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             foreach ($tree in $context, 'out/build/windows-release') {
               ctest --test-dir $tree -R '^vulkan_context_boundaries$' --no-tests=error --output-on-failure
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+
+            # Build the actual offscreen scene host from an isolated manifest
+            # installation. Check the same runtime boundary in the editor graph.
+            $runtime = 'out/build/runtime-release'
+            cmake --preset runtime-release "-DVulkan_INCLUDE_DIR=$env:VULKAN_SDK/Include" `
+                "-DVulkan_LIBRARY=$env:VULKAN_SDK/Lib/vulkan-1.lib" -DVCPKG_TARGET_TRIPLET=x64-windows `
+                "-DCONTAINER_VULKAN_LOADER_ROOT=$env:RUNTIME_LOADER_ROOT" `
+                -DCMAKE_DISABLE_FIND_PACKAGE_glfw3=ON -DCMAKE_DISABLE_FIND_PACKAGE_imgui=ON
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($package in 'glfw3', 'imgui') {
+              if (Test-Path -LiteralPath "$runtime/vcpkg_installed/x64-windows/share/$package") {
+                throw "The standalone scene runtime installed an unexpected package: $package"
+              }
+            }
+            cmake --build $runtime --target scene_runtime_host --parallel 4
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            ctest --test-dir $runtime -R '^installed_scene_runtime$' --no-tests=error --output-on-failure
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($tree in $runtime, 'out/build/windows-release') {
+              ctest --test-dir $tree -R '^scene_runtime_boundaries$' --no-tests=error --output-on-failure
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           }

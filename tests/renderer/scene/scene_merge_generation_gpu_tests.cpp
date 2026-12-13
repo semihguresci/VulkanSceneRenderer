@@ -299,7 +299,7 @@ class SceneMergeGenerationGpu : public ::testing::Test {
     const auto path=temp/"a.glb";
     tinygltf::TinyGLTF writer;
     ASSERT_TRUE(writer.WriteGltfSceneToFile(&initial.gltfModel,path.string(),true,true,true,true));
-    container::app::AppConfig config;
+    container::renderer::SceneOptions config;
     config.gltfSceneIndex = startupScene;
     config.experimentalOpacityMicromaps = enableOpacityMicromaps();
     manager = std::make_unique<SceneManager>(*allocation, *pipelines, device, config);
@@ -693,7 +693,7 @@ TEST_F(SceneMergeGenerationGpu,MembershipRejectsCatalogResetAndManagerReconstruc
   // must not validate a command from the previous manager lifetime.
   auto* address=manager.release();
   std::destroy_at(address);
-  std::construct_at(address,*allocation,*pipelines,device,container::app::AppConfig{});
+  std::construct_at(address,*allocation,*pipelines,device,container::renderer::SceneOptions{});
   manager.reset(address);
   manager->initialize((temp/"a.glb").string(),2.0f,2);
   SceneGraph unrelated;
@@ -744,7 +744,7 @@ TEST_F(SceneMergeGenerationGpu, StartupBoundsIncludeDeepActiveSourceTransforms) 
   const auto path = temp / "deep-scene.glb";
   tinygltf::TinyGLTF writer;
   ASSERT_TRUE(writer.WriteGltfSceneToFile(&initial.gltfModel, path.string(), true, true, true, true));
-  manager = std::make_unique<SceneManager>(*allocation, *pipelines, device, container::app::AppConfig{});
+  manager = std::make_unique<SceneManager>(*allocation, *pipelines, device, container::renderer::SceneOptions{});
   manager->initialize(path.string(), 2.0f, 2);
   const auto& bounds = manager->modelBounds();
   ASSERT_TRUE(bounds.valid);
@@ -1674,14 +1674,14 @@ TEST_F(SceneMergeGenerationGpu,SceneBindingsRejectMaterialChangesAndCompetingDes
 
 TEST_F(SceneMergeGenerationGpu,SceneBindingsRejectForeignManagerAndDestroyedOwnerIdentity) {
   load();MaterialFrames frames(*allocation);auto stage=manager->prepareSceneBindings();stage.prepareDescriptorFrames(frames.cameras,frames.objects);
-  auto other=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::app::AppConfig{});
+  auto other=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::renderer::SceneOptions{});
   EXPECT_THROW((void)other->prepareSceneBindings(),std::invalid_argument);
   const auto otherEpoch=other->generationEpoch();const auto otherDescriptor=other->descriptorSet(0);
   EXPECT_FALSE(other->canExchangeSceneBindings(stage));other->exchangeSceneBindings(stage);
   EXPECT_EQ(other->generationEpoch(),otherEpoch);EXPECT_EQ(other->descriptorSet(0),otherDescriptor);
   // New managers can reuse an address, epoch, and resource counts. Their unique
   // identity still prevents a discarded old owner's token becoming authority.
-  other.reset();manager.reset();manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::app::AppConfig{});
+  other.reset();manager.reset();manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::renderer::SceneOptions{});
   manager->initialize((temp/"a.glb").string(),2.f,2);
   EXPECT_FALSE(manager->canExchangeSceneBindings(stage));const auto epoch=manager->generationEpoch();
   manager->exchangeSceneBindings(stage);EXPECT_EQ(manager->generationEpoch(),epoch);
@@ -2690,7 +2690,7 @@ TEST_F(SceneMergeGenerationGpu,ExplicitMaterialTextureProvenanceRejectsAbsentWro
   reject(container::material::Material{},valid);
   auto foreignAllocation=std::make_unique<AllocationManager>();
   foreignAllocation->initialize(instance->instance(),device->physicalDevice(),device->device(),device->graphicsQueue(),*pool,{});
-  auto other=std::make_unique<SceneManager>(*foreignAllocation,*pipelines,device,container::app::AppConfig{});
+  auto other=std::make_unique<SceneManager>(*foreignAllocation,*pipelines,device,container::renderer::SceneOptions{});
   other->initialize((temp/"a.glb").string(),2.f,2);
   const auto foreign=other->loadMaterialTextureSourceFromBytes("provenance",bytes,true);
   auto foreignMaterial=material;foreignMaterial.baseColorTextureIndex=foreign.runtimeResource();

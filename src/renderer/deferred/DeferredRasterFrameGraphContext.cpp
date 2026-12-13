@@ -1,4 +1,5 @@
 #include "Container/renderer/deferred/DeferredRasterFrameGraphContext.h"
+#include "Container/renderer/core/RenderOverlay.h"
 
 #include "Container/renderer/bim/BimFrameGpuVisibilityRecorder.h"
 #include "Container/renderer/core/ScreenshotCaptureRecorder.h"
@@ -7,8 +8,6 @@
 #include "Container/renderer/deferred/DeferredRasterGuiPassRecorder.h"
 #include "Container/renderer/deferred/DeferredRasterResourceBridge.h"
 #include "Container/renderer/lighting/LightingManager.h"
-#include "Container/utility/GuiManager.h"
-#include "Container/utility/SwapChainManager.h"
 
 #include <stdexcept>
 
@@ -26,22 +25,20 @@ RenderGraphBuilder DeferredRasterFrameGraphContext::graphBuilder() const {
   return RenderGraphBuilder(*services_.graph);
 }
 
-VkExtent2D DeferredRasterFrameGraphContext::swapchainExtent() const {
-  return services_.swapChainManager != nullptr
-             ? services_.swapChainManager->extent()
-             : VkExtent2D{};
+VkExtent2D DeferredRasterFrameGraphContext::targetExtent() const {
+  return services_.target ? services_.target->extent() : VkExtent2D{};
 }
 
 VkExtent2D DeferredRasterFrameGraphContext::sceneExtent(const FrameRecordParams &p) const {
   return p.runtime.sceneExtent.width && p.runtime.sceneExtent.height
-      ? p.runtime.sceneExtent : swapchainExtent();
+      ? p.runtime.sceneExtent : targetExtent();
 }
 
-container::ui::GBufferViewMode
+GBufferViewMode
 DeferredRasterFrameGraphContext::displayMode() const {
   const auto fallbackDisplayMode = services_.fallbackDisplayMode.value_or(
-      container::ui::GBufferViewMode::Overview);
-  return currentDisplayMode(services_.guiManager, fallbackDisplayMode);
+      GBufferViewMode::Overview);
+  return currentDisplayMode(services_.overlay, fallbackDisplayMode);
 }
 
 bool DeferredRasterFrameGraphContext::isPassActive(RenderPassId id) const {
@@ -99,7 +96,7 @@ DeferredTransparentOitFramePassRecorder
 DeferredRasterFrameGraphContext::transparentOitFramePassRecorder() const {
   return DeferredTransparentOitFramePassRecorder(
       {.oitManager = services_.oitManager,
-       .guiManager = services_.guiManager,
+       .overlay = services_.overlay,
        .fallbackDisplayMode = displayMode()});
 }
 
@@ -121,18 +118,13 @@ DeferredRasterFrameGraphContext::lightingManager() const {
   return services_.lightingManager;
 }
 
-container::ui::GuiManager *DeferredRasterFrameGraphContext::guiManager() const {
-  return services_.guiManager;
+RenderOverlay *DeferredRasterFrameGraphContext::overlay() const {
+  return services_.overlay;
 }
 
 const container::scene::BaseCamera *
 DeferredRasterFrameGraphContext::camera() const {
   return services_.camera;
-}
-
-const SceneController *
-DeferredRasterFrameGraphContext::sceneController() const {
-  return services_.sceneController;
 }
 
 const DebugOverlayRenderer *
@@ -145,9 +137,8 @@ DeferredRasterFrameGraphContext::lightingPassRecorder(const FrameRecordParams &p
   return DeferredRasterLightingPassRecorder(
       {.framebufferExtent = sceneExtent(p),
        .lightingManager = services_.lightingManager,
-       .sceneController = services_.sceneController,
        .camera = services_.camera,
-       .guiManager = services_.guiManager,
+       .overlay = services_.overlay,
        .fallbackDisplayMode = displayMode(),
        .debugOverlay = &debugOverlay_,
        .tileCullPassActive = isPassActive(RenderPassId::TileCull),
@@ -170,7 +161,7 @@ void DeferredRasterFrameGraphContext::recordForwardShadowPass(
 
 void DeferredRasterFrameGraphContext::renderGui(VkCommandBuffer cmd) const {
   static_cast<void>(recordDeferredRasterGuiPass(
-      {.commandBuffer = cmd, .guiManager = services_.guiManager}));
+      {.commandBuffer = cmd, .overlay = services_.overlay}));
 }
 
 bool DeferredRasterFrameGraphContext::canRecordShadowPass(

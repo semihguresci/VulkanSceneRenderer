@@ -1,6 +1,5 @@
 #include "Container/renderer/core/SceneDataCapture.h"
 
-#include "Container/renderer/scene/SceneController.h"
 #include "Container/utility/SceneGraph.h"
 
 #include <nlohmann/json.hpp>
@@ -24,8 +23,7 @@ namespace {
 }
 
 [[nodiscard]] nlohmann::json objectIdentity(
-    uint32_t objectId, const SceneController& controller, const scene::SceneGraph& graph) {
-  const auto graphNode = controller.nodeIndexForObject(objectId - 1);
+    uint32_t objectId, uint32_t graphNode, const scene::SceneGraph& graph) {
   const auto* node = graph.getNode(graphNode);
   if (!node || node->retired) {
     throw std::runtime_error("scene data capture could not resolve object ID " + std::to_string(objectId));
@@ -49,7 +47,7 @@ void EncodedSceneDataCapture::FreeExr::operator()(unsigned char* bytes) const no
 
 EncodedSceneDataCapture encodeSceneDataCapture(
     std::span<const SceneDataCapturePixel> pixels, uint32_t width, uint32_t height,
-    const SceneController& controller, const scene::SceneGraph& graph) {
+    std::span<const uint32_t> objectNodes, const scene::SceneGraph& graph) {
   // TinyEXR uses signed scanline byte counts and image dimensions.
   constexpr auto maxInt = static_cast<uint32_t>(std::numeric_limits<int>::max());
   if (width == 0 || height == 0 || width > maxInt / sizeof(SceneDataCapturePixel) || height > maxInt ||
@@ -62,7 +60,7 @@ EncodedSceneDataCapture encodeSceneDataCapture(
   std::vector<float> normalZ(pixels.size());
   std::vector<uint32_t> objectIds(pixels.size());
   std::vector<float> depth(pixels.size());
-  std::vector<bool> visibleObjects(controller.rasterObjectData().size());
+  std::vector<bool> visibleObjects(objectNodes.size());
   for (size_t index = 0; index < pixels.size(); ++index) {
     const auto& pixel = pixels[index];
     if (pixel.objectId == 0) continue;
@@ -81,7 +79,7 @@ EncodedSceneDataCapture encodeSceneDataCapture(
   nlohmann::json objects = nlohmann::json::array();
   for (size_t objectIndex = 0; objectIndex < visibleObjects.size(); ++objectIndex) {
     if (visibleObjects[objectIndex]) {
-      objects.push_back(objectIdentity(static_cast<uint32_t>(objectIndex + 1), controller, graph));
+      objects.push_back(objectIdentity(static_cast<uint32_t>(objectIndex + 1), objectNodes[objectIndex], graph));
     }
   }
   const nlohmann::json lookup{{"schemaVersion", 1},

@@ -101,7 +101,7 @@ class SourceResourceRetirementGpu:public ::testing::Test {
     temp=std::filesystem::temp_directory_path()/("container-source-retirement-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(temp);auto source=triangle();tinygltf::TinyGLTF writer;
     ASSERT_TRUE(writer.WriteGltfSceneToFile(&source,(temp/"source.glb").string(),true,true,true,true));
-    manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::app::AppConfig{});manager->initialize((temp/"source.glb").string(),1,2);
+    manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::renderer::SceneOptions{});manager->initialize((temp/"source.glb").string(),1,2);
     manager->populateSceneGraph(graph);
     for(int i=0;i<2;++i) {
       cameras.push_back(allocation->createBuffer(sizeof(CameraData),VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,VMA_MEMORY_USAGE_AUTO,VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT|VMA_ALLOCATION_CREATE_MAPPED_BIT));
@@ -391,7 +391,7 @@ TEST_F(SourceResourceRetirementGpu,ForeignUnpublishedWrongPhaseAndConsumedSiblin
   {auto stage=manager->prepareSourceResourceRetirement(selected);abandoned=stage.command();}
   EXPECT_THROW((void)manager->prepareSourceResourceRetirement(abandoned,ResourceLifecyclePhase::Active),std::invalid_argument);
   auto stage=manager->prepareSourceResourceRetirement(selected);auto command=stage.command();
-  SceneManager foreign(*allocation,*pipelines,device,container::app::AppConfig{});bool foreignReady=true;size_t attempts{};
+  SceneManager foreign(*allocation,*pipelines,device,container::renderer::SceneOptions{});bool foreignReady=true;size_t attempts{};
   {material_publication_test::AllocationGuard deny(true);foreignReady=foreign.canExchangeSourceResourceRetirement(stage);
     foreign.exchangeSourceResourceRetirement(stage);attempts=deny.allocations();}
   EXPECT_FALSE(foreignReady);EXPECT_EQ(attempts,0u);ASSERT_TRUE(manager->canExchangeSourceResourceRetirement(stage));
@@ -615,7 +615,7 @@ TEST_F(SourceResourceRetirementGpu,RuntimeDescriptorWitnessesSurviveNewerAbandon
 TEST_F(SourceResourceRetirementGpu,RuntimeOnlySceneWithNoAuthoredMaterialZeroPreparesRestoresAndSamples) {
   auto zero=triangle();zero.materials.clear();zero.meshes[0].primitives[0].material=-1;tinygltf::TinyGLTF writer;
   const auto path=temp/"no-authored-material.glb";ASSERT_TRUE(writer.WriteGltfSceneToFile(&zero,path.string(),true,true,true,true));
-  manager.reset();manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::app::AppConfig{});manager->initialize(path.string(),1,2);
+  manager.reset();manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::renderer::SceneOptions{});manager->initialize(path.string(),1,2);
   ASSERT_TRUE(manager->sourceMaterialRuntimeMapping().empty());
   const auto reference=manager->loadMaterialTextureSourceFromBytes("No source material zero",png(),true);manager->uploadMaterialResources();manager->updateDescriptorSets(cameras,objects[0]);
   const auto before=sample(manager->descriptorSet(0),uint32_t(manager->materialTextureResourceCount()));
@@ -683,7 +683,7 @@ TEST_F(SourceResourceRetirementGpu,LoadedCoreLegacyAliasesReplaceRetireAndUndoTh
   loaded.materials[0].pbrMetallicRoughness.baseColorTexture.index=0;
   tinygltf::TinyGLTF writer;const auto path=temp/"loaded-core.glb";
   ASSERT_TRUE(writer.WriteGltfSceneToFile(&loaded,path.string(),true,true,true,true));
-  manager.reset();manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::app::AppConfig{});
+  manager.reset();manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::renderer::SceneOptions{});
   manager->initialize(path.string(),1,2);manager->updateDescriptorSets(cameras,objects[0]);
   AnimationPlayer player(manager->animationSource());ASSERT_EQ(manager->sourceMaterialRuntimeMapping().size(),1u);
   const auto runtimeMaterial=manager->sourceMaterialRuntimeMapping()[0];
