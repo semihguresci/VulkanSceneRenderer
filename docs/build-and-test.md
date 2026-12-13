@@ -583,7 +583,10 @@ packages and the installed SDK consumer.
 | Physics only | Robotics and optional preview packaging | The preview configuration remains independent of the test-only FFmpeg SDK. |
 
 The [product runner](../tests/validation/run_product_validation.ps1) lists
-the required targets and CTests. The baseline uses 20 registrations. glTF
+the required targets and CTests. The baseline uses 25 registrations. The
+[launch contract](renderer-launch-options.md) checks cover the CPU parser,
+the packaged option description, renderer and lighting CLI behavior and
+the Python render queue. glTF
 scene selection, instancing and provider extraction cover import and scene
 handoff. Project persistence and recovery cover reopening work. History,
 graph changes and gestures exercise undoable edits. Material binding and
@@ -618,7 +621,7 @@ and `python -B tests/validation/test_check_product_artifacts.py`.
 The profiles reuse provisioned Windows jobs and their dependency cache. In
 [the pre-expansion run](https://github.com/semihguresci/VulkanSceneRenderer/actions/runs/48990901769),
 the full job took 48 minutes and URDF only took 14 minutes with cache hits.
-On the Windows development build the 20 CTests took 34 seconds and the
+On the Windows development build the original 20 CTests took 34 seconds and the
 media cases took 8 seconds, excluding builds and provisioning. Measure both
 cache states before adding a matrix job. Add one when a different dependency
 or runtime contract cannot share an existing configuration.

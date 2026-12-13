@@ -510,7 +510,7 @@ $datasetFiles = @(
     'examples/dataset/assembly.gltf', 'examples/dataset/assembly.labels.json',
     'tools/export_sensor_annotations.py', 'tools/sensor_annotation_formats.py',
     'tools/sensor_annotation_source.py', 'tools/bim_robotics_camera_exr.py',
-    'tools/render_queue.py', 'tools/vulkan_diagnostics.py'
+    'tools/render_queue.py', 'tools/vulkan_diagnostics.py', 'tools/renderer_launch_options.json'
 )
 $equipmentSourceFiles = @(
     'tests/fixtures/robotics/doorway.ifc',
@@ -557,6 +557,13 @@ foreach ($relativePath in $datasetFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $sourceDirectory $relativePath) -PathType Leaf)) {
         throw "Missing dataset package source file: $relativePath"
     }
+}
+$launchOptions = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $sourceDirectory 'tools/renderer_launch_options.json') |
+    ConvertFrom-Json
+if ($launchOptions.schema -cne 'container.renderer-launch-options' -or
+    ($launchOptions.version -isnot [int] -and $launchOptions.version -isnot [long]) -or $launchOptions.version -ne 1 -or
+    $launchOptions.options -isnot [array] -or $launchOptions.options.Count -eq 0) {
+    throw 'Invalid or unsupported tools/renderer_launch_options.json. Regenerate the launch option description.'
 }
 foreach ($relativePath in $equipmentSourceFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $sourceDirectory $relativePath) -PathType Leaf)) {
@@ -863,6 +870,7 @@ foreach ($file in ($hashedRuntimeFiles | Sort-Object FullName)) {
     physics_enabled = $physicsEnabled
     physics_engine = $(if ($physicsEnabled) { 'Jolt 5.6.0' } else { 'disabled' })
     robotics_preview = [bool]$IncludeRoboticsPreview
+    renderer_launch_options_version = $launchOptions.version
     offline_equipment_example = $true
     gltf_draco_enabled = $gltfCompressionEnabled['DRACO']
     gltf_meshopt_enabled = $gltfCompressionEnabled['MESHOPT']

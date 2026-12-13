@@ -6,6 +6,15 @@ if(CONTAINER_VULKAN_CONTEXT_ONLY)
     return()
 endif()
 
+add_library(VulkanSceneRenderer_launch OBJECT launch/LaunchRequest.cpp)
+target_compile_features(VulkanSceneRenderer_launch PUBLIC cxx_std_23)
+target_include_directories(VulkanSceneRenderer_launch PUBLIC "${CMAKE_SOURCE_DIR}/include")
+target_link_libraries(VulkanSceneRenderer_launch PRIVATE nlohmann_json::nlohmann_json)
+set_target_properties(VulkanSceneRenderer_launch PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_executable(RendererLaunchOptions "${CMAKE_SOURCE_DIR}/tools/renderer_launch_options.cpp")
+target_link_libraries(RendererLaunchOptions PRIVATE VulkanSceneRenderer_launch)
+set_target_properties(RendererLaunchOptions PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
 add_library(VulkanSceneRenderer_fingerprint
     utility/ContentFingerprint.cpp utility/DerivedAssetCache.cpp
     utility/PersistentPipelineCache.cpp)

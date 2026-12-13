@@ -2,6 +2,7 @@
 
 #include "CaptureRecipe.h"
 #include "Container/capture/LocalCapture.h"
+#include "Container/launch/LaunchRequest.h"
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/ContentFingerprint.h"
 #include "Container/utility/NativeFilePath.h"
@@ -451,6 +452,25 @@ Json stageSample(const SamplePlan& sample, const fs::path& renderer, const fs::p
   const auto pose = staging / "object-pose.json";
   const auto labels = staging / "input-labels.json";
   const auto dataset = staging / "dataset";
+  launch::Request request;
+  request.model = util::pathToUtf8(sample.assetPath);
+  request.scene = plan.at("source").at("sceneIndex").get<uint32_t>();
+  request.importScale = plan.at("source").at("metersPerSourceUnit").get<float>();
+  request.variant = plan.at("materialVariant").get<int32_t>();
+  request.sensorCamera = util::pathToUtf8(camera);
+  request.sensorLabels = util::pathToUtf8(labels);
+  request.sensorOutput = util::pathToUtf8(dataset);
+  request.technique = launch::Technique::DeferredRaster;
+  request.msaa = 1;
+  request.taa = false;
+  request.validation = validation;
+  request.sensorHeadless = headless;
+  request.sensorNormals = needsNormals(plan);
+  if (!plan.at("objectPose").is_null()) request.sensorPose = util::pathToUtf8(pose);
+  std::vector<fs::path> args{renderer};
+  for (const auto& word : launch::arguments(request)) args.emplace_back(util::pathFromUtf8(word));
+  args.insert(args.end(), {"--sky", "gradient"});
+
   writeObject(camera, plan.at("camera"));
   fs::copy_file(sample.labelsPath, labels);
   auto expectedLabels = plan.at("source").at("labels");
@@ -458,19 +478,7 @@ Json stageSample(const SamplePlan& sample, const fs::path& renderer, const fs::p
   if (fingerprint(labels) != expectedLabels)
     throw CaptureError(ErrorCode::InvalidRecipe, "source label sidecar changed after recipe validation");
 
-  std::vector<fs::path> args{renderer, "--model", sample.assetPath,
-      "--gltf-scene", plan.at("source").at("sceneIndex").dump(),
-      "--import-scale", plan.at("source").at("metersPerSourceUnit").dump(),
-      "--gltf-variant", plan.at("materialVariant").dump(), "--sensor-camera", camera,
-      "--sensor-gltf-labels", labels, "--sensor-output", dataset,
-      "--render-technique", "deferred-raster", "--msaa", "1", "--no-taa", "--sky", "gradient",
-      validation ? "--validation" : "--no-validation"};
-  if (headless) args.emplace_back("--sensor-headless");
-  if (needsNormals(plan)) args.emplace_back("--sensor-normals");
-  if (!plan.at("objectPose").is_null()) {
-    writeObject(pose, plan.at("objectPose"));
-    args.insert(args.end(), {"--sensor-gltf-object-pose", pose});
-  }
+  if (request.sensorPose) writeObject(pose, plan.at("objectPose"));
   const auto appendVector = [&](const char* flag, const Json& values) {
     args.emplace_back(flag);
     for (const auto& component : values) args.emplace_back(component.dump());

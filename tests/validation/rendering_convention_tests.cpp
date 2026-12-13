@@ -7580,14 +7580,15 @@ TEST(RenderingConventionTests, HeadlessDisplayModeOverrideIsConfigDriven) {
 TEST(RenderingConventionTests, HeadlessRenderTechniqueOverrideIsConfigDriven) {
   const std::string appConfig =
       readRepoTextFile("include/Container/app/AppConfig.h");
+  const std::string launch = readRepoTextFile("src/launch/LaunchRequest.cpp");
   const std::string main = readRepoTextFile("main.cpp");
   const std::string rendererFrontend =
       readRepoTextFile("src/renderer/core/RendererFrontend.cpp");
 
   EXPECT_TRUE(contains(appConfig, "std::string renderTechnique"));
-  EXPECT_TRUE(contains(main, "arg == \"--render-technique\""));
-  EXPECT_TRUE(
-      contains(main, "config.renderTechnique ="));
+  EXPECT_TRUE(contains(launch, "\"--render-technique\", &Request::technique"));
+  EXPECT_TRUE(contains(main, "container::launch::parse(argc, argv"));
+  EXPECT_TRUE(contains(main, "config.renderTechnique = container::launch::techniqueName("));
   EXPECT_TRUE(contains(rendererFrontend, "svc_.config.renderTechnique"));
   EXPECT_TRUE(contains(rendererFrontend, "initializeRenderTechnique"));
 }

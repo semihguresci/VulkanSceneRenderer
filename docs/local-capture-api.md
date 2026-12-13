@@ -25,6 +25,12 @@ Python. The Python interface uses the standard library and launches the
 same installed console command. Existing navigation and Gymnasium modules
 use their existing packages.
 
+The renderer's common launch options are described in
+`share/ContainerCapture/tools/renderer_launch_options.json` under the
+default install prefix. CMake consumers can use
+`ContainerCapture_LAUNCH_OPTIONS` after `find_package(ContainerCapture)`
+to locate this file even when the SDK has moved.
+
 ## Use the installed console command
 
 ```text

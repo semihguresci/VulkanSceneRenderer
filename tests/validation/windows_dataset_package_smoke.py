@@ -34,6 +34,8 @@ REQUIRED_PAYLOAD = {
     "ContainerCapture.exe", "VulkanSceneRenderer.exe",
     *(f"examples/dataset/{name}" for name in FIXTURE_FILES), *(f"tools/{name}" for name in EXPORT_FILES),
 }
+LAUNCH_OPTIONS = "tools/renderer_launch_options.json"
+QUEUE_PAYLOAD = {"tools/render_queue.py", "tools/vulkan_diagnostics.py", LAUNCH_OPTIONS}
 REQUIRED_OFFLINE_HELP = {
     "README.md", "THIRD_PARTY_NOTICES.md", "docs/sensor-camera-datasets.md", "docs/sensor-annotation-export.md",
 }
@@ -183,6 +185,17 @@ def verify_manifest(runtime, installed=False, *, require_preview_local_links=Tru
     for name, digest in expected.items():
         path = (runtime / safe_relative(name)).resolve(strict=True)
         require(path.is_relative_to(runtime) and path.is_file() and sha256(path) == digest, f"Payload hash mismatch: {path}")
+    # Older installers can contain the queue without a launch option description.
+    if "renderer_launch_options_version" in info or LAUNCH_OPTIONS in expected:
+        version = info.get("renderer_launch_options_version")
+        require(type(version) is int and version == 1, "Invalid renderer launch option version in build-info.json")
+        require(QUEUE_PAYLOAD <= expected.keys(),
+                f"Missing required queue manifest entries: {sorted(QUEUE_PAYLOAD - expected.keys())}")
+        description = read_json(runtime / LAUNCH_OPTIONS)
+        require(isinstance(description, dict) and description.get("schema") == "container.renderer-launch-options"
+                and type(description.get("version")) is int and description["version"] == version
+                and isinstance(description.get("options"), list) and description["options"],
+                f"Invalid renderer launch option description: {LAUNCH_OPTIONS}")
     verify_offline_help(runtime, info, expected, require_preview_local_links=require_preview_local_links)
     executables = {path.name for path in runtime.glob("*.exe")}
     if installed:
