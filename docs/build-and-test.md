@@ -628,7 +628,7 @@ packages and the installed SDK consumer.
 | Physics only | Robotics and optional preview packaging | The preview configuration remains independent of the test-only FFmpeg SDK. |
 
 The [product runner](../tests/validation/run_product_validation.ps1) lists
-the required targets and CTests. The baseline uses 33 registrations,
+the required targets and CTests. The baseline uses 34 registrations,
 including the selected dependency inventory and Windows package preflight
 tests. Three [compiled shader interface checks](shader-interfaces.md) compare
 raster modules with the host layout, compile incompatible variants and reject
@@ -661,7 +661,9 @@ revision, CMake options, inventory, build log, JUnit and GoogleTest reports.
 The [packaged candidate profile](candidate-qualification.md) uses the baseline's
 `artifacts.json` to check a single relocated Windows ZIP on a GPU. It exercises
 mixed review, raster transitions and calibrated capture recovery separately
-from the routine CI builds.
+from the routine CI builds. Use the [mixed workflow benchmark](mixed-workflow-benchmark.md)
+to measure the same qualified package separately with validation disabled.
+CI exercises the comparison logic with synthetic samples.
 
 The baseline adds hashes for the renderer and configured shaders, plus
 `shader-abi/{inventory,host,coverage}.json` for the selected raster interfaces. Media adds

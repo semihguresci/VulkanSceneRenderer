@@ -1,0 +1,1250 @@
+{
+  "schema": "container.mixed-workflow-observations",
+  "version": 1,
+  "subject": {
+    "revision": "8a411e5fc9fc60dc4572e6dfefcece01350db680",
+    "packageSha256": "12c7f4f0e1704cf357874d12cbac667614b2adfcd75790892e9957656207c4db",
+    "rendererSha256": "aea9ffcaaa2ba7d0c3d1c5c4e52434b450a081bb209a3306a1323ca41d0325e2",
+    "captureSha256": "6907d54e2a5c1f7312f7fc688ce97960e54cbc7d0e1a2f9db2402e9f2d87f1ba",
+    "manifestSha256": "ba3986b937e041d986aee1826f6405465b01dfd7667c18ff6d9c01e2cd282b07",
+    "shaderCount": 166,
+    "shaderListSha256": "935ab8c2814dac99f2e9131891ba4b9db9652e1c3775315c76cce84b3c9d6e12"
+  },
+  "profile": {
+    "configuration": {
+      "host": {
+        "platform": "Windows-11-10.0.26300-SP0",
+        "architecture": "AMD64",
+        "cpu": "AMD Ryzen 9 3900X 12-Core Processor",
+        "logicalCpus": 24,
+        "physicalMemoryBytes": 34305011712
+      },
+      "device": {
+        "gpu": "NVIDIA GeForce RTX 2080 SUPER",
+        "vendorId": 4318,
+        "deviceId": 7809,
+        "driverVersion": 2559967232,
+        "vulkanApiVersion": 4211029
+      },
+      "compiler": "MSVC-19.51.36260.0",
+      "mode": "Release",
+      "validation": false,
+      "options": {
+        "vulkan_api": "1.4",
+        "vulkan_loader_version": "1.4.363.0",
+        "video_decoder_enabled": false,
+        "video_encoder_enabled": false,
+        "physics_enabled": false,
+        "robotics_preview": false,
+        "gltf_draco_enabled": false,
+        "gltf_meshopt_enabled": false,
+        "texture_ktx_enabled": false,
+        "texture_webp_enabled": false,
+        "reference_oidn": "disabled",
+        "reference_optix": "disabled",
+        "fsr_sdk": "disabled",
+        "dlss_upscaler": "disabled",
+        "dlss_ray_reconstruction": "disabled",
+        "openvdb_enabled": false,
+        "nanovdb_enabled": false,
+        "nanovdb_io_enabled": false
+      },
+      "cycles": 6,
+      "python": "3.13.0",
+      "drivers": {
+        "mixed_workflow_benchmark.py": "ecb892db33f55e553b97c0a830860b070a11fe2dc0510c39f040bedf97c46533",
+        "mixed_workflow_stats.py": "3de75d58e03e425a29436e2b0775ec968b82195fb3badc5a9f72fba3bd3e0416",
+        "mixed_rendering.py": "eb22359b1d4fd259fedb123b237758354cad914c22ed573ecb9ecb47a2728f36",
+        "mixed_capture.py": "d198cf0996b4481bf1d95bd88eaa5c111aaeef6f73ca635410f76869861e409c",
+        "dataset_capture_benchmark.py": "f8e9ba6c11e8a710c744284f71f27e8ae6625545a10217247ff1283f26ced6f4",
+        "candidate_rendering.py": "d97e5329e814ae22dc9b47e5e4ffa33e126cd317c7147c50459b07bfcb65ab28",
+        "candidate_capture.py": "ef93f6b2857823cea76f7021fb987bf268b55044b12006741023f1fdf7d1868d"
+      }
+    },
+    "unmeasured": {
+      "media": "Video decoder disabled in build-info.json"
+    },
+    "rendering": {
+      "workload": {
+        "cycles": 6,
+        "warmupCycles": 1,
+        "framesPerCycle": 84,
+        "warmFramesPerCycle": 11,
+        "fixtureSha256": {
+          "wall-and-roof.bim": "0d692180ac3af5e90619a1f022b39d46e16b71c9edf7d615e1cdc02e30dc5721",
+          "replacement.bim": "8fc9e4faf3f6d425c41babd352b64e659da36d0dcc35ebf446b61130df08f133",
+          "sequence.json": "27e8f8967bb35ca5971bef07ff298993fffcfacdf8f0d6019be76566829f8237"
+        },
+        "width": 320,
+        "height": 240,
+        "resizedWidth": 400,
+        "memoryPollMs": 5,
+        "camera": {
+          "position": [
+            0,
+            3,
+            8
+          ],
+          "target": [
+            0,
+            1,
+            0
+          ],
+          "fov": 45
+        },
+        "techniques": [
+          "deferred-raster",
+          "forward-raster"
+        ],
+        "msaa": 1,
+        "taa": false,
+        "validation": false,
+        "cachePolicy": "One new editor process. Asset cache disabled. OS and driver caches persist.",
+        "scope": "Checkpoint and cycle times use telemetry file modification deltas including PNG and file output. Warm frames omit events and screenshots. OS memory is sampled just before idle receipts."
+      },
+      "unavailable": [
+        "Initial scene time includes decode and upload. Driver compilation within startup has no independent timer.",
+        "Reload service maximum measures the longest owner-thread tick, excluding asynchronous worker execution.",
+        "The native screenshot phase combines fence wait, readback, encoding and output.",
+        "VMA device-local allocations and logical asset budgets do not expose physical GPU residency."
+      ],
+      "samples": {
+        "firstSubmittedMs": 1,
+        "initialSceneMs": 1,
+        "cycleMs": 6,
+        "framesPerSecond": 6,
+        "idleResidentBytes": 6,
+        "idlePrivateBytes": 6,
+        "idleAssetResidentBytes": 6,
+        "idleAllocationCount": 6,
+        "idlePipelineCount": 6,
+        "idleDeviceLocalBytes": 6,
+        "deviceLocalBytes": 60,
+        "screenshotMs": 60,
+        "reloadMaxServiceMs": 12,
+        "switchCheckpointMs": 12,
+        "resizeCheckpointMs": 12,
+        "warmFrameMs": 66,
+        "warmGraphicsMs": 66,
+        "peakResidentBytes": 1
+      }
+    },
+    "capture": {
+      "workload": {
+        "cycles": 6,
+        "warmupCycles": 1,
+        "fixtureSha256": {
+          "fixture/camera.json": "503bd7f5c9b9dcd61c5350c27fcb8cd60580c0f8ed457aba0b0044f8e8fee125",
+          "fixture/fixture.json": "d21c1d789cf8b20523b6ea9e6bdb9a3644f1d13eb0ceb83c452161e64cba4a84",
+          "fixture/labels.json": "0e62a4fb1c073f61244736765480b2c755f7d70bb6d36420787c0904928975c0",
+          "fixture/scene.bin": "a5cfb6fe49b731b8881980dcd79aa9abbed78e294b226dfd1dc24297ad507545",
+          "fixture/scene.gltf": "a8a6f2b0da8d25dfe29b24ffbf819ae54ef82b2e20d19dfc2e3aa06ca157f8c0",
+          "recipe/assembly.gltf": "190ef6a7cd8c4364faa0baec2fe33f0f4a546474fdc2c82165e6e443d0536b3a",
+          "recipe/assembly.labels.json": "14456386c1a2ebea5e01ca6dbdced65a6bd948af9371d3cc1f339c9a080f21a6",
+          "recipe/capture.json": "b814c70f2f4ee8afc2ee832b61ea7e0254dc5f3d966067e01734f2288fdf5417",
+          "recipe/classes.json": "083fdd9c8bcee0f7421369e1afb86945dfcd7ddb9634e2b222cd060d72953e24"
+        },
+        "cachePolicy": "Fresh processes and output directories. OS and Vulkan driver caches persist.",
+        "cli": {
+          "samples": [
+            "assembly:0",
+            "assembly:1"
+          ],
+          "cancelAfter": 1,
+          "camera": {
+            "intrinsics": {
+              "width": 128,
+              "height": 96,
+              "fx": 106.25,
+              "fy": 87.375,
+              "cx": 65.25,
+              "cy": 45.125,
+              "nearMeters": 0.1,
+              "farMeters": 8.0
+            },
+            "worldFromBase": {
+              "xyz": [
+                [
+                  0,
+                  0
+                ],
+                [
+                  -0.3,
+                  0.3
+                ],
+                [
+                  0,
+                  0
+                ]
+              ],
+              "rpy": [
+                [
+                  0,
+                  0
+                ],
+                [
+                  0,
+                  0
+                ],
+                [
+                  0,
+                  0
+                ]
+              ]
+            }
+          },
+          "seed": "470",
+          "scope": "CLI and worker wall time including startup, publication, exit and driver receipt checks."
+        },
+        "sensor": {
+          "fixture": "small",
+          "width": 320,
+          "height": 240,
+          "channels": [
+            "R",
+            "G",
+            "B",
+            "Z",
+            "InstanceID",
+            "ClassID",
+            "N.X",
+            "N.Y",
+            "N.Z"
+          ],
+          "camera": {
+            "schema": "container.sensor-camera",
+            "version": 1,
+            "intrinsics": {
+              "width": 320,
+              "height": 240,
+              "fx": 265.59999999999997,
+              "fy": 218.4,
+              "cx": 163.2,
+              "cy": 112.8,
+              "nearMeters": 0.1,
+              "farMeters": 8.0
+            },
+            "worldFromCamera": [
+              [
+                0,
+                -1,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                1,
+                0
+              ],
+              [
+                -1,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                1
+              ]
+            ],
+            "timing": {
+              "firstTick": 0,
+              "lastTick": 19,
+              "ticksPerSecond": 30,
+              "framesPerSecondMilliHz": 30000
+            }
+          },
+          "warmupFrames": 4,
+          "measuredFrames": 16,
+          "scope": "Throughput includes process startup, warm-up, capture, final drain and exit. Stage metrics exclude the first four frames."
+        }
+      },
+      "unavailable": [
+        "CLI child-process memory, live queue depth and per-stage times are not reported by ContainerCapture.",
+        "The sensor reports VMA allocations before teardown, not physical GPU residency or process-exit memory.",
+        "Driver compilation, import and cold OS reads within process startup are not separated by this sensor report."
+      ],
+      "samples": {
+        "cliRunToCancelMs": 6,
+        "cliResumeMs": 6,
+        "batchFramesPerSecond": 6,
+        "peakHostBytes": 6,
+        "peakDeviceBytes": 6,
+        "peakAllocationBytes": 6,
+        "finalDeviceBytes": 6,
+        "finalAllocationBytes": 6,
+        "gpuSceneRenderMs": 96,
+        "gpuRgbReadbackMs": 96,
+        "gpuDepthLabelsReadbackMs": 96,
+        "cpuEncodeMs": 96,
+        "cpuWriteMs": 96
+      }
+    }
+  },
+  "qualificationSha256": "3710e7ffb9b6770afcac0788039eb810fe9f9b0c9612a591c905b1f689144e77",
+  "baselineSha256": "b95acdb0dc46291caecea156b85f4f597485e8cb51bd360797d5c236c6923d9d",
+  "comparisonSha256": "899d8e3caa628686cfb7b107ab16793288c46b28d73d0ec7dbca37a72c9166cd",
+  "status": "passed",
+  "warnings": [],
+  "failures": [],
+  "runs": [
+    {
+      "role": "calibration",
+      "startedUtc": "2026-12-13T19:17:22.088069+00:00",
+      "runSha256": "300e3ee316c14c6815a6452997f53334d8187fa4b2bc3e3854adfe62f85b383f",
+      "samplesSha256": {
+        "rendering": "7171104b36559dce167466bf7e6ad9c8ef78247ce70ee4614d6725320831277b",
+        "capture": "cf569c71b989262e0a77e5b28c8f6cf578f90caff6652fc5b39c6acf12269cf6"
+      },
+      "editorIdle": [
+        {
+          "requests": 4,
+          "host": {
+            "timeNs": 1797189445392765700,
+            "residentBytes": 335499264,
+            "privateBytes": 1897574400
+          }
+        },
+        {
+          "requests": 6,
+          "host": {
+            "timeNs": 1797189445905033700,
+            "residentBytes": 339165184,
+            "privateBytes": 1898143744
+          }
+        },
+        {
+          "requests": 8,
+          "host": {
+            "timeNs": 1797189446444832100,
+            "residentBytes": 339173376,
+            "privateBytes": 1898143744
+          }
+        },
+        {
+          "requests": 10,
+          "host": {
+            "timeNs": 1797189446984586800,
+            "residentBytes": 339173376,
+            "privateBytes": 1898143744
+          }
+        },
+        {
+          "requests": 12,
+          "host": {
+            "timeNs": 1797189447518902900,
+            "residentBytes": 339169280,
+            "privateBytes": 1898143744
+          }
+        },
+        {
+          "requests": 14,
+          "host": {
+            "timeNs": 1797189448058662200,
+            "residentBytes": 339132416,
+            "privateBytes": 1898106880
+          }
+        }
+      ],
+      "retained": {
+        "vmaAllocations": 211,
+        "vmaBytes": 1423835200,
+        "vmaDeviceLocalBytes": 1423521232,
+        "ownedObjects": {
+          "descriptorPools": 18,
+          "descriptorSetLayouts": 27,
+          "imageViews": 155,
+          "pipelineCaches": 121,
+          "pipelineLayouts": 36,
+          "pipelines": 121,
+          "samplers": 12,
+          "shaderModules": 0
+        },
+        "residentBytes": 3600,
+        "uploadBytes": 0
+      },
+      "pendingAfterResume": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "stagedWrites": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "role": "calibration",
+      "startedUtc": "2026-12-13T19:18:28.161488+00:00",
+      "runSha256": "1b8d83883b51067d630bdd6073c2dbab761b4ef8e3e0962be980a3bf20363edb",
+      "samplesSha256": {
+        "rendering": "30199eca89bd8a05beaf757cc15114257059c4bce7ad2a1abc0a3c79f33f552c",
+        "capture": "b16734f9952d3321a8759340d810fdd75d3d7f4ff5cb71da9fe2623517252496"
+      },
+      "editorIdle": [
+        {
+          "requests": 4,
+          "host": {
+            "timeNs": 1797189511443458900,
+            "residentBytes": 338980864,
+            "privateBytes": 1895772160
+          }
+        },
+        {
+          "requests": 6,
+          "host": {
+            "timeNs": 1797189511961382700,
+            "residentBytes": 339390464,
+            "privateBytes": 1896124416
+          }
+        },
+        {
+          "requests": 8,
+          "host": {
+            "timeNs": 1797189512501185500,
+            "residentBytes": 339734528,
+            "privateBytes": 1896472576
+          }
+        },
+        {
+          "requests": 10,
+          "host": {
+            "timeNs": 1797189513046568700,
+            "residentBytes": 339734528,
+            "privateBytes": 1896472576
+          }
+        },
+        {
+          "requests": 12,
+          "host": {
+            "timeNs": 1797189513580890800,
+            "residentBytes": 339734528,
+            "privateBytes": 1896472576
+          }
+        },
+        {
+          "requests": 14,
+          "host": {
+            "timeNs": 1797189514109705600,
+            "residentBytes": 339705856,
+            "privateBytes": 1896435712
+          }
+        }
+      ],
+      "retained": {
+        "vmaAllocations": 211,
+        "vmaBytes": 1423835200,
+        "vmaDeviceLocalBytes": 1423521232,
+        "ownedObjects": {
+          "descriptorPools": 18,
+          "descriptorSetLayouts": 27,
+          "imageViews": 155,
+          "pipelineCaches": 121,
+          "pipelineLayouts": 36,
+          "pipelines": 121,
+          "samplers": 12,
+          "shaderModules": 0
+        },
+        "residentBytes": 3600,
+        "uploadBytes": 0
+      },
+      "pendingAfterResume": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "stagedWrites": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "role": "calibration",
+      "startedUtc": "2026-12-13T19:19:33.776672+00:00",
+      "runSha256": "c35e6560ca520cd42342eea46e9656592c3cd1ac15c899d9f194eae8585d1547",
+      "samplesSha256": {
+        "rendering": "f514af2131b58693cfb10dc408cd6782a873fd267e65a3598f4606de13dddd3c",
+        "capture": "81f6f6efc57bdeaf755eae3aae6602c83fac522d7361bb769594a4a812696d58"
+      },
+      "editorIdle": [
+        {
+          "requests": 4,
+          "host": {
+            "timeNs": 1797189577015721500,
+            "residentBytes": 338399232,
+            "privateBytes": 1896878080
+          }
+        },
+        {
+          "requests": 6,
+          "host": {
+            "timeNs": 1797189577539232200,
+            "residentBytes": 339079168,
+            "privateBytes": 1897226240
+          }
+        },
+        {
+          "requests": 8,
+          "host": {
+            "timeNs": 1797189578084532000,
+            "residentBytes": 339435520,
+            "privateBytes": 1897574400
+          }
+        },
+        {
+          "requests": 10,
+          "host": {
+            "timeNs": 1797189578618895800,
+            "residentBytes": 339435520,
+            "privateBytes": 1897574400
+          }
+        },
+        {
+          "requests": 12,
+          "host": {
+            "timeNs": 1797189579158913400,
+            "residentBytes": 339431424,
+            "privateBytes": 1897574400
+          }
+        },
+        {
+          "requests": 14,
+          "host": {
+            "timeNs": 1797189579698708700,
+            "residentBytes": 339394560,
+            "privateBytes": 1897537536
+          }
+        }
+      ],
+      "retained": {
+        "vmaAllocations": 211,
+        "vmaBytes": 1423835200,
+        "vmaDeviceLocalBytes": 1423521232,
+        "ownedObjects": {
+          "descriptorPools": 18,
+          "descriptorSetLayouts": 27,
+          "imageViews": 155,
+          "pipelineCaches": 121,
+          "pipelineLayouts": 36,
+          "pipelines": 121,
+          "samplers": 12,
+          "shaderModules": 0
+        },
+        "residentBytes": 3600,
+        "uploadBytes": 0
+      },
+      "pendingAfterResume": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "stagedWrites": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "role": "comparison",
+      "startedUtc": "2026-12-13T19:20:39.017467+00:00",
+      "runSha256": "38bcc8d49c1d0bdce1e2b8edf5665fca96a180549775cc466bc00260b67e33b0",
+      "samplesSha256": {
+        "rendering": "2a1e09427e57cdd824cca0a3a259cf654e3e4355a3926b095e8de3a6fc84b598",
+        "capture": "9c6afb0e6b94fb8499e530c9bc190b6d085217742346e0879aa5306491eb0569"
+      },
+      "editorIdle": [
+        {
+          "requests": 4,
+          "host": {
+            "timeNs": 1797189642300063700,
+            "residentBytes": 338214912,
+            "privateBytes": 1899053056
+          }
+        },
+        {
+          "requests": 6,
+          "host": {
+            "timeNs": 1797189642823451300,
+            "residentBytes": 338829312,
+            "privateBytes": 1899638784
+          }
+        },
+        {
+          "requests": 8,
+          "host": {
+            "timeNs": 1797189643363246700,
+            "residentBytes": 339054592,
+            "privateBytes": 1899986944
+          }
+        },
+        {
+          "requests": 10,
+          "host": {
+            "timeNs": 1797189643897569800,
+            "residentBytes": 339050496,
+            "privateBytes": 1899986944
+          }
+        },
+        {
+          "requests": 12,
+          "host": {
+            "timeNs": 1797189644453937800,
+            "residentBytes": 339050496,
+            "privateBytes": 1899986944
+          }
+        },
+        {
+          "requests": 14,
+          "host": {
+            "timeNs": 1797189644988346700,
+            "residentBytes": 339107840,
+            "privateBytes": 1899986944
+          }
+        }
+      ],
+      "retained": {
+        "vmaAllocations": 211,
+        "vmaBytes": 1423835200,
+        "vmaDeviceLocalBytes": 1423521232,
+        "ownedObjects": {
+          "descriptorPools": 18,
+          "descriptorSetLayouts": 27,
+          "imageViews": 155,
+          "pipelineCaches": 121,
+          "pipelineLayouts": 36,
+          "pipelines": 121,
+          "samplers": 12,
+          "shaderModules": 0
+        },
+        "residentBytes": 3600,
+        "uploadBytes": 0
+      },
+      "pendingAfterResume": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "stagedWrites": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    }
+  ],
+  "metrics": {
+    "rendering.firstSubmittedMs.median": {
+      "samples": [
+        779.4342041015625,
+        771.0074462890625,
+        726.07470703125
+      ],
+      "center": 771.0074462890625,
+      "maxDeviation": 44.9327392578125,
+      "direction": "lower",
+      "warn": 860.8729248046875,
+      "fail": 950.7384033203125,
+      "heldOut": 719.5791015625,
+      "percent": -6.67027860419408,
+      "status": "passed"
+    },
+    "rendering.initialSceneMs.median": {
+      "samples": [
+        25.788700103759766,
+        26.458799362182617,
+        25.235599517822266
+      ],
+      "center": 25.788700103759766,
+      "maxDeviation": 0.6700992584228516,
+      "direction": "lower",
+      "warn": 28.36757011413574,
+      "fail": 30.946440124511717,
+      "heldOut": 27.08169937133789,
+      "percent": 5.0138210238429854,
+      "status": "passed"
+    },
+    "rendering.cycleMs.median": {
+      "samples": [
+        535.27515,
+        533.8199500000001,
+        537.6765
+      ],
+      "center": 535.27515,
+      "maxDeviation": 2.4013499999999794,
+      "direction": "lower",
+      "warn": 588.802665,
+      "fail": 642.33018,
+      "heldOut": 536.30675,
+      "percent": 0.1927233124870288,
+      "status": "passed"
+    },
+    "rendering.framesPerSecond.median": {
+      "samples": [
+        156.93965138328323,
+        157.35767336409367,
+        156.22802688491413
+      ],
+      "center": 156.93965138328323,
+      "maxDeviation": 0.7116244983691047,
+      "direction": "higher",
+      "warn": 141.24568624495492,
+      "fail": 125.55172110662659,
+      "heldOut": 156.6269138702034,
+      "percent": -0.1992724657684249,
+      "status": "passed"
+    },
+    "rendering.idleResidentBytes.max": {
+      "samples": [
+        339173376,
+        339734528,
+        339435520
+      ],
+      "center": 339435520,
+      "maxDeviation": 299008,
+      "direction": "lower",
+      "warn": 346224230.4,
+      "fail": 353012940.8,
+      "heldOut": 339107840,
+      "percent": -0.09653674429829855,
+      "status": "passed"
+    },
+    "rendering.idlePrivateBytes.max": {
+      "samples": [
+        1898143744,
+        1896472576,
+        1897574400
+      ],
+      "center": 1897574400,
+      "maxDeviation": 1101824,
+      "direction": "lower",
+      "warn": 1935525888.0,
+      "fail": 1973477376.0,
+      "heldOut": 1899986944,
+      "percent": 0.12713830877988236,
+      "status": "passed"
+    },
+    "rendering.idleAssetResidentBytes.max": {
+      "samples": [
+        3600,
+        3600,
+        3600
+      ],
+      "center": 3600,
+      "maxDeviation": 0,
+      "direction": "lower",
+      "warn": 3600,
+      "fail": 3600,
+      "heldOut": 3600,
+      "percent": 0.0,
+      "status": "passed"
+    },
+    "rendering.idleAllocationCount.max": {
+      "samples": [
+        211,
+        211,
+        211
+      ],
+      "center": 211,
+      "maxDeviation": 0,
+      "direction": "lower",
+      "warn": 211,
+      "fail": 211,
+      "heldOut": 211,
+      "percent": 0.0,
+      "status": "passed"
+    },
+    "rendering.idlePipelineCount.max": {
+      "samples": [
+        121,
+        121,
+        121
+      ],
+      "center": 121,
+      "maxDeviation": 0,
+      "direction": "lower",
+      "warn": 121,
+      "fail": 121,
+      "heldOut": 121,
+      "percent": 0.0,
+      "status": "passed"
+    },
+    "rendering.idleDeviceLocalBytes.max": {
+      "samples": [
+        1423521232,
+        1423521232,
+        1423521232
+      ],
+      "center": 1423521232,
+      "maxDeviation": 0,
+      "direction": "lower",
+      "warn": 1423521232,
+      "fail": 1423521232,
+      "heldOut": 1423521232,
+      "percent": 0.0,
+      "status": "passed"
+    },
+    "rendering.deviceLocalBytes.max": {
+      "samples": [
+        1434596944,
+        1434596944,
+        1434596944
+      ],
+      "center": 1434596944,
+      "maxDeviation": 0,
+      "direction": "lower",
+      "warn": 1434596944,
+      "fail": 1434596944,
+      "heldOut": 1434596944,
+      "percent": 0.0,
+      "status": "passed"
+    },
+    "rendering.screenshotMs.median": {
+      "samples": [
+        20.220849990844727,
+        20.35395050048828,
+        20.35955047607422
+      ],
+      "center": 20.35395050048828,
+      "maxDeviation": 0.1331005096435547,
+      "direction": "lower",
+      "warn": 22.389345550537108,
+      "fail": 24.424740600585938,
+      "heldOut": 20.420649528503418,
+      "percent": 0.3276957365772145,
+      "status": "passed"
+    },
+    "rendering.screenshotMs.p95": {
+      "samples": [
+        23.431299209594727,
+        21.633399963378906,
+        22.29599952697754
+      ],
+      "center": 22.29599952697754,
+      "maxDeviation": 1.1352996826171875,
+      "direction": "lower",
+      "warn": 24.566598892211914,
+      "fail": 26.83719825744629,
+      "heldOut": 22.703899383544922,
+      "percent": 1.8294755347201874,
+      "status": "passed"
+    },
+    "rendering.reloadMaxServiceMs.median": {
+      "samples": [
+        18.09529972076416,
+        18.11870002746582,
+        18.241649627685547
+      ],
+      "center": 18.11870002746582,
+      "maxDeviation": 0.12294960021972656,
+      "direction": "lower",
+      "warn": 19.9305700302124,
+      "fail": 21.742440032958985,
+      "heldOut": 18.70259952545166,
+      "percent": 3.2226346101029146,
+      "status": "passed"
+    },
+    "rendering.switchCheckpointMs.median": {
+      "samples": [
+        45.310550000000006,
+        45.576750000000004,
+        45.057900000000004
+      ],
+      "center": 45.310550000000006,
+      "maxDeviation": 0.26619999999999777,
+      "direction": "lower",
+      "warn": 49.84160500000001,
+      "fail": 54.37266000000001,
+      "heldOut": 45.8134,
+      "percent": 1.1097856900876177,
+      "status": "passed"
+    },
+    "rendering.resizeCheckpointMs.median": {
+      "samples": [
+        56.33125,
+        56.0924,
+        55.38545
+      ],
+      "center": 56.0924,
+      "maxDeviation": 0.7069499999999991,
+      "direction": "lower",
+      "warn": 61.70164,
+      "fail": 67.31088,
+      "heldOut": 56.588350000000005,
+      "percent": 0.8841661258922915,
+      "status": "passed"
+    },
+    "rendering.warmFrameMs.median": {
+      "samples": [
+        1.0736500024795532,
+        1.0710000395774841,
+        1.0879999995231628
+      ],
+      "center": 1.0736500024795532,
+      "maxDeviation": 0.01434999704360962,
+      "direction": "lower",
+      "warn": 1.1810150027275086,
+      "fail": 1.288380002975464,
+      "heldOut": 1.0732500553131104,
+      "percent": -0.03725116802675067,
+      "status": "passed"
+    },
+    "rendering.warmFrameMs.p95": {
+      "samples": [
+        1.5915000438690186,
+        1.5913000106811523,
+        1.5622999668121338
+      ],
+      "center": 1.5913000106811523,
+      "maxDeviation": 0.029000043869018555,
+      "direction": "lower",
+      "warn": 1.7504300117492675,
+      "fail": 1.9095600128173829,
+      "heldOut": 1.4848999977111816,
+      "percent": -6.686357836724102,
+      "status": "passed"
+    },
+    "rendering.warmGraphicsMs.median": {
+      "samples": [
+        0.4315359890460968,
+        0.43188799917697906,
+        0.4320480078458786
+      ],
+      "center": 0.43188799917697906,
+      "maxDeviation": 0.0003520101308822632,
+      "direction": "lower",
+      "warn": 0.475076799094677,
+      "fail": 0.5182655990123749,
+      "heldOut": 0.43143999576568604,
+      "percent": -0.10373138687501408,
+      "status": "passed"
+    },
+    "rendering.warmGraphicsMs.p95": {
+      "samples": [
+        0.4355199933052063,
+        0.4359680116176605,
+        0.4382080137729645
+      ],
+      "center": 0.4359680116176605,
+      "maxDeviation": 0.002240002155303955,
+      "direction": "lower",
+      "warn": 0.4795648127794266,
+      "fail": 0.5231616139411926,
+      "heldOut": 0.437855988740921,
+      "percent": 0.4330540482213715,
+      "status": "passed"
+    },
+    "rendering.peakResidentBytes.max": {
+      "samples": [
+        346185728,
+        346750976,
+        346447872
+      ],
+      "center": 346447872,
+      "maxDeviation": 303104,
+      "direction": "lower",
+      "warn": 353376829.44,
+      "fail": 360305786.88,
+      "heldOut": 346120192,
+      "percent": -0.09458277174812608,
+      "status": "passed"
+    },
+    "capture.cliRunToCancelMs.median": {
+      "samples": [
+        2489.948700000241,
+        2509.9730000001728,
+        2464.2454000058933
+      ],
+      "center": 2489.948700000241,
+      "maxDeviation": 25.703299994347617,
+      "direction": "lower",
+      "warn": 2738.943570000265,
+      "fail": 2987.938440000289,
+      "heldOut": 2510.599799999909,
+      "percent": 0.8293785329660036,
+      "status": "passed"
+    },
+    "capture.cliResumeMs.median": {
+      "samples": [
+        2530.5210500009707,
+        2462.3657499978435,
+        2434.5553000021027
+      ],
+      "center": 2462.3657499978435,
+      "maxDeviation": 68.1553000031272,
+      "direction": "lower",
+      "warn": 2708.602324997628,
+      "fail": 2954.838899997412,
+      "heldOut": 2504.3499500025064,
+      "percent": 1.7050350868752793,
+      "status": "passed"
+    },
+    "capture.batchFramesPerSecond.median": {
+      "samples": [
+        12.49387866453926,
+        12.49368214031011,
+        12.618779322879682
+      ],
+      "center": 12.49387866453926,
+      "maxDeviation": 0.12490065834042241,
+      "direction": "higher",
+      "warn": 11.244490798085334,
+      "fail": 9.995102931631408,
+      "heldOut": 12.494010001061469,
+      "percent": 0.0010512069609066633,
+      "status": "passed"
+    },
+    "capture.peakHostBytes.max": {
+      "samples": [
+        202510336,
+        202371072,
+        202326016
+      ],
+      "center": 202371072,
+      "maxDeviation": 139264,
+      "direction": "lower",
+      "warn": 206418493.44,
+      "fail": 210465914.88,
+      "heldOut": 202424320,
+      "percent": 0.02631206104398162,
+      "status": "passed"
+    },
+    "capture.peakDeviceBytes.max": {
+      "samples": [
+        1408887024,
+        1408887024,
+        1408887024
+      ],
+      "center": 1408887024,
+      "maxDeviation": 0,
+      "direction": "lower",
+      "warn": 1408887024,
+      "fail": 1408887024,
+      "heldOut": 1408887024,
+      "percent": 0.0,
+      "status": "passed"
+    },
+    "capture.peakAllocationBytes.max": {
+      "samples": [
+        1414421168,
+        1414421168,
+        1414421168
+      ],
+      "center": 1414421168,
+      "maxDeviation": 0,
+      "direction": "lower",
+      "warn": 1414421168,
+      "fail": 1414421168,
+      "heldOut": 1414421168,
+      "percent": 0.0,
+      "status": "passed"
+    },
+    "capture.finalDeviceBytes.max": {
+      "samples": [
+        1408887024,
+        1408887024,
+        1408887024
+      ],
+      "center": 1408887024,
+      "maxDeviation": 0,
+      "direction": "lower",
+      "warn": 1408887024,
+      "fail": 1408887024,
+      "heldOut": 1408887024,
+      "percent": 0.0,
+      "status": "passed"
+    },
+    "capture.finalAllocationBytes.max": {
+      "samples": [
+        1414421168,
+        1414421168,
+        1414421168
+      ],
+      "center": 1414421168,
+      "maxDeviation": 0,
+      "direction": "lower",
+      "warn": 1414421168,
+      "fail": 1414421168,
+      "heldOut": 1414421168,
+      "percent": 0.0,
+      "status": "passed"
+    },
+    "capture.gpuSceneRenderMs.median": {
+      "samples": [
+        0.455808,
+        0.45022399999999996,
+        0.45984
+      ],
+      "center": 0.455808,
+      "maxDeviation": 0.005584000000000033,
+      "direction": "lower",
+      "warn": 0.5013888,
+      "fail": 0.5469696,
+      "heldOut": 0.412304,
+      "percent": -9.544369559112607,
+      "status": "passed"
+    },
+    "capture.gpuSceneRenderMs.p95": {
+      "samples": [
+        0.464352,
+        0.467136,
+        0.46566399999999997
+      ],
+      "center": 0.46566399999999997,
+      "maxDeviation": 0.0014720000000000288,
+      "direction": "lower",
+      "warn": 0.5122304,
+      "fail": 0.5587968,
+      "heldOut": 0.466304,
+      "percent": 0.13743815283123229,
+      "status": "passed"
+    },
+    "capture.gpuRgbReadbackMs.median": {
+      "samples": [
+        0.12163199999999999,
+        0.121968,
+        0.12174399999999999
+      ],
+      "center": 0.12174399999999999,
+      "maxDeviation": 0.00022400000000000198,
+      "direction": "lower",
+      "warn": 0.1339184,
+      "fail": 0.1460928,
+      "heldOut": 0.12107199999999999,
+      "percent": -0.5519779208831695,
+      "status": "passed"
+    },
+    "capture.gpuRgbReadbackMs.p95": {
+      "samples": [
+        0.14540799999999998,
+        0.139328,
+        0.1536
+      ],
+      "center": 0.14540799999999998,
+      "maxDeviation": 0.008192000000000005,
+      "direction": "lower",
+      "warn": 0.161792,
+      "fail": 0.178176,
+      "heldOut": 0.141312,
+      "percent": -2.8169014084506965,
+      "status": "passed"
+    },
+    "capture.gpuDepthLabelsReadbackMs.median": {
+      "samples": [
+        10.471312,
+        10.412128,
+        10.45616
+      ],
+      "center": 10.45616,
+      "maxDeviation": 0.0440320000000014,
+      "direction": "lower",
+      "warn": 11.501776000000001,
+      "fail": 12.547392,
+      "heldOut": 10.474832,
+      "percent": 0.17857416106867807,
+      "status": "passed"
+    },
+    "capture.gpuDepthLabelsReadbackMs.p95": {
+      "samples": [
+        11.203648,
+        11.216543999999999,
+        11.296672
+      ],
+      "center": 11.216543999999999,
+      "maxDeviation": 0.0801280000000002,
+      "direction": "lower",
+      "warn": 12.3381984,
+      "fail": 13.459852799999998,
+      "heldOut": 12.093696,
+      "percent": 7.820162788110141,
+      "status": "passed"
+    },
+    "capture.cpuEncodeMs.median": {
+      "samples": [
+        8.154399999999999,
+        8.08255,
+        8.1492
+      ],
+      "center": 8.1492,
+      "maxDeviation": 0.06665000000000099,
+      "direction": "lower",
+      "warn": 8.964120000000001,
+      "fail": 9.77904,
+      "heldOut": 8.1154,
+      "percent": -0.41476463947382763,
+      "status": "passed"
+    },
+    "capture.cpuEncodeMs.p95": {
+      "samples": [
+        9.7831,
+        9.3192,
+        8.8543
+      ],
+      "center": 9.3192,
+      "maxDeviation": 0.4649000000000001,
+      "direction": "lower",
+      "warn": 10.25112,
+      "fail": 11.18304,
+      "heldOut": 8.8305,
+      "percent": -5.244012361576098,
+      "status": "passed"
+    },
+    "capture.cpuWriteMs.median": {
+      "samples": [
+        14.6207,
+        15.0955,
+        12.93825
+      ],
+      "center": 14.6207,
+      "maxDeviation": 1.6824499999999993,
+      "direction": "lower",
+      "warn": 17.985599999999998,
+      "fail": 21.350499999999997,
+      "heldOut": 13.72915,
+      "percent": -6.097861251513257,
+      "status": "passed"
+    },
+    "capture.cpuWriteMs.p95": {
+      "samples": [
+        23.0749,
+        18.3948,
+        19.1834
+      ],
+      "center": 19.1834,
+      "maxDeviation": 3.8915000000000006,
+      "direction": "lower",
+      "warn": 26.9664,
+      "fail": 34.7494,
+      "heldOut": 17.4242,
+      "percent": -9.170428599726847,
+      "status": "passed"
+    }
+  }
+}
