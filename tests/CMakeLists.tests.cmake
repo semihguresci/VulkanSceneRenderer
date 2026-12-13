@@ -1169,6 +1169,9 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME candidate_qualification_tests
         COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/candidate_qualification_tests.py")
     set_tests_properties(candidate_qualification_tests PROPERTIES LABELS "cpu;packaging" TIMEOUT 60)
+    add_test(NAME mixed_workflow_tests
+        COMMAND "${Python3_EXECUTABLE}" -B "${TESTS_DIR}/benchmarks/mixed_workflow_tests.py")
+    set_tests_properties(mixed_workflow_tests PROPERTIES LABELS "cpu;benchmark" TIMEOUT 60)
     add_test(NAME renderer_launch_cli_tests
         COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/renderer_launch_cli_tests.py"
             --exe "$<TARGET_FILE:VulkanSceneRenderer>")
