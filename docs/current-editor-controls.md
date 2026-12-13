@@ -884,6 +884,11 @@ When a volume is loaded, **OpenVDB volume** exposes visibility, geometry shadows
 
 **BIM:** load a supported BIM model, then use **Go to → BIM**. Its existing sections include elements, spatial/storey browsing, search/filters, properties/IFC relationships, schedules/quantities, model comparison, selection sets, phases, layers, clipping, measurements, viewpoints/BCF and drawing export. Expand the relevant section. Controls depend on the loaded metadata and selection; unavailable data is reported in place. BIM measurements/drawing exports and primary glTF scene export have different scopes.
 
+Open **View → IFC quantity takeoff** to select an authored quantity set and
+name, filter products, inspect a group's contributions and export CSV or
+JSON. The separate schedule tables show bounding-box estimates in renderer
+units. [IFC quantity takeoff](ifc-quantity-takeoff.md)
+
 Open **Construction Schedule** beside **Phase Timeline** to import a dated
 task CSV and compare planned and actual IFC visibility. **Exit playback** restores
 the underlying review view. [BIM construction schedule playback](bim-construction-schedule.md)

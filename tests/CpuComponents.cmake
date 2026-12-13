@@ -92,6 +92,11 @@ target_compile_definitions(bim_construction_schedule_tests PRIVATE
     CONTAINER_SCHEDULE_FIXTURES="${CMAKE_SOURCE_DIR}/tests/fixtures/measurement")
 set_tests_properties(bim_construction_schedule_tests PROPERTIES LABELS "cpu;editor;bim;project")
 
+add_custom_test(bim_takeoff_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/bim_takeoff_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_review_project nlohmann_json::nlohmann_json)
+set_tests_properties(bim_takeoff_tests PROPERTIES LABELS "cpu;editor;bim;project")
+
 add_custom_test(inspection_characteristics_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/inspection_characteristics_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_review_project)

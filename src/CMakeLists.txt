@@ -33,6 +33,7 @@ if(NOT CONTAINER_RUNTIME_ONLY)
 
     add_library(VulkanSceneRenderer_review_project
         utility/BimConstructionSchedule.cpp
+        utility/BimTakeoff.cpp
         utility/InspectionCharacteristics.cpp
         utility/ReviewProject.cpp
         utility/ReviewObjectSession.cpp
@@ -341,6 +342,7 @@ add_library(VulkanSceneRenderer_renderer
     asl/PoseReplayScene.cpp
     renderer/core/RendererFrontend.cpp
     renderer/core/RendererFrontendReviewProject.cpp
+    renderer/core/RendererFrontendBimTakeoff.cpp
     renderer/core/RendererFrontendReviewSceneObjects.cpp
     renderer/core/RendererFrontendReviewSceneBim.cpp
     renderer/core/RendererFrontendConstructionSchedule.cpp

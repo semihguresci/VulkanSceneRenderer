@@ -34,6 +34,20 @@ moving the workspace. On open, a missing or modified file is reported on its
 row. Use **Reload source** to accept its current revision or **Relink source…**
 to use a new path.
 
+Use **View → IFC quantity takeoff** to total authored quantities across
+verified sources and inspect each contributing product.
+[Try the two-wall example](ifc-quantity-takeoff.md#try-two-walls-with-the-same-globalid).
+
+A saved [quantity takeoff](review-project-format.md#ifc-quantity-takeoff)
+selects workspace version 13. Its required `takeoff` object preserves the
+calculation definition, the input revisions and current and unresolved
+product identities. Each input records the IFC file fingerprint under its
+workspace source key. Relinking leaves the previous evidence intact.
+Version 13 allows a null `site`, an optional terrain link on a map selection
+and an optional calibrated `captureView`. Versions 1–12 open without a
+takeoff and keep their original size limits. Version 13 uses the
+[32 MiB default metadata budget](bounded-json.md#default-budgets).
+
 BIM inspection shows the source name, authored STEP identifier, and IFC
 GlobalId. Selection sets and editor BCF viewpoints retain the source-qualified
 occurrence so models with matching GlobalIds can be reviewed independently.

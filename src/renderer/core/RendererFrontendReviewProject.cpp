@@ -1238,6 +1238,7 @@ void RendererFrontend::installReviewProjectSnapshot(util::ReviewProject project,
   restoreAssemblyPartsReview(reviewProject_->project);
   restoreReviewProjectView();
   restoreConstructionSchedule(reviewProject_->project.constructionSchedule);
+  restoreBimTakeoff(reviewProject_->project.takeoff);
   revalidateReviewMeasurements(reviewProject_->project.measurements);
   restoreReviewInspectionChecks(reviewProject_->project);
   if (subs_.guiManager) subs_.guiManager->restoreMeasurementAnnotations(reviewProject_->project.measurements);
@@ -1334,6 +1335,8 @@ RendererFrontend::CapturedReviewProject RendererFrontend::captureReviewProjectSn
   captureExplodedAssemblyViews(project);
   captureAssemblyPartsReview(project);
   project.constructionSchedule = constructionSchedule_.document;
+  if (bimTakeoffRecord_) project.takeoff = *bimTakeoffRecord_;
+  else project.takeoff.reset();
   captureReviewSceneObjects(project, forceRevalidation);
   captureReviewCameraLayout(project, forceRevalidation);
   // Recovery can snapshot a draft after its last object or recording is removed.
@@ -1403,6 +1406,8 @@ void RendererFrontend::saveReviewProject(const std::filesystem::path& path) {
   util::ContentFingerprint fingerprint;
   util::SaveReviewProject(output, captured.project, &fingerprint);
   markReviewObjectsSaved();
+  savedBimTakeoff_ = bimTakeoffRecord_;
+  bimTakeoffDirty_ = false;
   if (!reviewProject_) reviewProject_ = std::make_shared<ReviewProjectSession>();
   reviewProject_->project = std::move(captured.project);
   reviewProject_->rows = std::move(captured.rows);

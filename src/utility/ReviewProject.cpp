@@ -4,6 +4,7 @@
 #include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/ReviewScenePlacement.h"
+#include "BimTakeoffJson.h"
 #include "BoundedJson.h"
 #include "ReviewProjectLocalInspection.h"
 
@@ -44,6 +45,7 @@ constexpr uint32_t kSceneAttachmentsVersion = 11;
 constexpr uint32_t kCameraProjectsVersion = 12;
 constexpr uint32_t kInspectionEvidenceVersion = 13;
 constexpr uint32_t kArchiveEndVersion = 14;
+constexpr uint32_t kTakeoffVersion = 15;
 constexpr size_t kMaxProjectBytes = kDefaultReviewProjectBytes;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxSources = 1024;
@@ -1568,6 +1570,8 @@ void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes 
   ValidateAssemblyParts(project.assemblyParts, sourceKinds);
   location.at("/constructionSchedule");
   if (project.constructionSchedule) ValidateConstructionSchedule(*project.constructionSchedule, sourceKinds);
+  location.at("/takeoff");
+  if (project.takeoff) takeoff_json::validate(*project.takeoff);
   if (!project.selection) return;
   location.at("/selection");
   const auto &selection = *project.selection;
@@ -1653,6 +1657,7 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
   if (project.cameraLayout || HasSceneMedia(project.sceneObjects)) version = kCameraProjectsVersion;
   if (!project.inspectionEvidence.empty()) version = kInspectionEvidenceVersion;
   if (project.cameraLayout && HasHeldArchiveEnd(*project.cameraLayout)) version = kArchiveEndVersion;
+  if (project.takeoff) version = kTakeoffVersion;
   Json root{{"format", kFormat}, {"version", version}, {"sources", std::move(sources)},
                   {"viewpointXml", project.viewpointXml}, {"viewpointStateXml", project.viewpointStateXml},
                   {"selection", project.selection ? WriteSelection(*project.selection) : Json(nullptr)},
@@ -1680,6 +1685,8 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
     root["cameraLayout"] = WriteCameraLayout(*project.cameraLayout);
   if (!project.inspectionEvidence.empty())
     root["inspectionEvidence"] = WriteInspectionEvidence(project.inspectionEvidence);
+  if (project.takeoff)
+    root["takeoff"] = takeoff_json::write(*project.takeoff);
   auto bytes = root.dump(indent) + '\n';
   if (bytes.size() > kMaxProjectBytes && !trustedMetadata())
     Invalid(std::string("the file exceeds the default 32 MiB size limit") + metadataHint);
@@ -1803,8 +1810,8 @@ ReviewProject ReadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     location.at("/version");
     const auto version = ReadUnsigned<uint32_t>(root.at("version"));
     if (location.report) location.report->projectVersion = version;
-    if (version < 1 || version > kArchiveEndVersion)
-      Invalid("unsupported project version, expected 1 through " + std::to_string(kArchiveEndVersion));
+    if (version < 1 || version > kTakeoffVersion)
+      Invalid("unsupported project version, expected 1 through " + std::to_string(kTakeoffVersion));
     location.at("/format");
     if (root.at("format").get_ref<const std::string &>() != kFormat)
       Invalid("expected the VulkanSceneRendererReviewProject format marker");
@@ -1815,9 +1822,10 @@ ReviewProject ReadReviewProject(const fs::path &path, ContentFingerprint *fileFi
         (version > kInspectionEvidenceVersion && root.contains("inspectionEvidence"));
     const bool hasSchedule = version == kConstructionScheduleVersion ||
         (version >= kSceneObjectsVersion && root.contains("constructionSchedule"));
+    const bool hasTakeoff = version >= kTakeoffVersion;
     Fields(root, 7 + (version >= 2) + (version >= kInspectionVersion) +
            (version >= kExplosionVersion) + (version >= kAssemblyPartsVersion) +
-           hasSchedule + hasSceneObjects + hasCameraLayout + hasInspectionEvidence, "manifest");
+           hasSchedule + hasSceneObjects + hasCameraLayout + hasInspectionEvidence + hasTakeoff, "manifest");
     ReviewProject project;
     location.at("/viewpointXml");
     project.viewpointXml = root.at("viewpointXml").get<std::string>();
@@ -1895,6 +1903,9 @@ ReviewProject ReadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     location.at("/inspectionEvidence");
     if (hasInspectionEvidence)
       project.inspectionEvidence = ReadInspectionEvidence(root.at("inspectionEvidence"));
+    location.at("/takeoff");
+    if (hasTakeoff)
+      project.takeoff = takeoff_json::read(root.at("takeoff"));
     location.start(ReviewProjectValidationStage::Semantic);
     ValidateProject(project, version == 2, location);
     if (fileFingerprint) *fileFingerprint = std::move(observed);

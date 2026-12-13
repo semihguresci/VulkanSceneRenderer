@@ -186,10 +186,13 @@ TEST_F(ReviewProjectRecoveryTest, FallsBackAcrossPartialCorruptAndSameSizeDamage
 }
 
 TEST_F(ReviewProjectRecoveryTest, InspectDiagnosesManualAndSourceChangesWithoutWritingEither) {
+  const BimTakeoffRecord takeoff{.definition = {.set = "BaseQuantities", .name = "Height"},
+      .revisions = {{"bim", modelFingerprint}}, .occurrences = {{"bim", "#40", ""}}};
   {
     ReviewProjectRecoveryWriter writer(root);
     auto draft = project(3.0);
     draft.sources.front().path = "models/wall.ifc";
+    draft.takeoff = takeoff;
     writer.checkpoint(draft, base());
   }
   const auto choices = FindReviewProjectRecovery(root);
@@ -197,6 +200,7 @@ TEST_F(ReviewProjectRecoveryTest, InspectDiagnosesManualAndSourceChangesWithoutW
   auto recovered = InspectReviewProjectRecovery(root, choices.front());
   ASSERT_EQ(recovered.project.sources.size(), 1u);
   EXPECT_EQ(recovered.project.sources.front().path, model);
+  EXPECT_EQ(recovered.project.takeoff, takeoff);
   ASSERT_EQ(recovered.sources.size(), 1u);
   EXPECT_EQ(recovered.sources.front().status, ReviewProjectSourceStatus::Identical);
   EXPECT_EQ(recovered.manualStatus, ReviewProjectRecoveryManualStatus::Unchanged);

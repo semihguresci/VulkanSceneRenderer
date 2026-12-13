@@ -208,6 +208,7 @@ add_library(VulkanSceneRenderer_ui
     GuiManagerAlignment.cpp
     GuiManagerAssemblyParts.cpp
     GuiManagerBimConstructionSchedule.cpp
+    GuiManagerBimTakeoff.cpp
     GuiManagerBimIdsValidation.cpp
     GuiManagerCameraPlacement.cpp
     GuiManagerDatasetRecipe.cpp

@@ -94,6 +94,8 @@ steelworks, neighbouring streets, and ponds.
   glTF/GLB saving.
 - **BIM:** native STEP IFC, IFCX and dotBIM loading, element/property inspection,
   spatial browsing, clipping, measurement, schedules and coordination tools.
+  [IFC quantity takeoff](docs/ifc-quantity-takeoff.md) traces authored totals
+  to individual products and exports CSV and JSON reports.
 - **Inspection:** material, normal, depth and lighting views; renderer telemetry;
   shader reload; display grading; viewport PNG and raw scene-linear EXR export.
 

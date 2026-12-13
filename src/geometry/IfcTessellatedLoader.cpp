@@ -3618,9 +3618,10 @@ private:
     } else if (propertySet->type == "IFCELEMENTQUANTITY") {
       const std::string setName =
           stringValue(argAt(*propertySet, 2)).value_or("BaseQuantities");
+      ReferenceWalkBudget budget{65'536};
       for (const auto quantityRef : refList(argAt(*propertySet, 5))) {
         mergeSemanticProperties(metadata,
-                                quantityMetadata(quantityRef, setName));
+                                quantityMetadata(quantityRef, setName, budget, 0));
       }
     } else if (propertySet->type == "IFCCOMPLEXPROPERTY") {
       mergeSemanticProperties(metadata, propertyMetadata(ref, {}, "pset"));
@@ -3695,14 +3696,21 @@ private:
   }
 
   ProductMetadata quantityMetadata(uint32_t ref,
-                                   std::string_view setName) const {
+                                   std::string_view setName,
+                                   ReferenceWalkBudget &budget, size_t depth) const {
+    checkCancellation();
     ProductMetadata metadata{};
     const Entity *quantity = entity(ref);
     if (quantity == nullptr) {
       return metadata;
     }
 
-    if (quantity->type == "IFCPHYSICALCOMPLEXQUANTITY") {
+    // Count every visit, but only complex containers increase nesting.
+    // Malformed cycles can reach this browser path before takeoff extraction.
+    const bool complex = quantity->type == "IFCPHYSICALCOMPLEXQUANTITY";
+    if (!budget.visit(complex ? depth : 0))
+      throw std::runtime_error("IFC quantity set exceeds traversal or nesting limits");
+    if (complex) {
       const std::string complexName =
           stringValue(argAt(*quantity, 0)).value_or(fallbackRefValue(ref));
       std::string nestedSet = std::string(setName);
@@ -3712,7 +3720,7 @@ private:
       }
       for (const auto quantityRef : refList(argAt(*quantity, 2))) {
         mergeSemanticProperties(metadata,
-                                quantityMetadata(quantityRef, nestedSet));
+                                quantityMetadata(quantityRef, nestedSet, budget, depth + 1));
       }
       return metadata;
     }

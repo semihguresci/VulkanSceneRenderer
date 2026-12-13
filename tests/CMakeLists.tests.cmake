@@ -2050,6 +2050,14 @@ if(WIN32 AND Python3_Interpreter_FOUND)
     set_tests_properties(review_document_commands_gpu_regression PROPERTIES
         LABELS "editor;project;requires-vulkan;requires-display"
         TIMEOUT 600 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+    add_test(NAME bim_takeoff_gpu_regression
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/tests/validation/bim_takeoff_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+            --output "${TEST_RESULTS_DIR}/bim-takeoff")
+    set_tests_properties(bim_takeoff_gpu_regression PROPERTIES
+        LABELS "editor;bim;project;requires-vulkan;requires-display"
+        TIMEOUT 420 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
 endif()
 
 add_custom_test(gui_scene_node_authoring_tests
@@ -3280,6 +3288,13 @@ add_custom_test(ifc_federation_tests
 )
 target_compile_definitions(ifc_federation_tests PRIVATE CONTAINER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 set_tests_properties(ifc_federation_tests PROPERTIES LABELS "cpu;bim")
+
+add_custom_test(ifc_quantity_tests
+    ${TEST_GEOMETRY_DIR}/ifc_quantity_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_geometry VulkanSceneRenderer_review_project VulkanSceneRenderer_ifc_federation
+    nlohmann_json::nlohmann_json)
+target_compile_definitions(ifc_quantity_tests PRIVATE IFC_TAKEOFF_FIXTURES="${CMAKE_SOURCE_DIR}/tests/fixtures/ifc-takeoff")
+set_tests_properties(ifc_quantity_tests PROPERTIES LABELS "cpu;bim")
 
 add_custom_test(ifc_survey_surface_tests
     ${TEST_GEOMETRY_DIR}/ifc_survey_surface_tests.cpp "" ${TEST_RESULTS_DIR}

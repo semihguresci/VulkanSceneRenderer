@@ -342,11 +342,11 @@ TEST_F(ReviewProjectTest, RejectsDuplicateFieldsAndUnsupportedVersion) {
   auto future = bytes;
   const auto version = future.find("\"version\": 3");
   ASSERT_NE(version, std::string::npos);
-  future.replace(version + std::string_view("\"version\": ").size(), 1, "15");
+  future.replace(version + std::string_view("\"version\": ").size(), 1, "16");
   writeFileAtomically(manifest, future);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
   const auto report = ValidateReviewProjectFile(manifest, true);
-  EXPECT_EQ(report.projectVersion, 15u);
+  EXPECT_EQ(report.projectVersion, 16u);
   EXPECT_EQ(report.stage, ReviewProjectValidationStage::Structure);
   EXPECT_EQ(report.pointer, "/version");
   EXPECT_FALSE(report.inspected);
@@ -1100,6 +1100,80 @@ TEST_F(ReviewProjectTest, RejectsInvalidConstructionSchedulesBeforePublishingAnd
   rejectJson("\"action\": \"install\"", "\"action\": \"other\"");
   rejectJson("\"enabled\": true", "\"enabled\": 1");
   rejectJson("\"version\": 9", "\"version\": 8");
+}
+
+TEST_F(ReviewProjectTest, TakeoffReopensDefinitionAndFlagsChangedOrRemovedIfcInputs) {
+  auto project = Project();
+  const auto original = FingerprintReviewProject(project);
+  const auto revision = ReviewProjectSourceRevision(project.sources[1]);
+  const BimTakeoffDefinition definition{
+      .set = "Qto_WallBaseQuantities", .name = "NetVolume", .kind = BimQuantityKind::Volume,
+      .grouping = BimTakeoffGrouping::Storey, .filter = "wall", .selected = {{"bim", "#40", "wall-1"}}};
+  const std::array sources{BimTakeoffSource{
+      .revision = {"bim", revision},
+      .products = {{.sourceId = "#40", .guid = "wall-1", .ifcClass = "IfcWall", .storey = "Level 1",
+                    .quantities = {{.set = definition.set, .name = definition.name, .kind = definition.kind,
+                                    .canonicalValue = 2.0}}}}}};
+  project.takeoff = ComputeBimTakeoff(definition, sources).record;
+  const auto saved = FingerprintReviewProject(project);
+  EXPECT_NE(saved, original);
+  SaveReviewProject(manifest, project);
+  EXPECT_EQ(ValidateReviewProjectFile(manifest).projectVersion, 15u);
+  auto reopened = LoadReviewProject(manifest);
+  ASSERT_EQ(reopened.takeoff, project.takeoff);
+  EXPECT_EQ(FingerprintReviewProject(reopened), saved);
+  const auto result = ComputeBimTakeoff(reopened.takeoff->definition, sources, &*reopened.takeoff);
+  EXPECT_EQ(result.record, *reopened.takeoff);
+  EXPECT_DOUBLE_EQ(result.total, 2.0);
+  reopened.takeoff->definition.name = "GrossVolume";
+  EXPECT_NE(FingerprintReviewProject(reopened), saved);
+
+  writeFileAtomically(bim, "changed IFC bytes");
+  project.sources[1].fingerprint = FingerprintFileContent(bim);
+  SaveReviewProject(manifest, project);
+  reopened = LoadReviewProject(manifest);
+  ASSERT_EQ(reopened.takeoff, project.takeoff);
+  const std::array replacements{BimTakeoffRevision{"bim", ReviewProjectSourceRevision(reopened.sources[1])}};
+  EXPECT_TRUE(BimTakeoffStale(*reopened.takeoff, replacements));
+
+  reopened.selection.reset();
+  reopened.sources.pop_back();
+  SaveReviewProject(manifest, reopened);
+  ASSERT_EQ(LoadReviewProject(manifest).takeoff, project.takeoff);
+  const auto removed = ComputeBimTakeoff(definition, {}, &*reopened.takeoff);
+  EXPECT_EQ(removed.coverage.unresolved, 1u);
+  EXPECT_TRUE(removed.record.revisions.empty());
+  reopened.takeoff = removed.record;
+  SaveReviewProject(manifest, reopened);
+  EXPECT_EQ(LoadReviewProject(manifest).takeoff, reopened.takeoff);
+  reopened.takeoff.reset();
+  SaveReviewProject(manifest, reopened);
+  EXPECT_EQ(ValidateReviewProjectFile(manifest).projectVersion, 3u);
+  EXPECT_FALSE(LoadReviewProject(manifest).takeoff);
+}
+
+TEST_F(ReviewProjectTest, RejectsInvalidTakeoffBeforeReplacingTheSavedProject) {
+  auto project = Project();
+  SaveReviewProject(manifest, project);
+  const auto saved = ReadText(manifest);
+  const BimTakeoffRecord record{
+      .definition = {.set = "BaseQuantities", .name = "Height"},
+      .revisions = {{"bim", ReviewProjectSourceRevision(project.sources[1])}},
+      .occurrences = {{"bim", "#42", ""}}};
+  const auto reject = [&](auto edit) {
+    project.takeoff = record;
+    edit(*project.takeoff);
+    EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+    EXPECT_EQ(ReadText(manifest), saved);
+  };
+  reject([](auto &r) { r.definition.name.clear(); });
+  reject([](auto &r) { r.definition.grouping = static_cast<BimTakeoffGrouping>(99); });
+  reject([](auto &r) { r.revisions.push_back(r.revisions.front()); });
+  reject([](auto &r) { r.revisions[0].fingerprint.digest = "bad"; });
+  reject([](auto &r) { r.occurrences[0].sourceKey = "unknown"; });
+  reject([](auto &r) { r.occurrences[0].sourceId = "#"; });
+  reject([](auto &r) { r.occurrences.push_back(r.occurrences.front()); });
+  reject([](auto &r) { r.occurrences.push_back({"bim", "#42", "other-guid"}); });
 }
 
 ReviewMeasurementAnchor GeometryAnchor(const ReviewProjectSource &source, double scale, double x) {

@@ -59,6 +59,7 @@
 #include "Container/renderer/temporal/TemporalState.h"
 #include "Container/renderer/temporal/UpscaleMode.h"
 #include "Container/utility/BimConstructionSchedule.h"
+#include "Container/utility/BimTakeoffUi.h"
 #include "Container/utility/BimElementSearchCache.h"
 #include "Container/utility/BimRelationshipBrowserCache.h"
 #include "Container/utility/CameraPlacementUi.h"
@@ -2118,6 +2119,10 @@ public:
     return bimPhaseTimelineUiState_;
   }
   void setBimConstructionScheduleUiState(BimConstructionScheduleUiState state);
+  void setBimTakeoffUiState(BimTakeoffUiState state);
+  void openBimTakeoff();
+  [[nodiscard]] bool bimTakeoffVisible() const { return bimTakeoffVisible_; }
+  [[nodiscard]] std::optional<BimTakeoffCommand> consumeBimTakeoffCommand();
   [[nodiscard]] BimConstructionScheduleUiRequests consumeBimConstructionScheduleUiRequests();
   void setBimRevisionCompareUiState(BimRevisionCompareUiState state);
   [[nodiscard]] BimRevisionCompareUiRequests consumeBimRevisionCompareUiRequests();
@@ -2512,6 +2517,8 @@ private:
   void openRendererDiagnosticsWarnings();
   void drawRendererTelemetryWindow(const GuiPanelBounds &workArea);
   void drawBimConstructionSchedule();
+  void drawBimTakeoff();
+  void drawBimTakeoffResults();
   void drawBimRevisionComparePanel();
   void drawBimIdsValidationPanel();
   void openIfcSources();
@@ -2935,6 +2942,11 @@ private:
   BimFilterState bimFilterState_{};
   BimPhaseTimelineUiState bimPhaseTimelineUiState_{};
   BimConstructionScheduleUiState bimConstructionScheduleUiState_;
+  BimTakeoffUiState bimTakeoffState_;
+  std::optional<BimTakeoffCommand> bimTakeoffCommand_;
+  util::BimTakeoffDefinition bimTakeoffDraft_;
+  bool bimTakeoffVisible_{}, bimTakeoffFocus_{};
+  std::string bimTakeoffGroup_, bimTakeoffExportBase_, bimTakeoffError_;
   BimConstructionScheduleUiRequests bimConstructionScheduleUiRequests_;
   std::string bimConstructionScheduleImportPath_, bimConstructionSchedulePickerError_;
   std::string selectedBimConstructionScheduleTask_;

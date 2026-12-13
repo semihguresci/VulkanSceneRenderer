@@ -2606,6 +2606,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   // cooperative loading frames must own their acquire/submit/present cycle.
   processPendingGuiModelLoadRequest();
   processIfcFederationUi();
+  processBimTakeoff();
   processPhotoRegistration();
   processDatasetRecipe();
   processDatasetCapture();
@@ -3422,6 +3423,8 @@ void RendererFrontend::applyTemporalCapture(
     subs_.frameSyncManager->waitForAllFrames();
   if (event.reviewObject)
     applyCaptureReviewObject(*event.reviewObject);
+  if (event.bimTakeoff)
+    processBimTakeoff(&*event.bimTakeoff);
   if (event.gpuTransforms) {
     gpuHierarchyEnabled_ = *event.gpuTransforms;
     if (subs_.guiManager) subs_.guiManager->setGpuHierarchyTransforms(gpuHierarchyEnabled_);
@@ -4921,6 +4924,7 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
   json["scene"]["primaryObjectCount"] = sceneGraph_.renderableNodes().size();
   json["scene"]["primaryNodeCount"] = sceneGraph_.nodeCount();
   appendReviewProjectTelemetry(json);
+  appendBimTakeoffTelemetry(json);
   appendPhysicsTelemetry(json);
   appendGltfAnimationTelemetry(json);
   appendGltfInteractivityTelemetry(json);
@@ -8175,9 +8179,18 @@ bool RendererFrontend::reloadSceneModel(const std::string &path,
     return false;
   }
   updateReviewRecovery(true);
+  const auto previousBimPath = activeAuxiliaryModelPath_;
   const bool loaded = replaceSceneModel(path, importScale, nullptr);
   if (loaded) {
     reviewProject_.reset();
+    if (previousBimPath.empty() || activeAuxiliaryModelPath_ != previousBimPath) {
+      restoreBimTakeoff(std::nullopt);
+    } else if (bimTakeoffRecord_) {
+      // Reopening the same IFC starts a new unsaved document. Keep the
+      // references so a changed revision can be reconciled by the reviewer.
+      savedBimTakeoff_.reset();
+      bimTakeoffDirty_ = true;
+    }
     beginReviewRecoveryContext({});
   }
   return loaded;
