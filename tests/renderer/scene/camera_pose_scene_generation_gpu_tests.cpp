@@ -1,3 +1,4 @@
+#include <Container/app/AppConfig.h>
 #include <Container/common/CommonGLFW.h>
 #include <Container/utility/AllocationManager.h>
 #include <Container/utility/PipelineManager.h>
@@ -199,7 +200,7 @@ class CameraPoseSceneGenerationGpu : public ::testing::Test {
     const auto path=temp/"a.glb";
     tinygltf::TinyGLTF writer;
     ASSERT_TRUE(writer.WriteGltfSceneToFile(&initial.gltfModel,path.string(),true,true,true,true));
-    manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::app::AppConfig{});
+    manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::renderer::SceneOptions{});
     manager->initialize(path.string(),1.0f,2);
     manager->populateSceneGraph(graph);
     const auto oldRoots=graph.rootNodes();

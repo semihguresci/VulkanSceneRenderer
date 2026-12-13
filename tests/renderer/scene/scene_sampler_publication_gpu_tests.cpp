@@ -124,7 +124,7 @@ class SceneTextureSamplingGpu : public ::testing::Test {
     std::filesystem::create_directories(temp);
     auto source=triangle("Sampling owner");tinygltf::TinyGLTF writer;
     ASSERT_TRUE(writer.WriteGltfSceneToFile(&source.gltfModel,(temp/"source.glb").string(),true,true,true,true));
-    manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::app::AppConfig{});manager->initialize((temp/"source.glb").string(),1,2);
+    manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::renderer::SceneOptions{});manager->initialize((temp/"source.glb").string(),1,2);
     for(int i=0;i<2;++i) {
       cameras.push_back(allocation->createBuffer(sizeof(CameraData),VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,VMA_MEMORY_USAGE_AUTO,VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT|VMA_ALLOCATION_CREATE_MAPPED_BIT));
       objects.push_back(allocation->createBuffer(sizeof(ObjectData),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,VMA_MEMORY_USAGE_AUTO,VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT|VMA_ALLOCATION_CREATE_MAPPED_BIT));

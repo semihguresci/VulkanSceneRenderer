@@ -1,14 +1,11 @@
 #pragma once
 
+#include "Container/renderer/core/RenderDisplay.h"
 #include "Container/common/CommonVulkan.h"
 #include "Container/renderer/debug/DebugOverlayRenderer.h"
 #include "Container/renderer/scene/TransformGizmoState.h"
 
 #include <cstdint>
-
-namespace container::ui {
-enum class ViewportTool : uint32_t;
-}  // namespace container::ui
 
 namespace container::renderer {
 
@@ -31,9 +28,9 @@ struct DeferredTransformGizmoPassInputs {
 };
 
 [[nodiscard]] uint32_t deferredTransformGizmoVertexCount(
-    container::ui::ViewportTool tool);
+    ViewportTool tool);
 [[nodiscard]] bool deferredTransformGizmoUsesSolidArrowheads(
-    container::ui::ViewportTool tool);
+    ViewportTool tool);
 
 void updateDeferredTransformGizmoPushConstants(
     TransformGizmoPushConstants& pushConstants,

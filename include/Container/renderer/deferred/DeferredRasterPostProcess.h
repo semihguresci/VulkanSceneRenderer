@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Container/renderer/core/RenderDisplay.h"
 #include "Container/renderer/effects/DisplayGrade.h"
 
 #include "Container/common/CommonVulkan.h"
@@ -9,10 +10,6 @@
 #include <cstdint>
 #include <functional>
 #include <vector>
-
-namespace container::ui {
-enum class GBufferViewMode : uint32_t;
-} // namespace container::ui
 
 namespace container::renderer {
 
@@ -37,7 +34,7 @@ struct DeferredPostProcessPushConstantInputs {
 };
 
 struct DeferredPostProcessFrameInputs {
-  container::ui::GBufferViewMode displayMode{};
+  GBufferViewMode displayMode{};
   bool bloomPassActive{false};
   bool bloomReady{false};
   bool bloomEnabled{false};

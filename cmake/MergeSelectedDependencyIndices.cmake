@@ -2,9 +2,13 @@ include_guard(GLOBAL)
 
 include("${CMAKE_CURRENT_LIST_DIR}/SelectedDependencyCatalog.cmake")
 
-# Preserve the complete fragment entries and require all reviewed runtime libraries.
+# Preserve complete fragment entries and require every reviewed package in
+# the selected profile. The desktop continues to require the whole catalog.
 function(container_merge_selected_dependency_indices output)
     set(_expected_names "${CONTAINER_SELECTED_LIBRARIES}")
+    if(CONTAINER_RUNTIME_ONLY)
+        list(REMOVE_ITEM _expected_names glfw3 imgui)
+    endif()
     set(_merged [=[{"schema":"container.selected-dependencies","version":1,"libraries":[]}]=])
     string(JSON _merged SET "${_merged}" catalogSha256 "\"${CONTAINER_SELECTED_CATALOG_SHA256}\"")
     set(_names "")

@@ -243,14 +243,14 @@ endif()
 # targets link only the groups they actually need.
 # ─────────────────────────────────────────────────────────────────────────────
 
-# -- Dep_Windowing: GLFW ----------------------------------------------------
-add_library(Dep_Windowing INTERFACE)
-target_link_libraries(Dep_Windowing INTERFACE glfw)
+if(NOT CONTAINER_RUNTIME_ONLY)
+    add_library(Dep_Windowing INTERFACE)
+    target_link_libraries(Dep_Windowing INTERFACE glfw)
 
-# -- Dep_UI: Dear ImGui ------------------------------------------------------
-add_library(Dep_UI INTERFACE)
-target_include_directories(Dep_UI INTERFACE "$<BUILD_INTERFACE:${CONTAINER_IMGUI_HEADER_DIR}>")
-target_link_libraries(Dep_UI INTERFACE imgui::imgui)
+    add_library(Dep_UI INTERFACE)
+    target_include_directories(Dep_UI INTERFACE "$<BUILD_INTERFACE:${CONTAINER_IMGUI_HEADER_DIR}>")
+    target_link_libraries(Dep_UI INTERFACE imgui::imgui)
+endif()
 
 # -- Dep_SceneIO: Model/texture loading (tinygltf, stb) ---------------------
 add_library(Dep_SceneIO INTERFACE)

@@ -1,7 +1,7 @@
 #pragma once
 
 #include <Container/renderer/core/RenderTechnique.h>
-#include <Container/utility/GuiManager.h>
+#include <Container/renderer/core/RenderDisplay.h>
 
 #include <string_view>
 
@@ -16,22 +16,22 @@ enum class BimFloorPlanViewportRoute {
 };
 
 [[nodiscard]] constexpr bool bimFloorPlanUsesPresentationOverlay(
-    RenderTechniqueId technique, ui::GBufferViewMode mode, bool depthTest) {
+    RenderTechniqueId technique, GBufferViewMode mode, bool depthTest) {
   return isReferenceRayTechnique(technique) ||
          ((technique == RenderTechniqueId::ForwardRaster || technique == RenderTechniqueId::DeferredRaster) &&
-          !depthTest && (mode == ui::GBufferViewMode::Lit || mode == ui::GBufferViewMode::Overview));
+          !depthTest && (mode == GBufferViewMode::Lit || mode == GBufferViewMode::Overview));
 }
 
 [[nodiscard]] constexpr bool bimFloorPlanUsesRasterSceneOverlay(
-    RenderTechniqueId technique, ui::GBufferViewMode mode, bool depthTest) {
-  return !ui::isOitDiagnosticView(mode) &&
+    RenderTechniqueId technique, GBufferViewMode mode, bool depthTest) {
+  return !isOitDiagnosticView(mode) &&
          !bimFloorPlanUsesPresentationOverlay(technique, mode, depthTest);
 }
 
 [[nodiscard]] constexpr BimFloorPlanViewportRoute bimFloorPlanViewportRoute(
-    RenderTechniqueId technique, ui::GBufferViewMode mode, bool depthTest) {
+    RenderTechniqueId technique, GBufferViewMode mode, bool depthTest) {
   using Route = BimFloorPlanViewportRoute;
-  using Mode = ui::GBufferViewMode;
+  using Mode = GBufferViewMode;
   if (isReferenceRayTechnique(technique))
     return Route::PresentationOverlay;
   switch (mode) {

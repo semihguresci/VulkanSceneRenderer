@@ -1,4 +1,5 @@
 #include "Container/renderer/deferred/DeferredRasterLightingPassRecorder.h"
+#include "Container/renderer/core/RenderDisplay.h"
 
 #include "Container/renderer/bim/BimLightingOverlayRecorder.h"
 #include "Container/renderer/bim/BimSurfaceRasterPassRecorder.h"
@@ -20,10 +21,8 @@
 #include "Container/renderer/effects/ScreenReflectionSettings.h"
 #include "Container/renderer/lighting/LightingManager.h"
 #include "Container/renderer/lighting/DdgiManager.h"
-#include "Container/renderer/scene/SceneController.h"
 #include "Container/renderer/scene/SceneTransparentDrawPlanner.h"
 #include "Container/renderer/scene/SceneViewport.h"
-#include "Container/utility/GuiManager.h"
 
 #include <array>
 #include <span>
@@ -67,23 +66,23 @@ bool hasRenderableDrawCommands(const FrameDrawLists &draws) {
 }
 
 DeferredLightingDisplayMode
-deferredLightingDisplayMode(container::ui::GBufferViewMode mode) {
+deferredLightingDisplayMode(GBufferViewMode mode) {
   if (static_cast<uint32_t>(mode) >= 100u)
     return DeferredLightingDisplayMode::Lit;
   switch (mode) {
-  case container::ui::GBufferViewMode::Lit:
-  case container::ui::GBufferViewMode::Overview:
+  case GBufferViewMode::Lit:
+  case GBufferViewMode::Overview:
     return DeferredLightingDisplayMode::Lit;
-  case container::ui::GBufferViewMode::Transparency:
-  case container::ui::GBufferViewMode::CaptureCoverage:
-  case container::ui::GBufferViewMode::CaptureOverlap:
-  case container::ui::GBufferViewMode::CaptureOcclusion:
+  case GBufferViewMode::Transparency:
+  case GBufferViewMode::CaptureCoverage:
+  case GBufferViewMode::CaptureOverlap:
+  case GBufferViewMode::CaptureOcclusion:
     return DeferredLightingDisplayMode::Transparency;
-  case container::ui::GBufferViewMode::Revealage:
+  case GBufferViewMode::Revealage:
     return DeferredLightingDisplayMode::Revealage;
-  case container::ui::GBufferViewMode::SurfaceNormals:
+  case GBufferViewMode::SurfaceNormals:
     return DeferredLightingDisplayMode::SurfaceNormals;
-  case container::ui::GBufferViewMode::ObjectSpaceNormals:
+  case GBufferViewMode::ObjectSpaceNormals:
     return DeferredLightingDisplayMode::ObjectSpaceNormals;
   default:
     return DeferredLightingDisplayMode::Other;
@@ -108,21 +107,21 @@ deferredRasterTiledLightingDescriptorSet(const FrameRecordParams &p) {
 
 DeferredLightingFrameInputs deferredLightingFrameInputs(
     const FrameRecordParams &p, const DeferredRasterLightingPassServices &services) {
-  const auto *guiManager = services.guiManager;
+  const auto *overlay = services.overlay;
   const auto *lightingManager = services.lightingManager;
   const auto fallbackDisplayMode = services.fallbackDisplayMode.value_or(
-      container::ui::GBufferViewMode::Overview);
+      GBufferViewMode::Overview);
   DeferredLightingFrameInputs inputs{};
   inputs.displayMode = deferredLightingDisplayMode(
-      currentDisplayMode(guiManager, fallbackDisplayMode));
-  inputs.guiAvailable = guiManager != nullptr;
+      currentDisplayMode(overlay, fallbackDisplayMode));
+  inputs.guiAvailable = overlay != nullptr;
   inputs.wireframeSupported = p.debug.wireframe.enabled;
   inputs.wireframeSettings = p.debug.wireframe;
   inputs.wireframeWideLinesSupported = p.debug.wireframeWideLinesSupported;
-  if (guiManager != nullptr) {
-    inputs.normalValidationSettings = guiManager->normalValidationSettings();
-    inputs.geometryOverlayRequested = guiManager->showGeometryOverlay();
-    if (!guiManager->editorOverlaysEnabled()) {
+  if (overlay != nullptr) {
+    inputs.normalValidationSettings = overlay->normalValidationSettings();
+    inputs.geometryOverlayRequested = overlay->showGeometryOverlay();
+    if (!overlay->editorOverlaysEnabled()) {
       inputs.normalValidationSettings.enabled = false;
       inputs.geometryOverlayRequested = false;
     }
@@ -139,7 +138,7 @@ DeferredLightingFrameInputs deferredLightingFrameInputs(
   inputs.debugDirectionalOnly = p.debug.debugDirectionalOnly;
   inputs.debugVisualizePointLightStencil =
       p.debug.debugVisualizePointLightStencil;
-  if (guiManager != nullptr && !guiManager->editorOverlaysEnabled()) {
+  if (overlay != nullptr && !overlay->editorOverlaysEnabled()) {
     inputs.debugVisualizePointLightStencil = false;
   }
   if (p.screenshot.sceneLinear) {
@@ -359,16 +358,6 @@ deferredDebugOverlayGeometryBinding(VkDescriptorSet descriptorSet,
           .indexType = scene.indexType};
 }
 
-DeferredDebugOverlayDiagnosticGeometry
-deferredDebugOverlayDiagnosticGeometry(const SceneController *sceneController) {
-  if (sceneController == nullptr) {
-    return {};
-  }
-  return {.vertexSlice = sceneController->diagCubeVertexSlice(),
-          .indexSlice = sceneController->diagCubeIndexSlice(),
-          .indexCount = sceneController->diagCubeIndexCount()};
-}
-
 DeferredDebugOverlayRecordInputs deferredDebugOverlayRecordInputs(
     const FrameRecordParams &p, const DeferredRasterLightingPassServices &services,
     const DeferredDebugOverlayPlan &plan, const DeferredLightingFrameState &lighting) {
@@ -387,8 +376,9 @@ DeferredDebugOverlayRecordInputs deferredDebugOverlayRecordInputs(
           deferredRasterSceneDescriptorSet(p), p.scene),
       .bim = deferredDebugOverlayGeometryBinding(
           deferredRasterBimSceneDescriptorSet(p), p.bim.scene),
-      .diagnostic =
-          deferredDebugOverlayDiagnosticGeometry(services.sceneController),
+      .diagnostic = {.vertexSlice = p.scene.diagnosticCube.vertexSlice,
+                     .indexSlice = p.scene.diagnosticCube.indexSlice,
+                     .indexCount = p.scene.diagnosticCube.indexCount},
       .bindlessPushConstants = p.pushConstants.bindless,
       .wireframePushConstants = p.pushConstants.wireframe,
       .normalValidationPushConstants = p.pushConstants.normalValidation,

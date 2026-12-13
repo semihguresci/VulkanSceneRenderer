@@ -175,7 +175,7 @@ class SceneTextureSamplingGpu : public ::testing::Test {
     std::filesystem::create_directories(temp);
     auto source=triangle("Sampling owner");tinygltf::TinyGLTF writer;
     ASSERT_TRUE(writer.WriteGltfSceneToFile(&source.gltfModel,(temp/"source.glb").string(),true,true,true,true));
-    manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::app::AppConfig{});manager->initialize((temp/"source.glb").string(),1,2);
+    manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::renderer::SceneOptions{});manager->initialize((temp/"source.glb").string(),1,2);
     manager->populateSceneGraph(graph);const auto roots=graph.rootNodes();
     const auto editor=graph.createNode(glm::mat4(1),0,false,SceneGraph::kInvalidNode,"Scene Root");graph.getNode(editor)->editorSceneRoot=true;
     for(const auto root:roots) ASSERT_TRUE(graph.setParent(root,editor));graph.updateWorldTransforms();
@@ -640,7 +640,7 @@ TEST_F(SceneTextureSamplingGpu,InitialGltfPublicationAdoptsItsImagesBeforeExposi
   model.textures.resize(1);model.textures[0].source=0;model.materials[0].pbrMetallicRoughness.baseColorTexture.index=0;
   tinygltf::TinyGLTF writer;const auto path=temp/"initial-textured.glb";
   ASSERT_TRUE(writer.WriteGltfSceneToFile(&model,path.string(),true,true,true,true));
-  manager.reset();manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::app::AppConfig{});
+  manager.reset();manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::renderer::SceneOptions{});
   manager->initialize(path.string(),1,2);bind(*manager);
   ASSERT_TRUE(material::TextureImageOwnershipMatches(Access::imageOwner(*manager),Access::table(*manager),*allocation));
   const auto logical=manager->resourceLifecycleGeneration();ASSERT_TRUE(logical);ASSERT_TRUE(logical->valid());

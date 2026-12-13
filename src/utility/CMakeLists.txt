@@ -74,6 +74,7 @@ target_link_libraries(VulkanSceneRenderer_gpu_resource PUBLIC
 )
 
 # ── 4. Window + input ───────────────────────────────────────────────────────
+if(NOT CONTAINER_RUNTIME_ONLY)
 add_library(VulkanSceneRenderer_window
     WindowManager.cpp
     InputManager.cpp
@@ -87,6 +88,7 @@ target_link_libraries(VulkanSceneRenderer_window PUBLIC
     Dep_Math
     Dep_Windowing
 )
+endif()
 
 # ── 5. Scene (graph, materials, scene manager) ──────────────────────────────
 add_library(VulkanSceneRenderer_scene
@@ -130,6 +132,10 @@ target_link_libraries(VulkanSceneRenderer_scene PUBLIC
     VulkanSceneRenderer_gpu_resource
     VulkanSceneRenderer_geometry
 )
+
+if(CONTAINER_RUNTIME_ONLY)
+    return()
+endif()
 
 # ── 6. UI (ImGui) ───────────────────────────────────────────────────────────
 add_library(VulkanSceneRenderer_gpu_hardware_monitor

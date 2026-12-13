@@ -2,6 +2,7 @@
 #include "Container/common/CommonMath.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/core/FrameRecorder.h"
+#include "Container/renderer/core/RenderDisplay.h"
 #include "Container/renderer/core/ScreenshotCaptureRecorder.h"
 #include "Container/renderer/debug/DebugOverlayRenderer.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
@@ -2376,7 +2377,7 @@ TEST(RenderingConventionTests, RectangularAndDiskAreaLightsImportToCpuBuffers) {
       ": VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; write.pBufferInfo = &buffers[index];"));
   EXPECT_TRUE(containsIgnoringWhitespace(
       lightingManager,
-      "SceneController::writeToBuffer(allocationManager_, areaLightBuffers_[imageIndex],"
+      "scene_buffer::writeToBuffer(allocationManager_, areaLightBuffers_[imageIndex],"
       "source.areaLightsSsbo_.data(), sizeof(AreaLightData) * areas);"));
 }
 
@@ -3058,7 +3059,7 @@ TEST(RenderingConventionTests, TransformGizmoOverlaysAfterOitResolve) {
       contains(deferredFrameGraphContext, "recordDeferredRasterGuiPass"));
   EXPECT_TRUE(
       contains(guiPassRecorderHeader, "DeferredRasterGuiPassRecordInputs"));
-  EXPECT_TRUE(contains(guiPassRecorder, "inputs.guiManager->render"));
+  EXPECT_TRUE(contains(guiPassRecorder, "inputs.overlay->render"));
 }
 
 TEST(RenderingConventionTests, BimFloorPlanOverlayCanBeEnabledInViewer) {
@@ -5350,7 +5351,7 @@ TEST(RenderingConventionTests,
       contains(guiManager, "ImGui::BeginDisabled(!editorOverlaysEnabled())"));
 
   EXPECT_TRUE(
-      contains(lightingPassRecorder, "guiManager->editorOverlaysEnabled()"));
+      contains(lightingPassRecorder, "overlay->editorOverlaysEnabled()"));
   EXPECT_TRUE(contains(lightingPassRecorder,
                        "inputs.wireframeSettings = p.debug.wireframe"));
   EXPECT_TRUE(containsIgnoringWhitespace(
@@ -5367,11 +5368,11 @@ TEST(RenderingConventionTests,
   EXPECT_TRUE(contains(deferredRasterTechnique, "showLightGizmos()"));
   EXPECT_TRUE(containsIgnoringWhitespace(
       deferredRasterTechnique,
-      "if (guiManager == nullptr || !guiManager->showLightGizmos())"));
+      "if (overlay == nullptr || !overlay->showLightGizmos())"));
   EXPECT_TRUE(containsIgnoringWhitespace(
       forwardRasterTechnique,
-      "if (lightingManager == nullptr || guiManager == nullptr || "
-      "!guiManager->showLightGizmos())"));
+      "if (lightingManager == nullptr || overlay == nullptr || "
+      "!overlay->showLightGizmos())"));
   EXPECT_TRUE(
       contains(rendererFrontend, "subs_.guiManager->editorOverlaysEnabled()"));
   EXPECT_TRUE(contains(rendererFrontend, "pickTransformGizmoAxisAtCursor"));
@@ -5948,7 +5949,8 @@ TEST(RenderingConventionTests, SceneTransparentDrawPlanningUsesPlanner) {
       contains(transparentOitFramePassRecorder,
                "recordDeferredTransparentOitResolvePreparationCommands"));
   EXPECT_TRUE(contains(transparentOitFramePassRecorder, "FrameRecordParams"));
-  EXPECT_TRUE(contains(transparentOitFramePassRecorderHeader, "GuiManager"));
+  EXPECT_TRUE(contains(transparentOitFramePassRecorderHeader, "const RenderOverlay *overlay"));
+  EXPECT_FALSE(contains(transparentOitFramePassRecorderHeader, "GuiManager"));
   EXPECT_TRUE(
       contains(transparentOitRecorder, "recordDeferredTransparentOitCommands"));
   EXPECT_TRUE(contains(transparentOitRecorder,
@@ -7247,14 +7249,13 @@ TEST(RenderingConventionTests, ShadowShaderStructsExposeCascadeSplitMetadata) {
 }
 
 TEST(RenderingConventionTests, ShadowDebugViewsUseDataDrivenCascadeMetadata) {
-  const std::string guiHeader =
-      readRepoTextFile("include/Container/utility/GuiManager.h");
+  using container::renderer::GBufferViewMode;
   const std::string guiManager = readRepoTextFile("src/utility/GuiManager.cpp");
   const std::string postProcess =
       readRepoTextFile("shaders/post_process.slang");
 
-  EXPECT_TRUE(contains(guiHeader, "ShadowCascades = 11"));
-  EXPECT_TRUE(contains(guiHeader, "ShadowTexelDensity = 13"));
+  EXPECT_EQ(static_cast<uint32_t>(GBufferViewMode::ShadowCascades), 11u);
+  EXPECT_EQ(static_cast<uint32_t>(GBufferViewMode::ShadowTexelDensity), 13u);
   EXPECT_TRUE(contains(guiManager, "\"Shadow Cascades\""));
   EXPECT_TRUE(contains(guiManager, "\"Shadow Texel Density\""));
 
@@ -7579,7 +7580,7 @@ TEST(RenderingConventionTests, HeadlessDisplayModeOverrideIsConfigDriven) {
   EXPECT_TRUE(contains(rendererFrontend, "configuredDisplayMode(svc_.config)"));
   EXPECT_TRUE(contains(frameGraphContextHeader, "fallbackDisplayMode"));
   EXPECT_TRUE(contains(lightingPassHeader, "fallbackDisplayMode"));
-  EXPECT_TRUE(contains(lightingPass, "currentDisplayMode(guiManager,"));
+  EXPECT_TRUE(contains(lightingPass, "currentDisplayMode(overlay, fallbackDisplayMode)"));
 }
 
 TEST(RenderingConventionTests, HeadlessRenderTechniqueOverrideIsConfigDriven) {

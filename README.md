@@ -127,6 +127,11 @@ without a graphics SDK, use the [CPU component build](docs/build-and-test.md#cpu
 To link those operations into a C++ application, see the
 [installed CPU SDK and example](docs/cpu-sdk.md).
 
+To render indexed meshes into RGBA images from a C++ application, use the
+[offscreen scene runtime and example](docs/build-and-test.md#offscreen-scene-runtime).
+The shared library owns its Vulkan device and runs without a window, GLFW
+or Dear ImGui. Its first public pass shows opaque objects in diagnostic colors.
+
 Use a Visual Studio Developer Command Prompt with CMake, Ninja, the Vulkan 1.4
 SDK and `VCPKG_ROOT` set to your vcpkg checkout:
 

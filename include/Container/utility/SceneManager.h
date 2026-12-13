@@ -17,7 +17,7 @@
 
 #include "tiny_gltf.h"
 
-#include "Container/app/AppConfig.h"
+#include "Container/renderer/core/SceneOptions.h"
 #include "Container/common/CommonMath.h"
 #include "Container/common/CommonVulkan.h"
 #include "Container/geometry/GltfModelLoader.h"
@@ -391,7 +391,7 @@ class SceneManager {
   SceneManager(container::gpu::AllocationManager& allocationManager,
                container::gpu::PipelineManager& pipelineManager,
                std::shared_ptr<container::gpu::VulkanDevice> deviceWrapper,
-               const container::app::AppConfig& config);
+               const container::renderer::SceneOptions& config);
   ~SceneManager();
 
   SceneManager(const SceneManager&) = delete;
@@ -1146,7 +1146,7 @@ class SceneManager {
   container::gpu::AllocationManager* allocationManager_{nullptr};
   container::gpu::PipelineManager* pipelineManager_{nullptr};
   std::shared_ptr<container::gpu::VulkanDevice> deviceWrapper_{};
-  container::app::AppConfig config_{};
+  container::renderer::SceneOptions config_{};
 
   container::material::SlangMaterialXBridge materialXBridge_{};
   container::material::TextureManager textureManager_{};

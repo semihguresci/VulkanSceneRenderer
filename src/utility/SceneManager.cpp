@@ -98,7 +98,7 @@ glm::mat4 nodeLocalTransform(const tinygltf::Node& node) {
 }
 
 bool isDefaultSceneRequest(std::string_view path) {
-  return path == container::app::kDefaultSceneModelToken;
+  return path == container::renderer::kDefaultSceneModelToken;
 }
 
 bool isProceduralSphereEntry(std::string_view entry) {
@@ -1048,7 +1048,7 @@ SceneManager::SceneManager(
     container::gpu::AllocationManager& allocationManager,
     container::gpu::PipelineManager& pipelineManager,
     std::shared_ptr<container::gpu::VulkanDevice> deviceWrapper,
-    const container::app::AppConfig& config)
+    const container::renderer::SceneOptions& config)
     : allocationManager_(&allocationManager),
       pipelineManager_(&pipelineManager),
       deviceWrapper_(std::move(deviceWrapper)),
@@ -2015,7 +2015,7 @@ bool SceneManager::reloadModel(
       // The separate default-scene files share their uploaded images through
       // TextureManager even when they provide different sampler policies.
       std::set<std::string> incomingImageKeys;
-      for (const auto entry : container::app::kDefaultSceneModelRelativePaths) {
+      for (const auto entry : container::renderer::kDefaultSceneModelRelativePaths) {
         if (isProceduralSphereEntry(entry)) {
           if (checkAssetBudget)
             geometry.add(container::geometry::Model::MakeSphere());
@@ -3546,7 +3546,7 @@ void SceneManager::loadGltfAssets(int requestedScene,
 
 void SceneManager::loadDefaultTestSceneAssets() {
   std::vector<container::geometry::Mesh> mergedMeshes;
-  mergedMeshes.reserve(container::app::kDefaultSceneModelRelativePaths.size());
+  mergedMeshes.reserve(container::renderer::kDefaultSceneModelRelativePaths.size());
 
   const std::array<glm::mat4, 3> transforms = {{
       makeDefaultSceneTransform(glm::vec3(-2.4f, 0.0f, 0.0f), 1.3f),
@@ -3561,8 +3561,8 @@ void SceneManager::loadDefaultTestSceneAssets() {
   const int32_t proceduralSphereMaterialIndex = static_cast<int32_t>(
       createMaterial(sphereMaterial));
 
-  for (size_t i = 0; i < container::app::kDefaultSceneModelRelativePaths.size(); ++i) {
-    const auto entry = container::app::kDefaultSceneModelRelativePaths[i];
+  for (size_t i = 0; i < container::renderer::kDefaultSceneModelRelativePaths.size(); ++i) {
+    const auto entry = container::renderer::kDefaultSceneModelRelativePaths[i];
     if (isProceduralSphereEntry(entry)) {
       appendModelMeshes(container::geometry::Model::MakeSphere(), transforms[i],
                         proceduralSphereMaterialIndex, mergedMeshes);

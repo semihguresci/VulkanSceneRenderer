@@ -459,7 +459,7 @@ void RendererFrontend::writeSceneDataCapture(uint32_t frameSlot) {
     throw std::runtime_error("Failed to read the scene data capture buffer");
   const auto encoded = encodeSceneDataCapture(
       {pixels, size_t(readback.extent.width) * readback.extent.height},
-      readback.extent.width, readback.extent.height, *subs_.sceneController, sceneGraph_);
+      readback.extent.width, readback.extent.height, subs_.sceneController->rasterObjectNodeIndices(), sceneGraph_);
   container::util::writeFileAtomically(sceneDataExrPath(screenshot_.outputPath), encoded.exrBytes());
   container::util::writeFileAtomically(sceneDataLookupPath(screenshot_.outputPath), encoded.lookupJson);
 }

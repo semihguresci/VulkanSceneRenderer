@@ -31,7 +31,7 @@
 #include "Container/renderer/raytracing/RayShadowSettings.h"
 #include "Container/renderer/temporal/TemporalState.h"
 #include "Container/renderer/temporal/UpscaleMode.h"
-#include "Container/utility/TextureMemoryBudget.h"
+#include "Container/renderer/core/SceneOptions.h"
 
 namespace container::geometry::vdb { struct ImportOptions; }
 namespace container::video { struct CameraFeedConfiguration; }
@@ -46,14 +46,8 @@ namespace container::app {
 
 struct BimTwinHistoryOpen;
 
-// Sentinel used by SceneManager to build the local diagnostic scene from
-// multiple generated/sample assets instead of loading a single glTF file.
-inline constexpr std::string_view kDefaultSceneModelToken = "__default_test_scene__";
-inline constexpr std::array<std::string_view, 3> kDefaultSceneModelRelativePaths = {{
-    "models/glTF-Sample-Models/2.0/Triangle/glTF/Triangle.gltf",
-    "models/glTF-Sample-Models/2.0/Cube/glTF/Cube.gltf",
-    "__procedural_uv_sphere__",
-}};
+using renderer::kDefaultSceneModelToken;
+using renderer::kDefaultSceneModelRelativePaths;
 
 inline constexpr std::string_view kDefaultEnvironmentHdrRelativePath =
     "hdr/citrus_orchard_road_puresky_4k.exr";
@@ -71,6 +65,16 @@ inline constexpr bool kDefaultAuthoredLocalLightBloomEnabled = false;
 inline constexpr uint32_t kDefaultAuthoredLocalLightShadowLayerBudget = 24;
 
 struct AppConfig {
+  // Desktop flags are projected into value-only runtime configuration.
+  operator renderer::AllocationOptions() const noexcept {
+    return {assetMemoryBytes, assetUploadBytes};
+  }
+  operator renderer::SceneOptions() const {
+    return {modelPath, importScale, gltfSceneIndex, maxSceneObjects, textureMemoryMiB,
+            textureStreamingFallbackExtent, experimentalGltfLinkedAssets,
+            experimentalGltfMaterials, experimentalOpacityMicromaps};
+  }
+
   container::capture::Config gfxrecon{};
   uint32_t windowWidth{800};
   uint32_t windowHeight{600};

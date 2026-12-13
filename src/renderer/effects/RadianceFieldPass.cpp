@@ -1,4 +1,5 @@
 #include "Container/renderer/effects/RadianceFieldPass.h"
+#include "Container/renderer/core/RenderDisplay.h"
 
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/core/RenderGraph.h"
@@ -10,7 +11,6 @@
 #include "Container/scene/RadianceFieldAsset.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/FileLoader.h"
-#include "Container/utility/GuiManager.h"
 #include "Container/utility/PipelineManager.h"
 #include "Container/utility/SceneData.h"
 #include "Container/utility/ShaderModule.h"
@@ -320,7 +320,7 @@ void RadianceFieldPass::record(VkCommandBuffer command, const FrameRecordParams&
   vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, state.layout, 0,
                           static_cast<uint32_t>(sets.size()), sets.data(), 0, nullptr);
   const auto* clip = frame.pushConstants.bindless;
-  const bool inspectOcclusion = frame.debug.displayMode == static_cast<uint32_t>(ui::GBufferViewMode::CaptureOcclusion);
+  const bool inspectOcclusion = frame.debug.displayMode == static_cast<uint32_t>(GBufferViewMode::CaptureOcclusion);
   const uint32_t flags = (frame.camera.orthographic ? 1u : 0u) | (clip && clip->sectionPlaneEnabled ? 2u : 0u) |
                          (inspectOcclusion ? kInspectOpaqueOcclusion : 0u);
   for (const auto& layer : frame.radianceFields.layers) {

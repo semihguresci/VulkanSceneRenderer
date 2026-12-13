@@ -7,11 +7,12 @@
 #include <vector>
 
 #include "Container/common/VulkanTypes.h"
+#include "Container/utility/FrameTarget.h"
 #include "Container/utility/PresentationWindow.h"
 
 namespace container::gpu {
 
-class SwapChainManager {
+class SwapChainManager : public FrameTarget {
  public:
   SwapChainManager(const PresentationWindow* window, VkPhysicalDevice physicalDevice,
                    VkDevice device, VkSurfaceKHR surface,
@@ -20,7 +21,7 @@ class SwapChainManager {
                    size_t framesInFlight = 0);
   SwapChainManager(VkPhysicalDevice physicalDevice, VkDevice device,
                    VkExtent2D offscreenExtent, size_t framesInFlight);
-  ~SwapChainManager();
+  ~SwapChainManager() override;
 
   SwapChainManager(const SwapChainManager&) = delete;
   SwapChainManager& operator=(const SwapChainManager&) = delete;
@@ -48,7 +49,7 @@ class SwapChainManager {
   [[nodiscard]] const std::vector<VkImageView>& imageViews() const {
     return swapChainImageViews_;
   }
-  [[nodiscard]] size_t imageCount() const { return swapChainImages_.size(); }
+  [[nodiscard]] size_t imageCount() const override { return swapChainImages_.size(); }
   [[nodiscard]] VkImage image(size_t imageIndex) const {
     return swapChainImages_.at(imageIndex);
   }
@@ -59,7 +60,7 @@ class SwapChainManager {
   [[nodiscard]] VkSurfaceFormatKHR surfaceFormat() const { return surfaceFormat_; }
   [[nodiscard]] VkPresentModeKHR presentMode() const { return active_.presentMode; }
   [[nodiscard]] uint64_t generationId() const { return active_.id; }
-  [[nodiscard]] VkExtent2D extent() const { return swapChainExtent_; }
+  [[nodiscard]] VkExtent2D extent() const override { return swapChainExtent_; }
   [[nodiscard]] bool supportsTransferSrc() const {
     return supportsTransferSrc_;
   }

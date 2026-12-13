@@ -1,10 +1,10 @@
 #include "Container/renderer/deferred/DeferredTransparentOitFramePassRecorder.h"
+#include "Container/renderer/core/RenderDisplay.h"
 
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/deferred/DeferredRasterFrameState.h"
 #include "Container/renderer/deferred/DeferredRasterResourceBridge.h"
 #include "Container/renderer/deferred/DeferredTransparentOitRecorder.h"
-#include "Container/utility/GuiManager.h"
 
 namespace container::renderer {
 
@@ -41,8 +41,8 @@ DeferredTransparentOitFramePassRecorder::
 bool DeferredTransparentOitFramePassRecorder::enabled(
     const FrameRecordParams &p) const {
   const auto fallbackDisplayMode = services_.fallbackDisplayMode.value_or(
-      container::ui::GBufferViewMode::Overview);
-  return shouldRecordTransparentOit(p, services_.guiManager,
+      GBufferViewMode::Overview);
+  return shouldRecordTransparentOit(p, services_.overlay,
                                     fallbackDisplayMode);
 }
 

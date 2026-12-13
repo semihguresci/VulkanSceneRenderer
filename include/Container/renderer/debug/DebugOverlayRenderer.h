@@ -3,7 +3,6 @@
 #include "Container/common/CommonVulkan.h"
 #include "Container/renderer/debug/DebugOverlayPushConstants.h"
 #include "Container/renderer/scene/DrawCommand.h"
-#include "Container/utility/GuiManager.h"
 #include "Container/utility/SceneData.h"
 
 #include <vector>

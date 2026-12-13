@@ -1,4 +1,5 @@
 #include "Container/renderer/bim/BimLightingOverlayRecorder.h"
+#include "Container/renderer/core/RenderDisplay.h"
 
 #include "Container/renderer/bim/BimFloorPlanDisplay.h"
 #include "Container/renderer/bim/BimPrimitivePassRecorder.h"
@@ -41,9 +42,9 @@ namespace {
 
 [[nodiscard]] bool canSortRasterDisplayOverlays(const FrameRecordParams &p,
                                                 VkDescriptorSet oitSet) {
-  const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
+  const auto mode = static_cast<GBufferViewMode>(p.debug.displayMode);
   return oitSet != VK_NULL_HANDLE && !p.screenshot.sceneLinear &&
-         (mode == ui::GBufferViewMode::Lit || mode == ui::GBufferViewMode::Overview);
+         (mode == GBufferViewMode::Lit || mode == GBufferViewMode::Overview);
 }
 
 [[nodiscard]] bool bimMultisampleGatherReady(const FrameRecordParams &p, VkDescriptorSet oitSet) {
@@ -96,17 +97,17 @@ template <typename HasDraws>
 
 [[nodiscard]] bool presentsBimXrayClash(const FrameRecordParams &p) {
   const auto technique = p.runtime.activeTechnique;
-  const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
+  const auto mode = static_cast<GBufferViewMode>(p.debug.displayMode);
   const auto &markers = p.bim.coordinationMarkers;
   return (technique == RenderTechniqueId::ForwardRaster || technique == RenderTechniqueId::DeferredRaster) &&
-         (mode == ui::GBufferViewMode::Lit || mode == ui::GBufferViewMode::Overview) &&
+         (mode == GBufferViewMode::Lit || mode == GBufferViewMode::Overview) &&
          !p.screenshot.sceneLinear && markers.clashMarkersEnabled && !markers.clashDepthTest &&
          hasDrawCommands(p.bim.coordinationClashMarkerDrawCommands);
 }
 
 [[nodiscard]] bool referenceLitPresentationView(const FrameRecordParams &p) {
   return isReferenceRayTechnique(p.runtime.activeTechnique) && !p.screenshot.sceneLinear &&
-         p.debug.displayMode == static_cast<uint32_t>(ui::GBufferViewMode::Lit);
+         p.debug.displayMode == static_cast<uint32_t>(GBufferViewMode::Lit);
 }
 
 [[nodiscard]] WireframePushConstants referenceWireframeConstants(const FrameRecordParams &p) {
@@ -122,10 +123,10 @@ template <typename HasDraws>
 
 [[nodiscard]] bool meshSelectionPresentationView(const FrameRecordParams &p) {
   const auto technique = p.runtime.activeTechnique;
-  const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
+  const auto mode = static_cast<GBufferViewMode>(p.debug.displayMode);
   return referenceLitPresentationView(p) ||
          ((technique == RenderTechniqueId::ForwardRaster || technique == RenderTechniqueId::DeferredRaster) &&
-          (mode == ui::GBufferViewMode::Lit || mode == ui::GBufferViewMode::Overview) &&
+          (mode == GBufferViewMode::Lit || mode == GBufferViewMode::Overview) &&
           !p.screenshot.sceneLinear);
 }
 
@@ -487,7 +488,7 @@ BimDepthOverlayAvailability bimDepthOverlayAvailability(const FrameRecordParams 
   const auto technique = p.runtime.activeTechnique;
   const auto &bim = p.bim;
   const auto &markers = bim.coordinationMarkers;
-  const auto displayMode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
+  const auto displayMode = static_cast<GBufferViewMode>(p.debug.displayMode);
   const auto bimSet = p.descriptorSet(technique, "bim-scene-descriptor-set");
   const auto oitSet = p.descriptorSet(technique, "oit-descriptor-set");
   const bool canMultisample = allowMultisample && bimMultisampleGatherReady(p, oitSet) &&
@@ -520,7 +521,7 @@ BimDepthOverlayAvailability bimDepthOverlayAvailability(const FrameRecordParams 
   add(bim.sectionPlaneVisual.enabled && hasDrawCommands(bim.sectionPlaneVisualDrawCommands),
       bim.sectionPlaneVisual.depthTest, bim.sectionPlaneVisualScene, bimSet, kBimDepthWireframeOitMsaaPipeline);
   add(hasDrawCommands(bim.draws.hoveredDrawCommands), true, bim.scene, bimSet, kBimIssueMarkerOitMsaaPipeline);
-  add(!ui::isOitDiagnosticView(displayMode) && hasDrawCommands(p.draws.hoveredDrawCommands), true, p.scene,
+  add(!isOitDiagnosticView(displayMode) && hasDrawCommands(p.draws.hoveredDrawCommands), true, p.scene,
       p.descriptorSet(technique, "scene-descriptor-set"), kBimDepthWireframeOitMsaaPipeline);
   for (const auto &route : kNativeHighlightRoutes) {
     const auto &draws = bim.*route.draws;
@@ -701,8 +702,8 @@ bool hasBimRasterDisplayOverlays(const FrameRecordParams &p, bool omitSupportedM
        hasBimPrimitivePassDrawCommands(curveDraws)))
     return true;
 
-  const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
-  if (!ui::isOitDiagnosticView(mode) &&
+  const auto mode = static_cast<GBufferViewMode>(p.debug.displayMode);
+  if (!isOitDiagnosticView(mode) &&
       ((hasDrawCommands(p.draws.selectedDrawCommands) &&
         !(omitSupportedMultisampleOverlays && hasSelectedMeshGeometry(p, false) && meshSelectionPresentationReady(p))) ||
        (hasDrawCommands(bim.draws.selectedDrawCommands) && !presentsBimMeshSelection(p))))
@@ -785,7 +786,7 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
     return;
   const auto &floorPlan = bim.floorPlan;
   const auto &markers = bim.coordinationMarkers;
-  const auto displayMode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
+  const auto displayMode = static_cast<GBufferViewMode>(p.debug.displayMode);
   const bool lineListWideLinesSupported = p.debug.lineListWideLinesSupported;
   const VkPipelineLayout oitLayout =
       inputs.nativeOitSet != VK_NULL_HANDLE
@@ -1111,9 +1112,9 @@ void recordBimPresentationLineOverlays(VkCommandBuffer cmd, const FrameRecordPar
                                         bool resolvedDepthAvailable) {
   const auto &style = p.bim.floorPlan;
   const auto technique = p.runtime.activeTechnique;
-  const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
+  const auto mode = static_cast<GBufferViewMode>(p.debug.displayMode);
   const bool reference = isReferenceRayTechnique(technique);
-  const bool overviewTile = !reference && mode == ui::GBufferViewMode::Overview;
+  const bool overviewTile = !reference && mode == GBufferViewMode::Overview;
   const bool floorPlan = style.enabled && hasDrawCommands(p.bim.floorPlanDrawCommands) &&
       bimFloorPlanUsesPresentationOverlay(technique, mode, style.depthTest);
   const auto &service = p.bim.serviceRoutes;
@@ -1461,7 +1462,7 @@ void recordBimXrayClashOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,
       geometry.vertexSlice.buffer == VK_NULL_HANDLE || geometry.indexSlice.buffer == VK_NULL_HANDLE)
     return;
 
-  const bool overview = p.debug.displayMode == static_cast<uint32_t>(ui::GBufferViewMode::Overview);
+  const bool overview = p.debug.displayMode == static_cast<uint32_t>(GBufferViewMode::Overview);
   if (overview && !recordOverviewLitTileViewport(cmd, extent))
     return;
 
@@ -1498,10 +1499,10 @@ void recordBimXrayClashOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,
 
 bool presentsBimTechnicalLines(const FrameRecordParams &p) {
   const auto technique = p.runtime.activeTechnique;
-  const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
+  const auto mode = static_cast<GBufferViewMode>(p.debug.displayMode);
   const auto &style = p.bim.technicalElevation;
   return (technique == RenderTechniqueId::ForwardRaster || technique == RenderTechniqueId::DeferredRaster) &&
-         (mode == ui::GBufferViewMode::Lit || mode == ui::GBufferViewMode::Overview) &&
+         (mode == GBufferViewMode::Lit || mode == GBufferViewMode::Overview) &&
          !p.screenshot.sceneLinear && style.enabled && !style.hiddenLineOverlay && !style.depthTestLines &&
          p.pushConstants.wireframe && p.pipelineLayout(technique, "wireframe") != VK_NULL_HANDLE &&
          p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimDisplayWireframePipeline) != VK_NULL_HANDLE &&
@@ -1755,7 +1756,7 @@ void recordBimTechnicalPresentationLines(VkCommandBuffer cmd, const FrameRecordP
   const auto bimSet = p.descriptorSet(technique, "bim-scene-descriptor-set");
   const bool sceneReady = sceneSet && p.scene.vertexSlice.buffer && p.scene.indexSlice.buffer;
   const bool bimReady = bimSet && p.bim.scene.vertexSlice.buffer && p.bim.scene.indexSlice.buffer;
-  const bool overview = p.debug.displayMode == static_cast<uint32_t>(ui::GBufferViewMode::Overview);
+  const bool overview = p.debug.displayMode == static_cast<uint32_t>(GBufferViewMode::Overview);
   const float width = overview ? overviewLitTileLineWidth(lighting.wireframeSettings.lineWidth)
                                : lighting.wireframeSettings.lineWidth;
   const auto plan = buildDeferredDebugOverlayPlan({
@@ -1822,7 +1823,7 @@ bool recordBimSelectionStrokeMask(VkCommandBuffer cmd, const FrameRecordParams &
       SelectionSource{bimSelected ? p.bim.draws.selectedDrawCommands : nullptr,
                       overlayGeometry(p.descriptorSet(technique, "bim-scene-descriptor-set"), p.bim.scene)}};
 
-  const bool overview = p.debug.displayMode == static_cast<uint32_t>(ui::GBufferViewMode::Overview);
+  const bool overview = p.debug.displayMode == static_cast<uint32_t>(GBufferViewMode::Overview);
   if (overview) {
     if (!recordOverviewLitTileViewport(cmd, extent))
       return false;

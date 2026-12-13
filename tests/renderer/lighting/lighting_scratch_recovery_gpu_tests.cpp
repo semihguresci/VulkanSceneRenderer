@@ -109,7 +109,7 @@ protected:
   }
   void exerciseFailure(uint8_t fault) {
     // Legacy generations intentionally remain usable after a successful resize.
-    auto detachedScene=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::app::AppConfig{});
+    auto detachedScene=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::renderer::SceneOptions{});
     detachedScene->initialize((temp/"camera.glb").string(),1,2);auto detachedGraph=graph;
     auto detachedWorld=world.cloneStateWithoutContext();
     auto legacy=lighting->prepareGeneration(*detachedScene,detachedGraph,*detachedWorld,root,lighting->snapshotSceneLightEdits(),2);

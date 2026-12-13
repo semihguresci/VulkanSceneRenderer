@@ -1,5 +1,5 @@
 #include "Container/renderer/lighting/LightingManager.h"
-#include "Container/app/RendererLightingSettings.h"
+#include "Container/renderer/lighting/RendererLightingSettings.h"
 #include "Container/ecs/World.h"
 #include "Container/renderer/deferred/DeferredLightGizmoPlanner.h"
 #include "Container/renderer/deferred/DeferredLightGizmoRecorder.h"
@@ -7,7 +7,7 @@
 #include "Container/renderer/lighting/LtcLutResources.h"
 #include "Container/renderer/lighting/LocalShadowLayerAllocator.h"
 #include "Container/renderer/pipeline/RasterShaderInterface.h"
-#include "Container/renderer/scene/SceneController.h"
+#include "Container/renderer/resources/SceneBufferUpload.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/Camera.h"
 #include "Container/utility/FileLoader.h"
@@ -48,8 +48,6 @@ using container::gpu::kTileSize;
 using container::gpu::LightCullingStats;
 using container::gpu::LightingData;
 using container::gpu::LightingSettings;
-using container::app::RendererLightingSetting;
-using container::app::clampRendererLightingValue;
 using container::gpu::PointLightData;
 using container::gpu::TileCullPushConstants;
 using container::gpu::TileLightGrid;
@@ -1257,16 +1255,16 @@ void LightingManager::uploadLightingData(uint32_t imageIndex, const container::g
 void LightingManager::uploadLightingData(uint32_t imageIndex, const LightingManager& source,
                                          const container::gpu::LightingData* lightingOverride) const {
   if (imageIndex >= lightingBuffers_.size()) return;
-  SceneController::writeToBuffer(allocationManager_, lightingBuffers_[imageIndex],
+  scene_buffer::writeToBuffer(allocationManager_, lightingBuffers_[imageIndex],
                                  lightingOverride ? lightingOverride : &source.lightingData_,
                                  sizeof(LightingData));
   const auto points = std::min<size_t>(source.pointLightsSsbo_.size(), kMaxClusteredLights);
   const auto areas = std::min<size_t>(source.areaLightsSsbo_.size(), kMaxAreaLights);
   if (points)
-    SceneController::writeToBuffer(allocationManager_, pointLightBuffers_[imageIndex],
+    scene_buffer::writeToBuffer(allocationManager_, pointLightBuffers_[imageIndex],
                                    source.pointLightsSsbo_.data(), sizeof(PointLightData) * points);
   if (areas)
-    SceneController::writeToBuffer(allocationManager_, areaLightBuffers_[imageIndex],
+    scene_buffer::writeToBuffer(allocationManager_, areaLightBuffers_[imageIndex],
                                    source.areaLightsSsbo_.data(), sizeof(AreaLightData) * areas);
 }
 

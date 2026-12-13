@@ -14,8 +14,6 @@ class SceneGraph;
 
 namespace container::renderer {
 
-class SceneController;
-
 // Readback layout from the scene data capture shader. Object ID zero is background.
 struct SceneDataCapturePixel {
   float depth;
@@ -42,10 +40,12 @@ struct EncodedSceneDataCapture {
   }
 };
 
-// Encode a top-left origin capture and map every visible scene ID from this frame.
+// Encode a top-left origin capture. Borrow the raster row-to-node map for
+// this frame, including any view-specific level-of-detail selection. IDs in
+// the readback are one-based indices into this map. Zero is background.
 [[nodiscard]] EncodedSceneDataCapture encodeSceneDataCapture(
     std::span<const SceneDataCapturePixel> pixels, uint32_t width, uint32_t height,
-    const SceneController& controller, const scene::SceneGraph& graph);
+    std::span<const uint32_t> objectNodes, const scene::SceneGraph& graph);
 
 [[nodiscard]] std::filesystem::path sceneDataExrPath(std::filesystem::path image);
 [[nodiscard]] std::filesystem::path sceneDataLookupPath(std::filesystem::path image);

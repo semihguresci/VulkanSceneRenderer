@@ -335,6 +335,7 @@ class SceneController {
   [[nodiscard]] bool hasRasterAuthoredNodeLods() const noexcept;
   [[nodiscard]] std::span<const AuthoredLodActiveTier> authoredLodActiveTiers() const noexcept;
   [[nodiscard]] const std::vector<container::gpu::ObjectData>& rasterObjectData() const noexcept;
+  [[nodiscard]] std::span<const uint32_t> rasterObjectNodeIndices() const noexcept;
   [[nodiscard]] uint64_t rasterObjectDataRevision() const noexcept;
   [[nodiscard]] uint32_t rasterDiagCubeObjectIndex() const noexcept;
 

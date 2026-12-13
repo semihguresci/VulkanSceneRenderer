@@ -11,7 +11,7 @@
 #include "Container/utility/Logger.h"
 #include "Container/utility/PipelineManager.h"
 #include "Container/utility/SceneData.h"
-#include "Container/utility/SwapChainManager.h"
+#include "Container/utility/FrameTarget.h"
 #include "Container/utility/VulkanDevice.h"
 
 #include <algorithm>
@@ -259,12 +259,12 @@ FrameResourceManager::FrameResourceManager(
     std::shared_ptr<container::gpu::VulkanDevice> device,
     container::gpu::AllocationManager&            allocationManager,
     container::gpu::PipelineManager&            pipelineManager,
-    container::gpu::SwapChainManager&                     swapChainManager,
+    const container::gpu::FrameTarget&           target,
     VkCommandPool                                  commandPool)
     : device_(std::move(device)),
       allocationMgr_(&allocationManager),
       pipelineMgr_(&pipelineManager),
-      swapChain_(&swapChainManager),
+      target_(target),
       commandPool_(commandPool) {}
 
 FrameResourceManager::~FrameResourceManager() {
@@ -436,7 +436,7 @@ bool FrameResourceManager::growOitPoolIfNeeded(uint32_t imageIndex) {
   uint64_t growthLimit = maxOitNodeCapacity_;
   if (frame.gaussianOitDraws) {
     // Gaussian coverage can submit many fragments for one pixel. Limit its
-    // growth across every swapchain image while keeping the ordinary viewport pool.
+    // growth across every target image while keeping the ordinary viewport pool.
     constexpr uint64_t kGaussianOitGrowthBudget = 384ull * 1024 * 1024;
     const uint64_t pixels = uint64_t{sceneExtent_.width} * sceneExtent_.height;
     const uint64_t baseline = std::min(pixels, growthLimit / kOitAvgNodesPerPixel) * kOitAvgNodesPerPixel;
@@ -480,7 +480,7 @@ void FrameResourceManager::create(
   const bool wasRangeLimited = oitStorageRangeLimited();
   const VkExtent2D previousExtent = sceneExtent_;
   destroy();
-  const VkExtent2D displayExtent = swapChain_->extent();
+  const VkExtent2D displayExtent = target_.extent();
   sceneExtent_ = sceneExtent.width && sceneExtent.height ? sceneExtent : displayExtent;
   if (sceneExtent_.width > displayExtent.width || sceneExtent_.height > displayExtent.height)
     throw std::invalid_argument("scene extent cannot exceed the presentation extent");
@@ -540,7 +540,7 @@ void FrameResourceManager::create(
   ensureFallbackTileGridBuffer();
   ensureFallbackExposureStateBuffer();
 
-  const uint32_t n = static_cast<uint32_t>(swapChain_->imageCount());
+  const uint32_t n = static_cast<uint32_t>(target_.imageCount());
   if (n == 0) return;
 
   VkDevice dev = device_->device();
@@ -1934,7 +1934,7 @@ void FrameResourceManager::publishFrameResourceBindings() {
                   VK_IMAGE_USAGE_SAMPLED_BIT |
                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     bindImageBinding(kForwardRasterTechnique, kBimSelectionStrokeImage,
-        frameImageBinding(f.bimSelectionStroke, swapChain_->extent(),
+        frameImageBinding(f.bimSelectionStroke, target_.extent(),
                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
     const FrameImageBinding depthSamplingBinding =
         frameImageBinding(f.depthStencil.image, f.depthSamplingView,

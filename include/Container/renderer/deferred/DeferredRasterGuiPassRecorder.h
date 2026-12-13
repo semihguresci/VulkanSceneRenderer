@@ -1,16 +1,13 @@
 #pragma once
 
+#include "Container/renderer/core/RenderOverlay.h"
 #include "Container/common/CommonVulkan.h"
-
-namespace container::ui {
-class GuiManager;
-} // namespace container::ui
 
 namespace container::renderer {
 
 struct DeferredRasterGuiPassRecordInputs {
   VkCommandBuffer commandBuffer{VK_NULL_HANDLE};
-  container::ui::GuiManager *guiManager{nullptr};
+  RenderOverlay *overlay{nullptr};
 };
 
 [[nodiscard]] bool

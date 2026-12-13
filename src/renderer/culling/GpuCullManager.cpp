@@ -1,6 +1,6 @@
 #include "Container/renderer/culling/GpuCullManager.h"
 #include "Container/renderer/culling/GpuCullDrawUploadPlanner.h"
-#include "Container/renderer/scene/SceneController.h"
+#include "Container/renderer/resources/SceneBufferUpload.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/FileLoader.h"
 #include "Container/utility/PipelineManager.h"
@@ -481,7 +481,7 @@ void GpuCullManager::uploadDrawCommands(uint32_t imageIndex,
     gpuCmds[i].firstInstance = commands[i].objectIndex;
   }
 
-  SceneController::writeToBuffer(allocationManager_,
+  scene_buffer::writeToBuffer(allocationManager_,
                                  inputDrawBuffers_[imageIndex],
                                  gpuCmds.data(),
                                  sizeof(GpuDrawIndexedIndirectCommand) * count);

@@ -14,15 +14,6 @@ target_compile_features(VulkanSceneRenderer_bim_analysis INTERFACE cxx_std_23)
 target_include_directories(VulkanSceneRenderer_bim_analysis INTERFACE "${CMAKE_SOURCE_DIR}/include")
 target_link_libraries(VulkanSceneRenderer_bim_analysis INTERFACE Dep_Math Threads::Threads)
 
-add_library(VulkanSceneRenderer_launch OBJECT launch/LaunchRequest.cpp)
-target_compile_features(VulkanSceneRenderer_launch PUBLIC cxx_std_23)
-target_include_directories(VulkanSceneRenderer_launch PUBLIC "${CMAKE_SOURCE_DIR}/include")
-target_link_libraries(VulkanSceneRenderer_launch PRIVATE nlohmann_json::nlohmann_json)
-set_target_properties(VulkanSceneRenderer_launch PROPERTIES POSITION_INDEPENDENT_CODE ON)
-add_executable(RendererLaunchOptions "${CMAKE_SOURCE_DIR}/tools/renderer_launch_options.cpp")
-target_link_libraries(RendererLaunchOptions PRIVATE VulkanSceneRenderer_launch)
-set_target_properties(RendererLaunchOptions PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-
 add_library(VulkanSceneRenderer_fingerprint
     utility/ContentFingerprint.cpp utility/DerivedAssetCache.cpp
     utility/PersistentPipelineCache.cpp)
@@ -30,27 +21,39 @@ target_compile_features(VulkanSceneRenderer_fingerprint PUBLIC cxx_std_23)
 target_include_directories(VulkanSceneRenderer_fingerprint PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>")
 
-add_library(VulkanSceneRenderer_review_project
-    utility/BimConstructionSchedule.cpp
-    utility/InspectionCharacteristics.cpp
-    utility/ReviewProject.cpp
-    utility/ReviewObjectSession.cpp
-    utility/ReviewProjectLocalInspection.cpp
-    utility/ReviewProjectRecovery.cpp)
-target_compile_features(VulkanSceneRenderer_review_project PUBLIC cxx_std_23)
-target_link_libraries(VulkanSceneRenderer_review_project PUBLIC VulkanSceneRenderer_fingerprint
-    PRIVATE nlohmann_json::nlohmann_json $<BUILD_INTERFACE:Dep_Math>)
+if(NOT CONTAINER_RUNTIME_ONLY)
+    add_library(VulkanSceneRenderer_launch OBJECT launch/LaunchRequest.cpp)
+    target_compile_features(VulkanSceneRenderer_launch PUBLIC cxx_std_23)
+    target_include_directories(VulkanSceneRenderer_launch PUBLIC "${CMAKE_SOURCE_DIR}/include")
+    target_link_libraries(VulkanSceneRenderer_launch PRIVATE nlohmann_json::nlohmann_json)
+    set_target_properties(VulkanSceneRenderer_launch PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    add_executable(RendererLaunchOptions "${CMAKE_SOURCE_DIR}/tools/renderer_launch_options.cpp")
+    target_link_libraries(RendererLaunchOptions PRIVATE VulkanSceneRenderer_launch)
+    set_target_properties(RendererLaunchOptions PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
-add_executable(ReviewProjectValidator "${CMAKE_SOURCE_DIR}/tools/review_project_validator.cpp")
-target_link_libraries(ReviewProjectValidator PRIVATE VulkanSceneRenderer_review_project nlohmann_json::nlohmann_json)
-set_target_properties(ReviewProjectValidator PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-install(TARGETS ReviewProjectValidator RUNTIME DESTINATION bin COMPONENT ProjectTools EXCLUDE_FROM_ALL)
+    add_library(VulkanSceneRenderer_review_project
+        utility/BimConstructionSchedule.cpp
+        utility/InspectionCharacteristics.cpp
+        utility/ReviewProject.cpp
+        utility/ReviewObjectSession.cpp
+        utility/ReviewProjectLocalInspection.cpp
+        utility/ReviewProjectRecovery.cpp)
+    target_compile_features(VulkanSceneRenderer_review_project PUBLIC cxx_std_23)
+    target_link_libraries(VulkanSceneRenderer_review_project PUBLIC VulkanSceneRenderer_fingerprint
+        PRIVATE nlohmann_json::nlohmann_json $<BUILD_INTERFACE:Dep_Math>)
+
+    add_executable(ReviewProjectValidator "${CMAKE_SOURCE_DIR}/tools/review_project_validator.cpp")
+    target_link_libraries(ReviewProjectValidator PRIVATE VulkanSceneRenderer_review_project nlohmann_json::nlohmann_json)
+    set_target_properties(ReviewProjectValidator PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    install(TARGETS ReviewProjectValidator RUNTIME DESTINATION bin COMPONENT ProjectTools EXCLUDE_FROM_ALL)
+endif()
 
 if(CONTAINER_CPU_ONLY)
     add_subdirectory(robotics)
     return()
 endif()
 
+if(NOT CONTAINER_RUNTIME_ONLY)
 add_library(VulkanSceneRenderer_Core
     ContainerCore.cpp
     app/Application.cpp
@@ -58,6 +61,7 @@ add_library(VulkanSceneRenderer_Core
 )
 if(WIN32)
     target_link_libraries(VulkanSceneRenderer_Core PRIVATE dwmapi)
+endif()
 endif()
 
 add_library(VulkanSceneRenderer_render_setup renderer/scene/RenderSetup.cpp)
@@ -73,6 +77,7 @@ target_compile_features(VulkanSceneRenderer_ifc_federation PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_ifc_federation PUBLIC VulkanSceneRenderer_fingerprint
     PRIVATE Dep_Math Dep_VulkanCore nlohmann_json::nlohmann_json)
 
+if(NOT CONTAINER_RUNTIME_ONLY)
 add_library(VulkanSceneRenderer_photo_registration_document utility/PhotoRegistrationDocument.cpp)
 target_compile_features(VulkanSceneRenderer_photo_registration_document PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_photo_registration_document
@@ -117,8 +122,9 @@ add_executable(ASLHandKinematicsProcessor asl/HandKinematicsProcessor.cpp)
 set_target_properties(ASLHandKinematicsProcessor PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 target_link_libraries(ASLHandKinematicsProcessor PRIVATE VulkanSceneRenderer_asl_pose)
 container_stage_runtime_dlls(ASLHandKinematicsProcessor)
+endif()
 
-add_library(VulkanSceneRenderer_bim_ui_support
+add_library(VulkanSceneRenderer_bim_geometry
     renderer/bim/BimMeasurementSnapping.cpp
     renderer/bim/BimModelCompare.cpp
     renderer/bim/BimSpatialHierarchy.cpp
@@ -136,11 +142,11 @@ add_library(VulkanSceneRenderer_bim_ui_support
     renderer/bim/ViewportMeasurementUnits.cpp
     utility/SolarPosition.cpp
 )
-target_compile_features(VulkanSceneRenderer_bim_ui_support PUBLIC cxx_std_23)
-target_include_directories(VulkanSceneRenderer_bim_ui_support PUBLIC
+target_compile_features(VulkanSceneRenderer_bim_geometry PUBLIC cxx_std_23)
+target_include_directories(VulkanSceneRenderer_bim_geometry PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
 )
-target_link_libraries(VulkanSceneRenderer_bim_ui_support PUBLIC
+target_link_libraries(VulkanSceneRenderer_bim_geometry PUBLIC
     Dep_Math
     PRIVATE earcut_hpp::earcut_hpp Vulkan::Headers
 )
@@ -155,13 +161,184 @@ target_compile_features(VulkanSceneRenderer_light_edit_support PUBLIC cxx_std_23
 target_include_directories(VulkanSceneRenderer_light_edit_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 target_link_libraries(VulkanSceneRenderer_light_edit_support PUBLIC Dep_Math Dep_VulkanCore)
 
-# Renderer subsystem
-add_library(VulkanSceneRenderer_renderer
-    asl/PoseReplayScene.cpp
+# Production graph, techniques, scene extraction, resource owners and capture.
+# This target is independent of windowing, input, editor and application code.
+add_library(VulkanSceneRenderer_runtime
+    renderer/core/FrameSubmission.cpp
     renderer/core/RenderPassManager.cpp
     renderer/core/CommandBufferScopeRecorder.cpp
     renderer/core/FrameRecorder.cpp
     renderer/core/RendererMsaa.cpp
+    renderer/scene/SceneLightExport.cpp
+    renderer/scene/GltfDeformationPass.cpp
+    renderer/scene/AssemblyPartsList.cpp
+    renderer/scene/GpuHierarchyPass.cpp
+    renderer/raytracing/RayInstanceTransformPass.cpp
+    renderer/scene/PbrAuxiliaryPass.cpp
+    renderer/scene/GltfDeformationScene.cpp
+    renderer/core/RendererTelemetry.cpp
+    renderer/core/RenderGraph.cpp
+    renderer/core/RenderPassGpuProfiler.cpp
+    renderer/core/RenderPassScopeRecorder.cpp
+    renderer/core/RenderTechnique.cpp
+    renderer/core/SceneDataCapture.cpp
+    renderer/resources/FrameResourceManager.cpp
+    renderer/resources/FrameResourceRegistry.cpp
+    renderer/pipeline/GraphicsPipelineBuilder.cpp
+    renderer/pipeline/RuntimeShaderCompiler.cpp
+    renderer/pipeline/PipelineRegistry.cpp
+    renderer/lighting/EnvironmentManager.cpp
+    renderer/lighting/AtmosphereLut.cpp
+    renderer/lighting/LightGizmoIconAtlas.cpp
+    renderer/lighting/DdgiProbeVolume.cpp
+    renderer/lighting/DdgiSettings.cpp
+    renderer/lighting/DdgiVolumeFit.cpp
+    renderer/lighting/DdgiSceneBounds.cpp
+    renderer/lighting/DdgiSceneChanges.cpp
+    renderer/lighting/DdgiVolumePlacement.cpp
+    renderer/lighting/DdgiBimRoomPlan.cpp
+    renderer/lighting/DdgiVolumeScroll.cpp
+    renderer/lighting/DdgiVolumeSet.cpp
+    renderer/lighting/DdgiPriorityScheduler.cpp
+    renderer/lighting/DdgiPreset.cpp
+    renderer/lighting/DdgiManager.cpp
+    renderer/debug/DdgiDebugRenderer.cpp
+    renderer/lighting/LtcLutData.cpp
+    renderer/lighting/LtcLutResources.cpp
+    renderer/lighting/LightingManager.cpp
+    renderer/effects/BloomManager.cpp
+    renderer/effects/ExposureManager.cpp
+    renderer/effects/ScreenReflectionPass.cpp
+    renderer/effects/GaussianSplatPass.cpp
+    renderer/effects/NeuralCaptureExclusion.cpp
+    renderer/effects/RadianceFieldPass.cpp
+    renderer/effects/SceneRefraction.cpp
+    renderer/effects/VolumetricFogPass.cpp
+    renderer/effects/OitManager.cpp
+    renderer/effects/OpenVdbVolumeRenderer.cpp
+    renderer/temporal/TemporalManager.cpp
+    renderer/raytracing/RayScene.cpp
+    renderer/raytracing/RaySceneExtraction.cpp
+    renderer/raytracing/RaySceneAcceleration.cpp
+    renderer/raytracing/RayShadowManager.cpp
+    renderer/pathtracing/ReferencePathTracePass.cpp
+    renderer/pathtracing/NativeReferenceRayPipeline.cpp
+    renderer/pathtracing/ReferencePathTracingTechnique.cpp
+    renderer/culling/GpuCullManager.cpp
+    renderer/debug/DebugOverlayRenderer.cpp
+    renderer/scene/SceneDiagnosticCubeRecorder.cpp
+    renderer/scene/ScenePrimitives.cpp
+    renderer/scene/SceneViewport.cpp
+    renderer/scene/SceneOpaqueDrawPlanner.cpp
+    renderer/scene/SceneOpaqueDrawRecorder.cpp
+    renderer/scene/SceneRasterPassPlanner.cpp
+    renderer/scene/SceneRasterPassRecorder.cpp
+    renderer/scene/SceneTransparentDrawPlanner.cpp
+    renderer/scene/SceneTransparentDrawRecorder.cpp
+    renderer/picking/TransparentPickDepthCopyRecorder.cpp
+    renderer/picking/TransparentPickPassRecorder.cpp
+    renderer/picking/TransparentPickRasterPassRecorder.cpp
+    renderer/deferred/DeferredDirectionalLightingRecorder.cpp
+    renderer/deferred/DeferredLightGizmoPlanner.cpp
+    renderer/deferred/DeferredLightGizmoRecorder.cpp
+    renderer/deferred/DeferredLightingDescriptorPlanner.cpp
+    renderer/deferred/DeferredLightingPassPlanner.cpp
+    renderer/deferred/DeferredPointLightingDrawPlanner.cpp
+    renderer/deferred/DeferredPointLightingRecorder.cpp
+    renderer/deferred/DeferredRasterDebugOverlayPlanner.cpp
+    renderer/deferred/DeferredRasterDebugOverlayRecorder.cpp
+    renderer/deferred/DeferredRasterBimSurfacePassRecorder.cpp
+    renderer/deferred/DeferredRasterDepthReadOnlyTransitionRecorder.cpp
+    renderer/deferred/DeferredRasterFrameGraphContext.cpp
+    renderer/deferred/DeferredRasterFrameState.cpp
+    renderer/deferred/DeferredRasterFrustumCullPassPlanner.cpp
+    renderer/deferred/DeferredRasterFrustumCullPassRecorder.cpp
+    renderer/deferred/DeferredRasterGuiPassRecorder.cpp
+    renderer/deferred/DeferredRasterHiZDepthTransitionRecorder.cpp
+    renderer/deferred/DeferredRasterHiZPassPlanner.cpp
+    renderer/deferred/DeferredRasterImageBarrier.cpp
+    renderer/deferred/DeferredRasterLighting.cpp
+    renderer/deferred/DeferredRasterLightingPassRecorder.cpp
+    renderer/deferred/DeferredRasterPostProcess.cpp
+    renderer/deferred/DeferredRasterSceneColorReadBarrierRecorder.cpp
+    renderer/deferred/DeferredRasterScenePassRecorder.cpp
+    renderer/deferred/DeferredRasterTechnique.cpp
+    renderer/deferred/DeferredRasterTileCullPlanner.cpp
+    renderer/deferred/DeferredRasterTileCullRecorder.cpp
+    renderer/deferred/DeferredRasterTransformGizmo.cpp
+    renderer/deferred/DeferredTransparentOitFramePassRecorder.cpp
+    renderer/deferred/DeferredTransparentOitRecorder.cpp
+    renderer/forward/ForwardRasterLightingPassRecorder.cpp
+    renderer/forward/ForwardRasterTechnique.cpp
+    renderer/bim/BimCoordinationOverlay.cpp
+    renderer/bim/BimDrawFilterState.cpp
+    renderer/bim/BimDrawingExport.cpp
+    renderer/bim/BimDrawCompactionPlanner.cpp
+    renderer/bim/BimFrameDrawRoutingPlanner.cpp
+    renderer/bim/BimFrameGpuVisibilityRecorder.cpp
+    renderer/bim/BimGeoreferenceTransform.cpp
+    renderer/bim/BimLightingOverlayPlanner.cpp
+    renderer/bim/BimLightingOverlayRecorder.cpp
+    renderer/bim/BimInspectionCache.cpp
+    renderer/bim/BimStatisticsCache.cpp
+    renderer/bim/BimObjectTransforms.cpp
+    renderer/bim/BimManager.cpp
+    renderer/bim/BimDerivedCache.cpp
+    renderer/bim/BimHardClash.cpp
+    renderer/bim/BimRevisionSnapshot.cpp
+    renderer/bim/BimClearance.cpp
+    renderer/bim/BimClearanceTriangle.cpp
+    renderer/bim/MeasurementRegionVolume.cpp
+    renderer/bim/BimDdgiRooms.cpp
+    renderer/bim/BimMetadataCatalog.cpp
+    renderer/bim/BimMetadataIndex.cpp
+    renderer/bim/BimPrimitivePassPlanner.cpp
+    renderer/bim/BimPrimitivePassRecorder.cpp
+    renderer/bim/BimRelationshipGraph.cpp
+    renderer/bim/BimScheduleExtractor.cpp
+    renderer/bim/BimSectionCapBuilder.cpp
+    renderer/bim/BimSectionClipCapPassPlanner.cpp
+    renderer/bim/BimSectionClipCapPassRecorder.cpp
+    renderer/bim/BimSurfaceDrawRoutingPlanner.cpp
+    renderer/bim/BimSurfacePassPlanner.cpp
+    renderer/bim/BimSurfacePassRecorder.cpp
+    renderer/bim/BimSurfaceRasterPassRecorder.cpp
+    renderer/shadow/ShadowCascadeDrawPlanner.cpp
+    renderer/shadow/ShadowCascadeDepthPlanner.cpp
+    renderer/shadow/ShadowCascadeFramePassRecorder.cpp
+    renderer/shadow/ShadowCascadeGpuCullPlanner.cpp
+    renderer/shadow/ShadowCascadePreparationPlanner.cpp
+    renderer/shadow/ShadowCascadeSecondaryCommandBufferRecorder.cpp
+    renderer/shadow/ShadowCullPassPlanner.cpp
+    renderer/shadow/ShadowCullPassRecorder.cpp
+    renderer/shadow/ShadowPassDrawPlanner.cpp
+    renderer/shadow/ShadowPassRasterPlanner.cpp
+    renderer/shadow/ShadowPassRasterRecorder.cpp
+    renderer/shadow/ShadowPassScopePlanner.cpp
+    renderer/shadow/ShadowSecondaryCommandBufferPlanner.cpp
+    renderer/shadow/ShadowPassRecorder.cpp
+    renderer/shadow/ShadowCullManager.cpp
+    renderer/shadow/ShadowManager.cpp
+)
+target_compile_features(VulkanSceneRenderer_runtime PUBLIC cxx_std_23)
+target_include_directories(VulkanSceneRenderer_runtime PUBLIC "${CMAKE_SOURCE_DIR}/include")
+target_link_libraries(VulkanSceneRenderer_runtime PUBLIC
+    VulkanSceneRenderer_render_setup VulkanSceneRenderer_light_edit_support
+    VulkanSceneRenderer_log VulkanSceneRenderer_vulkan_context VulkanSceneRenderer_gpu_resource
+    VulkanSceneRenderer_scene VulkanSceneRenderer_ecs Dep_VulkanCore Dep_Math Dep_SceneIO
+    PRIVATE VulkanSceneRenderer_bim_geometry VulkanSceneRenderer_bim_analysis
+    VulkanSceneRenderer_robotics_scene VulkanSceneRenderer_robotics_sensors
+    VulkanSceneRenderer_ifc_federation VulkanSceneRenderer_stb manifold::manifold)
+
+if(NOT CONTAINER_RUNTIME_ONLY)
+add_library(VulkanSceneRenderer_bim_ui_support ALIAS VulkanSceneRenderer_bim_geometry)
+add_library(VulkanSceneRenderer_presentation
+    renderer/platform/WindowInputBridge.cpp renderer/platform/FramePresentation.cpp)
+target_link_libraries(VulkanSceneRenderer_presentation PUBLIC VulkanSceneRenderer_window VulkanSceneRenderer_vulkan_context)
+
+# Existing application-facing target composes the desktop adapters.
+add_library(VulkanSceneRenderer_renderer
+    asl/PoseReplayScene.cpp
     renderer/core/RendererFrontend.cpp
     renderer/core/RendererFrontendReviewProject.cpp
     renderer/core/RendererFrontendReviewSceneObjects.cpp
@@ -218,184 +395,18 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontendRenderSetup.cpp
     renderer/core/RendererFrontendDeformation.cpp
     renderer/core/RendererFrontendDeformationTelemetry.cpp
-    renderer/scene/SceneLightExport.cpp
-    renderer/scene/GltfDeformationPass.cpp
-    renderer/scene/AssemblyPartsList.cpp
-    renderer/scene/GpuHierarchyPass.cpp
-    renderer/raytracing/RayInstanceTransformPass.cpp
-    renderer/scene/PbrAuxiliaryPass.cpp
-    renderer/scene/GltfDeformationScene.cpp
-    renderer/core/RendererTelemetry.cpp
-    renderer/core/RenderGraph.cpp
-    renderer/core/RenderPassGpuProfiler.cpp
     renderer/core/RendererGpuMeasurementService.cpp
     renderer/core/RendererMcpMeasurement.cpp
-    renderer/core/RenderPassScopeRecorder.cpp
-    renderer/core/RenderTechnique.cpp
-    renderer/core/SceneDataCapture.cpp
     renderer/core/SensorCameraDataset.cpp
     renderer/core/BopSilhouette.cpp
     renderer/core/BopModelGeometry.cpp
     renderer/core/RendererFrontendSceneData.cpp
-
-    renderer/resources/FrameResourceManager.cpp
-    renderer/resources/FrameResourceRegistry.cpp
-
-    renderer/platform/WindowInputBridge.cpp
-
-    renderer/pipeline/GraphicsPipelineBuilder.cpp
-    renderer/pipeline/RuntimeShaderCompiler.cpp
-    renderer/pipeline/PipelineRegistry.cpp
-
-    renderer/lighting/EnvironmentManager.cpp
-    renderer/lighting/AtmosphereLut.cpp
-    renderer/lighting/LightGizmoIconAtlas.cpp
-    renderer/lighting/DdgiProbeVolume.cpp
-    renderer/lighting/DdgiSettings.cpp
-    renderer/lighting/DdgiVolumeFit.cpp
-    renderer/lighting/DdgiSceneBounds.cpp
-    renderer/lighting/DdgiSceneChanges.cpp
-    renderer/lighting/DdgiVolumePlacement.cpp
-    renderer/lighting/DdgiBimRoomPlan.cpp
-    renderer/lighting/DdgiVolumeScroll.cpp
-    renderer/lighting/DdgiVolumeSet.cpp
-    renderer/lighting/DdgiPriorityScheduler.cpp
-    renderer/lighting/DdgiPreset.cpp
-    renderer/lighting/DdgiManager.cpp
-    renderer/debug/DdgiDebugRenderer.cpp
-    renderer/lighting/LtcLutData.cpp
-    renderer/lighting/LtcLutResources.cpp
-    renderer/lighting/LightingManager.cpp
-
-    renderer/effects/BloomManager.cpp
-    renderer/effects/ExposureManager.cpp
-    renderer/effects/ScreenReflectionPass.cpp
-    renderer/effects/GaussianSplatPass.cpp
-    renderer/effects/NeuralCaptureExclusion.cpp
-    renderer/effects/RadianceFieldPass.cpp
-    renderer/effects/SceneRefraction.cpp
-    renderer/effects/VolumetricFogPass.cpp
-    renderer/effects/OitManager.cpp
-    renderer/effects/OpenVdbVolumeRenderer.cpp
-    renderer/temporal/TemporalManager.cpp
-
-    renderer/raytracing/RayScene.cpp
-    renderer/raytracing/RaySceneExtraction.cpp
-    renderer/raytracing/RaySceneAcceleration.cpp
-    renderer/raytracing/RayShadowManager.cpp
-    renderer/pathtracing/ReferencePathTracePass.cpp
-    renderer/pathtracing/NativeReferenceRayPipeline.cpp
-    renderer/pathtracing/ReferencePathTracingTechnique.cpp
-
-    renderer/culling/GpuCullManager.cpp
-
-    renderer/debug/DebugOverlayRenderer.cpp
     renderer/debug/DebugUiPresenter.cpp
     app/GfxCapture.cpp
-
     renderer/scene/CameraController.cpp
     renderer/scene/SceneController.cpp
-    renderer/scene/SceneDiagnosticCubeRecorder.cpp
-    renderer/scene/ScenePrimitives.cpp
-    renderer/scene/SceneViewport.cpp
-    renderer/scene/SceneOpaqueDrawPlanner.cpp
-    renderer/scene/SceneOpaqueDrawRecorder.cpp
-    renderer/scene/SceneRasterPassPlanner.cpp
-    renderer/scene/SceneRasterPassRecorder.cpp
-    renderer/scene/SceneTransparentDrawPlanner.cpp
-    renderer/scene/SceneTransparentDrawRecorder.cpp
-
     renderer/picking/RenderSurfaceInteractionController.cpp
-    renderer/picking/TransparentPickDepthCopyRecorder.cpp
-    renderer/picking/TransparentPickPassRecorder.cpp
-    renderer/picking/TransparentPickRasterPassRecorder.cpp
-
-    renderer/deferred/DeferredDirectionalLightingRecorder.cpp
-    renderer/deferred/DeferredLightGizmoPlanner.cpp
-    renderer/deferred/DeferredLightGizmoRecorder.cpp
-    renderer/deferred/DeferredLightingDescriptorPlanner.cpp
-    renderer/deferred/DeferredLightingPassPlanner.cpp
-    renderer/deferred/DeferredPointLightingDrawPlanner.cpp
-    renderer/deferred/DeferredPointLightingRecorder.cpp
-    renderer/deferred/DeferredRasterDebugOverlayPlanner.cpp
-    renderer/deferred/DeferredRasterDebugOverlayRecorder.cpp
-    renderer/deferred/DeferredRasterBimSurfacePassRecorder.cpp
-    renderer/deferred/DeferredRasterDepthReadOnlyTransitionRecorder.cpp
-    renderer/deferred/DeferredRasterFrameGraphContext.cpp
-    renderer/deferred/DeferredRasterFrameState.cpp
-    renderer/deferred/DeferredRasterFrustumCullPassPlanner.cpp
-    renderer/deferred/DeferredRasterFrustumCullPassRecorder.cpp
-    renderer/deferred/DeferredRasterGuiPassRecorder.cpp
-    renderer/deferred/DeferredRasterHiZDepthTransitionRecorder.cpp
-    renderer/deferred/DeferredRasterHiZPassPlanner.cpp
-    renderer/deferred/DeferredRasterImageBarrier.cpp
-    renderer/deferred/DeferredRasterLighting.cpp
-    renderer/deferred/DeferredRasterLightingPassRecorder.cpp
-    renderer/deferred/DeferredRasterPostProcess.cpp
-    renderer/deferred/DeferredRasterSceneColorReadBarrierRecorder.cpp
-    renderer/deferred/DeferredRasterScenePassRecorder.cpp
-    renderer/deferred/DeferredRasterTechnique.cpp
-    renderer/deferred/DeferredRasterTileCullPlanner.cpp
-    renderer/deferred/DeferredRasterTileCullRecorder.cpp
-    renderer/deferred/DeferredRasterTransformGizmo.cpp
-    renderer/deferred/DeferredTransparentOitFramePassRecorder.cpp
-    renderer/deferred/DeferredTransparentOitRecorder.cpp
-
-    renderer/forward/ForwardRasterLightingPassRecorder.cpp
-    renderer/forward/ForwardRasterTechnique.cpp
-
-    renderer/bim/BimCoordinationOverlay.cpp
-    renderer/bim/BimDrawFilterState.cpp
-    renderer/bim/BimDrawingExport.cpp
-    renderer/bim/BimDrawCompactionPlanner.cpp
-    renderer/bim/BimFrameDrawRoutingPlanner.cpp
-    renderer/bim/BimFrameGpuVisibilityRecorder.cpp
-    renderer/bim/BimGeoreferenceTransform.cpp
-    renderer/bim/BimLightingOverlayPlanner.cpp
-    renderer/bim/BimLightingOverlayRecorder.cpp
-    renderer/bim/BimInspectionCache.cpp
-    renderer/bim/BimStatisticsCache.cpp
-    renderer/bim/BimObjectTransforms.cpp
-    renderer/bim/BimManager.cpp
-    renderer/bim/BimDerivedCache.cpp
-    renderer/bim/BimHardClash.cpp
-    renderer/bim/BimRevisionSnapshot.cpp
-    renderer/bim/BimClearance.cpp
-    renderer/bim/BimClearanceTriangle.cpp
-    renderer/bim/MeasurementRegionVolume.cpp
-    renderer/bim/BimDdgiRooms.cpp
-    renderer/bim/BimMetadataCatalog.cpp
-    renderer/bim/BimMetadataIndex.cpp
-    renderer/bim/BimPrimitivePassPlanner.cpp
-    renderer/bim/BimPrimitivePassRecorder.cpp
-    renderer/bim/BimRelationshipGraph.cpp
-    renderer/bim/BimScheduleExtractor.cpp
-    renderer/bim/BimSectionCapBuilder.cpp
-    renderer/bim/BimSectionClipCapPassPlanner.cpp
-    renderer/bim/BimSectionClipCapPassRecorder.cpp
-    renderer/bim/BimSurfaceDrawRoutingPlanner.cpp
-    renderer/bim/BimSurfacePassPlanner.cpp
-    renderer/bim/BimSurfacePassRecorder.cpp
-    renderer/bim/BimSurfaceRasterPassRecorder.cpp
-
-    renderer/shadow/ShadowCascadeDrawPlanner.cpp
-    renderer/shadow/ShadowCascadeDepthPlanner.cpp
-    renderer/shadow/ShadowCascadeFramePassRecorder.cpp
-    renderer/shadow/ShadowCascadeGpuCullPlanner.cpp
-    renderer/shadow/ShadowCascadePreparationPlanner.cpp
-    renderer/shadow/ShadowCascadeSecondaryCommandBufferRecorder.cpp
-    renderer/shadow/ShadowCullPassPlanner.cpp
-    renderer/shadow/ShadowCullPassRecorder.cpp
-    renderer/shadow/ShadowPassDrawPlanner.cpp
-    renderer/shadow/ShadowPassRasterPlanner.cpp
-    renderer/shadow/ShadowPassRasterRecorder.cpp
-    renderer/shadow/ShadowPassScopePlanner.cpp
-    renderer/shadow/ShadowSecondaryCommandBufferPlanner.cpp
-    renderer/shadow/ShadowPassRecorder.cpp
-    renderer/shadow/ShadowCullManager.cpp
-    renderer/shadow/ShadowManager.cpp
 )
-
 target_compile_features(VulkanSceneRenderer_renderer PUBLIC cxx_std_23)
 find_package(Git QUIET)
 include(GitRevision)
@@ -427,26 +438,13 @@ target_include_directories(VulkanSceneRenderer_renderer PUBLIC
 container_prefer_imgui_headers(VulkanSceneRenderer_renderer)
 
 target_link_libraries(VulkanSceneRenderer_renderer PUBLIC
-    VulkanSceneRenderer_render_setup
-    VulkanSceneRenderer_light_edit_support
-    VulkanSceneRenderer_asl_pose
-    Dep_VulkanCore
-    Dep_Math
-    Dep_SceneIO
-    VulkanSceneRenderer_log
-    VulkanSceneRenderer_vulkan_context
-    VulkanSceneRenderer_gpu_resource
-    VulkanSceneRenderer_window
-    VulkanSceneRenderer_scene
-    VulkanSceneRenderer_ui
-    VulkanSceneRenderer_bim_ui_support
-    VulkanSceneRenderer_ecs
-)
-target_link_libraries(VulkanSceneRenderer_renderer PRIVATE manifold::manifold
-    VulkanSceneRenderer_bim_analysis
+    VulkanSceneRenderer_runtime VulkanSceneRenderer_presentation
+    VulkanSceneRenderer_asl_pose VulkanSceneRenderer_ui VulkanSceneRenderer_bim_geometry
+    PRIVATE manifold::manifold VulkanSceneRenderer_bim_analysis
     VulkanSceneRenderer_review_project VulkanSceneRenderer_bim_ids VulkanSceneRenderer_ifc_federation
     VulkanSceneRenderer_photo_registration_document
     VulkanSceneRenderer_terrain_io VulkanSceneRenderer_site_map VulkanSceneRenderer_survey)
+endif()
 
 # Add subdirectories
 # CPU image decoding has no scene/UI dependency. Geometry image-source
@@ -463,10 +461,13 @@ target_link_libraries(VulkanSceneRenderer_texture_codecs PUBLIC Dep_VulkanCore
 
 add_subdirectory(geometry)
 add_subdirectory(robotics)
+if(NOT CONTAINER_RUNTIME_ONLY)
 add_subdirectory(media)
 target_link_libraries(VulkanSceneRenderer_renderer PRIVATE
     VulkanSceneRenderer_robotics_scene VulkanSceneRenderer_robotics_sensors
     VulkanSceneRenderer_robotics_twin VulkanSceneRenderer_video VulkanSceneRenderer_stb)
+endif()
+
 add_subdirectory(utility)
 target_sources(VulkanSceneRenderer_scene PRIVATE renderer/lighting/LightLinkingGltf.cpp)
 add_subdirectory(ecs)
@@ -481,24 +482,28 @@ else()
     find_library(CONTAINER_TINYEXR_MINIZ_LIBRARY NAMES miniz REQUIRED)
     target_link_libraries(VulkanSceneRenderer_exr PRIVATE "${CONTAINER_TINYEXR_MINIZ_LIBRARY}")
 endif()
-target_link_libraries(VulkanSceneRenderer_renderer PRIVATE VulkanSceneRenderer_exr VulkanSceneRenderer_fsr VulkanSceneRenderer_dlss)
+target_link_libraries(VulkanSceneRenderer_runtime PRIVATE VulkanSceneRenderer_exr VulkanSceneRenderer_fsr VulkanSceneRenderer_dlss)
 if(CONTAINER_DLSS_RR_AVAILABLE)
-    target_sources(VulkanSceneRenderer_renderer PRIVATE renderer/pathtracing/ReferenceDlssPass.cpp)
+    target_sources(VulkanSceneRenderer_runtime PRIVATE renderer/pathtracing/ReferenceDlssPass.cpp)
     set_property(SOURCE renderer/pathtracing/ReferencePathTracePass.cpp renderer/pathtracing/ReferenceDlssPass.cpp
         APPEND PROPERTY COMPILE_DEFINITIONS CONTAINER_HAS_DLSS_RR=1)
 endif()
 if(CONTAINER_VK_OIDN_AVAILABLE)
-    target_link_libraries(VulkanSceneRenderer_renderer PRIVATE vk_oidn::vk_oidn)
-    target_compile_definitions(VulkanSceneRenderer_renderer PRIVATE CONTAINER_HAS_VK_OIDN=1)
+    target_link_libraries(VulkanSceneRenderer_runtime PRIVATE vk_oidn::vk_oidn)
+    target_compile_definitions(VulkanSceneRenderer_runtime PUBLIC CONTAINER_HAS_VK_OIDN=1)
 endif()
 if(CONTAINER_OPTIX_AVAILABLE)
-    target_sources(VulkanSceneRenderer_renderer PRIVATE renderer/pathtracing/ReferenceOptixDenoiser.cpp)
-    target_link_libraries(VulkanSceneRenderer_renderer PRIVATE advapi32 cfgmgr32)
+    target_sources(VulkanSceneRenderer_runtime PRIVATE renderer/pathtracing/ReferenceOptixDenoiser.cpp)
+    target_link_libraries(VulkanSceneRenderer_runtime PRIVATE advapi32 cfgmgr32)
     set_property(SOURCE renderer/pathtracing/ReferencePathTracePass.cpp APPEND PROPERTY
         COMPILE_DEFINITIONS CONTAINER_HAS_REFERENCE_OPTIX=1)
     set_property(SOURCE renderer/pathtracing/ReferenceOptixDenoiser.cpp APPEND PROPERTY
         INCLUDE_DIRECTORIES "${CONTAINER_OPTIX_INCLUDE_DIR}" "${CONTAINER_OPTIX_CUDA_INCLUDE_DIR}")
 endif()
+if(CONTAINER_RUNTIME_ONLY)
+    return()
+endif()
+
 if(ENABLE_RENDERER_MCP)
     target_sources(VulkanSceneRenderer_renderer PRIVATE
         renderer/core/RendererMcpServer.cpp

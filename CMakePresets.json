@@ -37,6 +37,16 @@
       }
     },
     {
+      "name": "runtime-release",
+      "inherits": "base",
+      "displayName": "Renderer runtime (Release)",
+      "description": "Vulkan scene rendering and offscreen capture without GLFW or Dear ImGui",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CONTAINER_RUNTIME_ONLY": "ON"
+      }
+    },
+    {
       "name": "windows-release",
       "inherits": "base",
       "displayName": "Windows Release",

@@ -117,9 +117,11 @@ class SelectedCatalogTests(unittest.TestCase):
             entries.append(dict(entry, sha256=digest(staged)))
         return entries
 
-    def merge(self, entries, error=None):
+    def merge(self, entries, error=None, *, runtime_only=False):
         (self.root / "part.json").write_bytes(json.dumps({"libraries": entries}).encode())
-        self.check('container_merge_selected_dependency_indices("third_party_licenses/index.json" "part.json")', error)
+        profile = 'set(CONTAINER_RUNTIME_ONLY ON)\n' if runtime_only else ''
+        self.check(profile + 'container_merge_selected_dependency_indices("third_party_licenses/index.json" "part.json")',
+                   error)
 
     def test_complete_reproducible_receipt(self):
         entries = self.fixture()
@@ -131,6 +133,29 @@ class SelectedCatalogTests(unittest.TestCase):
         })
         self.merge(entries)
         self.assertEqual(self.output.read_bytes(), first)
+
+    def test_runtime_profile_excludes_only_desktop_packages(self):
+        manifest = json.loads((CMAKE_DIR.parent / "vcpkg.json").read_bytes())
+        self.assertTrue({"desktop", "renderer", "vulkan-context"}.issubset(manifest["default-features"]))
+        desktop = {item if isinstance(item, str) else item["name"]
+                   for item in manifest["features"]["desktop"]["dependencies"]}
+        self.assertEqual(desktop, {"glfw3", "imgui"})
+        for dependencies in (manifest["dependencies"], manifest["features"]["renderer"]["dependencies"],
+                             manifest["features"]["vulkan-context"]["dependencies"]):
+            self.assertTrue(desktop.isdisjoint(item if isinstance(item, str) else item["name"]
+                                               for item in dependencies))
+
+        entries = self.fixture()
+        runtime = [row for row in entries if row["name"] not in desktop]
+        self.merge(runtime, runtime_only=True)
+        receipt = json.loads(self.output.read_bytes())
+        self.assertEqual(receipt["libraries"], runtime)
+        self.assertEqual(receipt["catalogSha256"], digest(self.catalog.read_bytes()))
+        self.merge(runtime, "incomplete")
+        self.merge(runtime[:-1], "incomplete", runtime_only=True)
+        for row in entries:
+            if row["name"] in desktop:
+                self.merge(runtime + [row], "Unexpected selected", runtime_only=True)
 
     def test_invalid_fragments(self):
         entries = self.fixture()

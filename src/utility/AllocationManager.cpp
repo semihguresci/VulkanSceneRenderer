@@ -366,7 +366,7 @@ void AllocationManager::initialize(VkInstance instance,
                                    VkPhysicalDevice physicalDevice,
                                    VkDevice device, VkQueue graphicsQueue,
                                    VkCommandPool commandPool,
-                                   const container::app::AppConfig& config) {
+                                   const container::renderer::AllocationOptions& config) {
   if (memoryManager_ || device_ || activeTextureBatchGroup_ || textureRetirementInProgress_ || activeUploadOperations_)
     throw std::logic_error("allocation manager must be cleaned up before initialization");
   instance_ = instance;

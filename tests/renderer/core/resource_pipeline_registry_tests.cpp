@@ -1,4 +1,5 @@
 #include "Container/renderer/core/FrameRecorder.h"
+#include "Container/renderer/core/FrameSubmission.h"
 #include "Container/renderer/core/RenderTechnique.h"
 #include "Container/renderer/core/RendererMsaa.h"
 #include "Container/renderer/deferred/DeferredRasterFrameGraphContext.h"
@@ -190,7 +191,111 @@ template <typename Handle> Handle fakeHandle(uintptr_t value) {
   return reinterpret_cast<Handle>(value);
 }
 
+// Inspect the exact synchronization2 packet while its pointers are live.
+struct SubmitProbe {
+  int calls{};
+  VkResult result{VK_SUCCESS};
+  bool performance{};
+  std::vector<VkSemaphoreSubmitInfo> waits, signals;
+
+  static VKAPI_ATTR VkResult VKAPI_CALL submit(VkQueue queue, uint32_t count,
+                                             const VkSubmitInfo2* packets, VkFence fence) {
+    auto& probe = *reinterpret_cast<SubmitProbe*>(queue);
+    ++probe.calls;
+    EXPECT_EQ(fence, fakeHandle<VkFence>(2));
+    if (count != 1 || !packets || packets->commandBufferInfoCount != 1 ||
+        !packets->pCommandBufferInfos)
+      return VK_ERROR_INITIALIZATION_FAILED;
+    const auto& packet = *packets;
+    EXPECT_EQ(packet.sType, VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
+    EXPECT_EQ(packet.pCommandBufferInfos->sType, VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
+    EXPECT_EQ(packet.pCommandBufferInfos->commandBuffer, fakeHandle<VkCommandBuffer>(1));
+    probe.performance = packet.pNext != nullptr;
+    if (probe.performance) {
+      const auto* performance = static_cast<const VkPerformanceQuerySubmitInfoKHR*>(packet.pNext);
+      EXPECT_EQ(performance->sType, VK_STRUCTURE_TYPE_PERFORMANCE_QUERY_SUBMIT_INFO_KHR);
+      EXPECT_EQ(performance->counterPassIndex, 0u);
+    }
+    probe.waits.clear();
+    probe.signals.clear();
+    for (uint32_t i = 0; i < packet.waitSemaphoreInfoCount; ++i)
+      probe.waits.push_back(packet.pWaitSemaphoreInfos[i]);
+    for (uint32_t i = 0; i < packet.signalSemaphoreInfoCount; ++i)
+      probe.signals.push_back(packet.pSignalSemaphoreInfos[i]);
+    return probe.result;
+  }
+
+  void run(const container::renderer::FrameSubmission& frame) {
+    frame.submit(reinterpret_cast<VkQueue>(this), fakeHandle<VkFence>(2), "Test frame", submit);
+  }
+};
+
 } // namespace
+
+TEST(FrameSubmission, OffscreenAndPresentedFramesRetainIndependentAsyncDependencies) {
+  SubmitProbe probe;
+  container::renderer::FrameSubmission frame{.commandBuffer = fakeHandle<VkCommandBuffer>(1)};
+  probe.run(frame);
+  EXPECT_TRUE(probe.waits.empty());
+  EXPECT_TRUE(probe.signals.empty());
+  EXPECT_FALSE(probe.performance);
+
+  // Async GI can publish the first signal before there is a previous result to wait on.
+  frame.asyncSignal = VkSemaphoreSubmitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+  frame.asyncSignal->semaphore = fakeHandle<VkSemaphore>(6);
+  frame.asyncSignal->value = 37;
+  frame.asyncSignal->stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+  probe.run(frame);
+  EXPECT_TRUE(probe.waits.empty());
+  ASSERT_EQ(probe.signals.size(), 1u);
+  EXPECT_EQ(probe.signals.front().value, 37u);
+
+  frame.presentation = container::renderer::FramePresentationSync{
+      fakeHandle<VkSemaphore>(3), fakeHandle<VkSemaphore>(4)};
+  frame.asyncWait = VkSemaphoreSubmitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+  frame.asyncWait->semaphore = fakeHandle<VkSemaphore>(5);
+  frame.asyncWait->value = 33;
+  frame.asyncWait->stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+  frame.performanceQueries = true;
+  probe.run(frame);
+  EXPECT_TRUE(probe.performance);
+  ASSERT_EQ(probe.waits.size(), 2u);
+  ASSERT_EQ(probe.signals.size(), 2u);
+  EXPECT_EQ(probe.waits[0].semaphore, frame.presentation->imageAvailable);
+  EXPECT_EQ(probe.waits[0].stageMask, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
+  EXPECT_EQ(probe.signals[0].semaphore, frame.presentation->renderFinished);
+  EXPECT_EQ(probe.signals[0].stageMask, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+  EXPECT_EQ(probe.waits[1].semaphore, frame.asyncWait->semaphore);
+  EXPECT_EQ(probe.waits[1].stageMask, frame.asyncWait->stageMask);
+  EXPECT_EQ(probe.waits[1].value, 33u);
+  EXPECT_EQ(probe.signals[1].semaphore, frame.asyncSignal->semaphore);
+  EXPECT_EQ(probe.signals[1].value, 37u);
+  EXPECT_EQ(probe.calls, 3);
+}
+
+TEST(FrameSubmission, InvalidHandlesNeverSubmitAndDriverFailureNamesTheOperation) {
+  SubmitProbe probe;
+  container::renderer::FrameSubmission frame;
+  EXPECT_THROW(probe.run(frame), std::invalid_argument);
+  frame.commandBuffer = fakeHandle<VkCommandBuffer>(1);
+  frame.presentation.emplace().imageAvailable = fakeHandle<VkSemaphore>(3);
+  EXPECT_THROW(probe.run(frame), std::invalid_argument);
+  frame.presentation.reset();
+  frame.asyncSignal.emplace();
+  EXPECT_THROW(probe.run(frame), std::invalid_argument);
+  EXPECT_EQ(probe.calls, 0);
+
+  frame.asyncSignal.reset();
+  probe.result = VK_ERROR_DEVICE_LOST;
+  try {
+    probe.run(frame);
+    FAIL() << "A rejected frame appeared to have been submitted";
+  } catch (const std::runtime_error& error) {
+    EXPECT_TRUE(contains(error.what(), "Test frame"));
+    EXPECT_TRUE(contains(error.what(), "VK_ERROR_DEVICE_LOST"));
+  }
+  EXPECT_EQ(probe.calls, 1);
+}
 
 TEST(FrameResourceRegistryTests, RegistersTechniqueScopedResources) {
   FrameResourceRegistry registry;
@@ -2358,14 +2463,19 @@ TEST(TechniqueRegistryGuardrails,
     const auto wait = frame.find(path.wait);
     const auto record = frame.find(path.record);
     const auto prepareFence = frame.find("= resetRetiredFrameFence();");
-    const auto submit = frame.find("vkQueueSubmit2(");
+    const auto submit = frame.find("submission.submit(");
     const auto assign = frame.find("frame_.imagesInFlight[imageIndex] =");
     ASSERT_NE(assign, std::string::npos);
     EXPECT_FALSE(contains(frame, "resetFence(frame_.currentFrame)"));
     EXPECT_LT(wait, record);
+    EXPECT_LT(frame.find("presentation.acquire("), record);
+    EXPECT_LT(record, frame.find("presentation.synchronization()"));
+    EXPECT_LT(frame.find("presentation.synchronization()"), prepareFence);
     EXPECT_LT(record, prepareFence);
     EXPECT_LT(prepareFence, submit);
     EXPECT_LT(submit, assign);
+    ASSERT_NE(frame.find("presentation.present("), std::string::npos);
+    EXPECT_LT(assign, frame.find("presentation.present("));
   }
 }
 
@@ -2382,7 +2492,7 @@ TEST(TechniqueRegistryGuardrails,
   EXPECT_LT(ownerWait, ownerComplete);
   EXPECT_LT(ownerComplete, firstCollect);
 
-  const auto submit = frame.find("vkQueueSubmit2(");
+  const auto submit = frame.find("submission.submit(");
   const auto submitted = frame.find("renderPassGpuProfiler->onSubmitted(");
   const auto screenshot = frame.find("if (screenshotThisFrame)", submit);
   const auto screenshotWait = frame.find("vkWaitForFences(", screenshot);
