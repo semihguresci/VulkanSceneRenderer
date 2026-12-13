@@ -31,6 +31,8 @@ class ProductArtifactsTests(unittest.TestCase):
         self.exe.write_bytes(b"test renderer")
         self.revision.write_text(REVISION, encoding="utf-8")
         self.metadata = {"schema": "container.windows-renderer-build-identity", "version": 1,
+                         "catalogSha256": hashlib.sha256((Path(__file__).resolve().parents[2] /
+                             "cmake/selected-dependency-catalog.json").read_bytes()).hexdigest(),
                          "configuration": "Release", "revision": REVISION,
                          "sha256": hashlib.sha256(self.exe.read_bytes()).hexdigest()}
         self.identity.write_text(json.dumps(self.metadata), encoding="utf-8")
@@ -94,7 +96,7 @@ class ProductArtifactsTests(unittest.TestCase):
                     verify(self.build, "Release")
 
     def test_build_identity_binds_renderer_to_source_and_config(self):
-        for field in ("configuration", "revision", "sha256"):
+        for field in ("configuration", "revision", "sha256", "catalogSha256"):
             with self.subTest(field=field):
                 self.identity.write_text(json.dumps({**self.metadata, field: "stale"}), encoding="utf-8")
                 with self.assertRaisesRegex(RuntimeError, f"{field} mismatch"):

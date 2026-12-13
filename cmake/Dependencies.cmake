@@ -104,21 +104,7 @@ if(ENABLE_VULKAN_VALIDATION_LAYERS)
   endif()
 endif()
 
-# ── Find all required packages ───────────────────────────────────────────────
-set(REQUIRED_PACKAGES
-    MaterialX
-    manifold
-    fmt
-    glfw3
-    imgui
-    EnTT
-    nlohmann_json
-    spdlog
-)
-
-foreach(pkg IN LISTS REQUIRED_PACKAGES)
-    find_package(${pkg} CONFIG REQUIRED)
-endforeach()
+find_package(manifold CONFIG REQUIRED)
 
 # The vcpkg header-only port supplies mapbox/earcut.hpp without a config file.
 find_package(earcut_hpp CONFIG QUIET)
@@ -173,13 +159,8 @@ endfunction()
 include("${CMAKE_CURRENT_LIST_DIR}/SceneIoLibraryDependencies.cmake")
 
 include("${CMAKE_CURRENT_LIST_DIR}/MergeSelectedDependencyIndices.cmake")
-set(_container_selected_runtime_versions
-    fmt=12.2.0 spdlog=1.17.0 glfw3=3.5.1 imgui=1.93.0 materialx=1.39.5
-    miniz=3.1.2 stb=snapshot-4e9b368bfc071e97206ea5c6adba68dd0cbf8897
-    entt=4.0.0 nlohmann-json=3.12.0 tinygltf=3.1.0 tinyexr=3.4.0)
 container_merge_selected_dependency_indices(
     "${CMAKE_BINARY_DIR}/third_party_licenses/selected-dependencies.json"
-    "${_container_selected_runtime_versions}"
     "${CMAKE_BINARY_DIR}/third_party_licenses/selected-active-dependencies.json"
     "${CMAKE_BINARY_DIR}/selected-ecs-json-dependencies.json"
     "${CMAKE_BINARY_DIR}/selected-import-dependencies.json")

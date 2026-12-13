@@ -1,4 +1,5 @@
 # These project-owned compatibility metadata files have exact byte pins.
+cmake/selected-dependency-catalog.json text eol=lf
 cmake/vcpkg-overlay-ports/**/copyright text eol=lf
 cmake/vcpkg-overlay-ports/tinygltf/json.hpp -text whitespace=cr-at-eol
 # Retain the byte-pinned combined upstream notice, including its final blank line.

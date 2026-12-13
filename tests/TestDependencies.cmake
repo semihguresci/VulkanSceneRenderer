@@ -32,8 +32,14 @@ foreach(_pin IN LISTS _container_googletest_pins)
     list(GET _pair 1 _expected)
     container_check_core_file("${CONTAINER_GTEST_INCLUDE_DIR}/${_relative}" "${_expected}")
 endforeach()
-container_stage_selected_cpp_notice("${CONTAINER_GTEST_INCLUDE_DIR}" gtest GTest-1.18.0-LICENSE.txt
+# GoogleTest is development-only. Keep its separate receipt outside the runtime catalog.
+find_file(_gtest_notice copyright NO_CACHE NO_DEFAULT_PATH PATHS "${CONTAINER_GTEST_INCLUDE_DIR}/../share/gtest")
+if(NOT _gtest_notice)
+    message(FATAL_ERROR "The selected gtest prefix lacks its authentic copyright")
+endif()
+container_check_core_file("${_gtest_notice}"
     "9702de7e4117a8e2b20dafab11ffda58c198aede066406496bef670d40a22138")
+configure_file("${_gtest_notice}" "${CMAKE_BINARY_DIR}/third_party_licenses/GTest-1.18.0-LICENSE.txt" COPYONLY)
 set(CONTAINER_GTEST_VERSION "1.18.0" CACHE INTERNAL "Verified test-only GoogleTest release" FORCE)
 file(SHA256 "${CMAKE_BINARY_DIR}/third_party_licenses/GTest-1.18.0-LICENSE.txt" _gtest_raw)
 file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/selected-test-dependencies.json"

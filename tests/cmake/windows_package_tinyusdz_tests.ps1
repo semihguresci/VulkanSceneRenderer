@@ -107,6 +107,14 @@ New-Item -ItemType Directory -Path $shaderDirectory | Out-Null
     Assert-Preflight $minimalCache "The renderer build identity records 'Debug' instead of 'Release'. $rebuild"
 
     $identity.configuration = 'Release'
+    $catalogError = "The renderer build identity does not match the selected dependency catalog. $rebuild"
+    $identity | ConvertTo-Json | Set-Content -LiteralPath $identityPath -Encoding UTF8
+    Assert-Preflight $minimalCache $catalogError
+    $identity.catalogSha256 = 'f' * 64
+    $identity | ConvertTo-Json | Set-Content -LiteralPath $identityPath -Encoding UTF8
+    Assert-Preflight $minimalCache $catalogError
+    $catalogPath = Join-Path $PSScriptRoot '../../cmake/selected-dependency-catalog.json'
+    $identity.catalogSha256 = (Get-FileHash -LiteralPath $catalogPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $identity | ConvertTo-Json | Set-Content -LiteralPath $identityPath -Encoding UTF8
     Set-Content -LiteralPath $runtimeRenderer -Value 'Unrelated renderer bytes for preflight only' -Encoding ASCII
     Assert-Preflight $minimalCache 'The renderer executable does not match the Release build identity. Use the rebuilt executable from the selected build or refresh the separately staged runtime.'

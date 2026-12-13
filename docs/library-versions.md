@@ -2,9 +2,10 @@
 
 The latest stable releases were checked against their official upstream
 repositories on 2026-11-07. Scoped vcpkg overlays pin source commits and archive
-hashes. CMake requires these versions and stages notices from the selected
-prefixes; package metadata records the actual selections. Upgrading a version
-requires updating the pins/notices and validating the affected integration.
+hashes. CMake stages notices from the selected prefixes. For the eleven
+libraries in the desktop runtime inventory, the [catalog](../cmake/selected-dependency-catalog.json)
+defines the selection. Follow the [update and rollback procedure](selected-dependencies.md)
+to verify the overlays, notice hashes and package provenance.
 
 | Library | Selected release |
 | --- | --- |

@@ -1,68 +1,117 @@
-# Synthetic notice bytes exercise index validation only, never package staging.
+# The package reader always uses the catalog beside it. Exercise a private copy
+# with independent fixture pins so no test can rewrite the release catalog.
 [CmdletBinding()]
 param([Parameter(Mandatory = $true)][string]$TestWorkDirectory)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot '../../cmake/SelectedDependencyPackage.ps1')
-$embeddedFonts = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../cmake/notices/ImGui-1.93.0-embedded-fonts-MIT.txt'))
 $root = Join-Path ([IO.Path]::GetFullPath($TestWorkDirectory)) ([guid]::NewGuid().ToString('N'))
-$versions = @{
-    'fmt' = '12.2.0'; 'spdlog' = '1.17.0'; 'glfw3' = '3.5.1'
-    'imgui' = '1.93.0'; 'materialx' = '1.39.5'; 'miniz' = '3.1.2'
-    'stb' = 'snapshot-4e9b368bfc071e97206ea5c6adba68dd0cbf8897'
-    'entt' = '4.0.0'; 'nlohmann-json' = '3.12.0'; 'tinygltf' = '3.1.0'; 'tinyexr' = '3.4.0'
-}
+New-Item -ItemType Directory -Path (Join-Path $root 'notices') -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../../cmake/SelectedDependencyPackage.ps1') -Destination $root
+. (Join-Path $root 'SelectedDependencyPackage.ps1')
+$catalogPath = Join-Path $root 'selected-dependency-catalog.json'
+$supplement = Join-Path $root 'notices/fonts.txt'
 $checks = 0
 
-function Test-Index([string]$Name, [scriptblock]$Mutate, [switch]$Accept) {
+function New-TestSelection([string]$Name, [string]$NoticeHash) {
+    return [ordered]@{
+        name = $Name; version = '1.2.3'; role = 'runtime'; package = $Name; target = "${Name}::$Name"
+        interfaceStatus = 'legacy-cpp-deprecated'; headerApiFamily = '0.8.*'; portVersionField = 'version'
+        sourceRepository = "test/$Name"; sourceCommit = 'a' * 40; archiveType = 'zip'; archiveSha512 = 'b' * 128
+        headerPolicy = 'raw'; headers = @(); notice = "$Name.txt"; noticePolicy = 'raw'; noticeSha256 = $NoticeHash
+    }
+}
+
+# These SHA-256 values are pinned independently of the files written below.
+$release = New-TestSelection 'fixture' '6a7e56e3744e9c71db555385bbcae906bb891af61ac5eb49784b843b0c223dfe'
+$text = New-TestSelection 'snapshot' 'd6a42ed86a8a1aa165d9e7917bf647372cffd5c9960671cd4c86e329fc50e1ba'
+$text.noticePolicy = 'lf'
+$text.version = 'snapshot-' + $text.sourceCommit
+$text.portVersionField = 'version-date'
+$text.portVersion = '2025-01-15'
+$text.interfaceStatus = 'snapshot'
+$ui = New-TestSelection 'imgui' 'aa2ed0b4cb6ad21b8946c3c6477a01d47b81ed84910a71cd32e5f89f3879d3f1'
+$ui.supplement = 'notices/fonts.txt'
+$ui.supplementSha256 = '26b55192cb898b675adaa27bc54ee1e5091a63637f32c9e492289b08fb111234'
+$ui.stagedSha256 = '9452f85153b5b023fbf287cf2a0ecb58362a12b7c907b8de23bff8966b4f2efd'
+@{schema = 'container.selected-dependency-catalog'; version = 1; libraries = @($release, $text, $ui)} |
+    ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $catalogPath -Encoding UTF8
+
+function Test-Index([string]$Name, [scriptblock]$Mutate, [string]$ErrorPattern = '') {
     $directory = Join-Path $root $Name
     $notices = (New-Item -ItemType Directory -Path (Join-Path $directory 'third_party_licenses') -Force).FullName
-    $rows = @($versions.Keys | Sort-Object | ForEach-Object {
-        $filename = "$_-test.txt"
-        $path = Join-Path $notices $filename
-        [IO.File]::WriteAllText($path, "synthetic index test: $_")
-        if ($_ -eq 'imgui') { [IO.File]::AppendAllText($path, "`n$embeddedFonts") }
-        [ordered]@{ name = $_; version = $versions[$_]; notice = $filename
-            sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
-    })
-    $document = @{ libraries = $rows }
-    & $Mutate $document $notices
-    $indexPath = Join-Path $notices 'selected-dependencies.json'
-    $document | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $indexPath -Encoding UTF8
-    if ($Name -eq 'missing-index') { Remove-Item -LiteralPath $indexPath }
-    $failure = $null
-    try {
-        $actual = @(Read-ContainerSelectedDependencies -BuildDirectory $directory)
-        if ($actual.Count -ne 11) { throw 'Validated rows were lost.' }
-        if ($Accept -and @($actual | Where-Object name -eq 'tinygltf')[0].interface -ne 'deprecated C++ compatibility API') {
-            throw 'The interface declaration was lost.'
+    [IO.File]::WriteAllText((Join-Path $notices 'fixture.txt'), "Independent release`n")
+    [IO.File]::WriteAllText((Join-Path $notices 'snapshot.txt'), "Text`r`nnotice`r`n")
+    [IO.File]::WriteAllText((Join-Path $notices 'imgui.txt'), "UI notice`n`nEmbedded fonts`n")
+    [IO.File]::WriteAllText($supplement, "Embedded fonts`r`n")
+    $rows = foreach ($entry in @($release, $text, $ui)) {
+        $row = [ordered]@{}
+        foreach ($key in $entry.Keys) {
+            if ($key -ne 'headers') { $row[$key] = $entry[$key] }
         }
-    } catch { $failure = $_.Exception.Message }
-    if (($Accept -and $failure) -or (-not $Accept -and -not $failure)) {
-        throw "Index case '$Name' returned the wrong outcome: $failure"
+        if ($entry.name -ne 'snapshot') { $row.releaseVersion = '1.2.3' }
+        $path = Join-Path $notices $entry.notice
+        $row.sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        $row
+    }
+    $document = @{
+        schema = 'container.selected-dependencies'; version = 1; libraries = $rows
+        catalogSha256 = (Get-FileHash -LiteralPath $catalogPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    & $Mutate $document $notices
+    if ($Name -ne 'missing-index') {
+        $document | ConvertTo-Json -Depth 16 |
+            Set-Content -LiteralPath (Join-Path $notices 'selected-dependencies.json') -Encoding UTF8
+    }
+    $failure = $null
+    try { $actual = @(Read-ContainerSelectedDependencies -BuildDirectory $directory) }
+    catch { $failure = $_.Exception.Message }
+    if ($ErrorPattern) {
+        if (-not $failure -or $failure -notmatch $ErrorPattern) {
+            throw "Index case '$Name' expected '$ErrorPattern', received '$failure'."
+        }
+    } elseif ($failure -or $actual.Count -ne 3 -or $actual[0].interfaceStatus -cne 'legacy-cpp-deprecated' -or
+              $actual[0].headerApiFamily -cne '0.8.*' -or $actual[0].releaseVersion -cne '1.2.3' -or
+              $actual[1].PSObject.Properties['releaseVersion']) {
+        throw "Index case '$Name' failed or lost provenance: $failure"
     }
     $script:checks++
 }
 
-Test-Index 'valid' { param($d, $n) ($d.libraries | Where-Object name -eq 'tinygltf').interface = 'deprecated C++ compatibility API' } -Accept
-Test-Index 'stale-version' { param($d, $n) $d.libraries[0].version = 'old' }
-Test-Index 'missing-library' { param($d, $n) $d.libraries = @($d.libraries | Select-Object -Skip 1) }
-Test-Index 'duplicate-library' { param($d, $n) $d.libraries[1].name = $d.libraries[0].name }
-Test-Index 'duplicate-notice' { param($d, $n) $d.libraries[1].notice = $d.libraries[0].notice; $d.libraries[1].sha256 = $d.libraries[0].sha256 }
-Test-Index 'parent-path' { param($d, $n) $d.libraries[0].notice = '../notice.txt' }
-Test-Index 'backslash-path' { param($d, $n) $d.libraries[0].notice = 'nested\notice.txt' }
-Test-Index 'absolute-path' { param($d, $n) $d.libraries[0].notice = 'C:\notice.txt' }
-Test-Index 'missing-notice' { param($d, $n) Remove-Item -LiteralPath (Join-Path $n $d.libraries[0].notice) }
-Test-Index 'changed-notice' { param($d, $n) [IO.File]::WriteAllText((Join-Path $n $d.libraries[0].notice), 'changed') }
+Test-Index 'valid' {}
+Test-Index 'missing-index' {} 'index is missing'
+Test-Index 'stale-schema' { param($d) $d.version = 2 } 'stale selected dependency index'
+Test-Index 'catalog-digest' { param($d) $d.catalogSha256 = 'e' * 64 } 'stale selected dependency index'
+Test-Index 'stale-version' { param($d) $d.libraries[0].version = '9.9.9' } 'field version'
+Test-Index 'stale-release' { param($d) $d.libraries[0].releaseVersion = '0.8.1' } 'field releaseVersion'
+Test-Index 'wrong-api' { param($d) $d.libraries[0].headerApiFamily = '1.2.*' } 'field headerApiFamily'
+Test-Index 'wrong-interface' { param($d) $d.libraries[0].interfaceStatus = 'current' } 'field interfaceStatus'
+Test-Index 'wrong-commit' { param($d) $d.libraries[0].sourceCommit = 'c' * 40 } 'field sourceCommit'
+Test-Index 'wrong-archive' { param($d) $d.libraries[0].archiveSha512 = 'c' * 128 } 'field archiveSha512'
+Test-Index 'wrong-role' { param($d) $d.libraries[0].role = 'development' } 'field role'
+Test-Index 'no-source' { param($d) $d.libraries[0].Remove('sourceRepository') } 'provenance fields'
+Test-Index 'snapshot-release' { param($d) $d.libraries[1].releaseVersion = '2.0.0' } 'provenance fields'
+Test-Index 'missing-library' { param($d) $d.libraries = $d.libraries[0..1] } 'wrong library count'
+Test-Index 'duplicate-library' { param($d) $d.libraries[1].name = 'fixture' } 'duplicate selected dependency'
+Test-Index 'duplicate-notice' { param($d) $d.libraries[1].notice = 'fixture.txt' } 'field notice'
+Test-Index 'parent-path' { param($d) $d.libraries[0].notice = '../notice.txt' } 'field notice'
+Test-Index 'backslash-path' { param($d) $d.libraries[0].notice = 'nested\notice.txt' } 'field notice'
+Test-Index 'absolute-path' { param($d) $d.libraries[0].notice = 'C:\notice.txt' } 'field notice'
+Test-Index 'missing-notice' { param($d, $n) Remove-Item -LiteralPath (Join-Path $n 'fixture.txt') } 'notice is missing or changed'
+Test-Index 'changed-notice' {
+    param($d, $n) [IO.File]::WriteAllText((Join-Path $n 'fixture.txt'), 'changed')
+} 'notice is missing or changed'
+Test-Index 'raw-crlf-rehashed' {
+    param($d, $n)
+    [IO.File]::WriteAllText((Join-Path $n 'fixture.txt'), "Independent release`r`n")
+    $d.libraries[0].sha256 = 'c92aace2333f660b8708ec43b5249501c9be480df6ec92c9d0a89934cf781e77'
+} 'authentic catalog hash'
 Test-Index 'imgui-stale-no-font-notice' {
     param($d, $n)
-    $imgui = $d.libraries | Where-Object name -eq 'imgui'
-    $path = Join-Path $n $imgui.notice
-    [IO.File]::WriteAllText($path, 'synthetic notice before the embedded fonts were included')
-    $imgui.sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
-}
-Test-Index 'wrong-hash' { param($d, $n) $d.libraries[0].sha256 = '0' * 64 }
-Test-Index 'malformed-hash' { param($d, $n) $d.libraries[0].sha256 = 'not-a-digest' }
-Test-Index 'missing-index' { param($d, $n) }
+    [IO.File]::WriteAllText((Join-Path $n 'imgui.txt'), "UI notice`n")
+    $d.libraries[2].sha256 = $ui.noticeSha256
+} 'staged notice or its supplement'
+Test-Index 'changed-supplement' { [IO.File]::WriteAllText($supplement, 'Replacement') } 'embedded font attributions'
+Test-Index 'wrong-hash' { param($d) $d.libraries[0].sha256 = '0' * 64 } 'notice is missing or changed'
+Test-Index 'malformed-hash' { param($d) $d.libraries[0].sha256 = 'not-a-digest' } 'notice entry is invalid'
 Write-Output "PASS $checks selected-dependency package index cases"

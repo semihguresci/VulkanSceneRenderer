@@ -54,6 +54,11 @@ add_custom_test(review_project_tests
     VulkanSceneRenderer_review_project)
 set_tests_properties(review_project_tests PROPERTIES LABELS "cpu;editor;project")
 if(Python3_Interpreter_FOUND)
+    foreach(check IN ITEMS selected_catalog_tests selected_overlay_tests)
+        add_test(NAME ${check} COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/tests/cmake/${check}.py" --cmake "${CMAKE_COMMAND}")
+        set_tests_properties(${check} PROPERTIES LABELS "cpu;dependencies" TIMEOUT 90)
+    endforeach()
     add_test(NAME review_project_validator_tests COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_SOURCE_DIR}/tests/validation/review_project_validator_tests.py"
         --validator "$<TARGET_FILE:ReviewProjectValidator>")

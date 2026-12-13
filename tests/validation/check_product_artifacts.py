@@ -9,6 +9,8 @@ import sys
 
 from ltc_package_smoke import require, safe_relative, sha256
 
+CATALOG = Path(__file__).resolve().parents[2] / "cmake" / "selected-dependency-catalog.json"
+
 
 def describe(build, path):
     require(path.is_file(), f"Missing artifact: {path}")
@@ -25,10 +27,12 @@ def check_windows_identity(build, config, revision, renderer):
     except ValueError as error:
         raise RuntimeError(f"Invalid build identity {path}: {error}") from error
     expected = {"schema": "container.windows-renderer-build-identity", "version": 1,
+                "catalogSha256": sha256(CATALOG),
                 "configuration": config, "revision": revision, "sha256": renderer["sha256"]}
     for key, value in expected.items():
         require(isinstance(identity, dict) and identity.get(key) == value,
                 f"Renderer build identity {key} mismatch in {path} for {renderer['path']}")
+    record["catalogSha256"] = identity["catalogSha256"]
     return record
 
 
