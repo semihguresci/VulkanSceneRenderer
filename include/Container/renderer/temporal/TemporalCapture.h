@@ -178,7 +178,8 @@ struct CaptureViewportPointer {
 // actions address the editor's selected persistent object, never a draw index.
 struct CaptureReviewObject {
   enum class Action { CreateNote, EditNote, Update, Attach, Rebind, Detach, Duplicate,
-                      Delete, Undo, Redo, AddRecording, SaveProject };
+                      Delete, Undo, Redo, AddRecording, SaveProject, MeasureDistance,
+                      InspectRelink, ConfirmMatchingRelink, RecoverCheckpoint };
   Action action{};
   bool viaControls{};
   std::string name, text;
@@ -186,6 +187,8 @@ struct CaptureReviewObject {
   std::optional<uint64_t> expectedRevision, expectedId;
   std::optional<std::array<double, 16>> localTransform;
   std::optional<uint64_t> parent; // Explicit zero removes the parent.
+  std::array<glm::dvec3, 2> endpoints{};
+  std::string sourceKey, checkpoint;
 };
 enum class CaptureSwapchainFormat { Bgra8Srgb, Rgba8Srgb, Bgra8Unorm, Rgba8Unorm };
 
@@ -1222,7 +1225,7 @@ private:
   static CaptureReviewObject reviewObjectRequest(const nlohmann::json& value) {
     using Action = CaptureReviewObject::Action;
     nodeFields(value, {"action", "name", "text", "viaControls", "expectedId", "expectedRevision",
-                       "localTransform", "parent", "path"}, "reviewObject");
+                       "localTransform", "parent", "path", "endpoints", "sourceKey", "checkpoint"}, "reviewObject");
     const auto string = [&](const char* key) -> const std::string& {
       if (!value.contains(key) || !value.at(key).is_string())
         throw std::invalid_argument(std::string("Capture reviewObject requires a string for ") + key);
@@ -1233,6 +1236,41 @@ private:
     };
     const auto& action = string("action");
     CaptureReviewObject request;
+    if (action == "measureDistance") {
+      nodeFields(value, {"action", "endpoints"}, "distance measurement");
+      if (!value.contains("endpoints") || !value.at("endpoints").is_array() || value.at("endpoints").size() != 2)
+        throw std::invalid_argument("Capture measureDistance requires two world-space endpoints");
+      request.action = Action::MeasureDistance;
+      for (size_t i = 0; i < 2; ++i) {
+        const auto& point = value.at("endpoints").at(i);
+        if (!point.is_array() || point.size() != 3)
+          throw std::invalid_argument("Capture measureDistance requires XYZ coordinates");
+        for (size_t j = 0; j < 3; ++j) {
+          if (!point.at(j).is_number() || !std::isfinite(point.at(j).get<double>()))
+            throw std::invalid_argument("Capture measureDistance coordinates must be finite numbers");
+          request.endpoints[i][j] = point.at(j).get<double>();
+        }
+      }
+      if (request.endpoints[0] == request.endpoints[1])
+        throw std::invalid_argument("Capture measureDistance requires distinct endpoints");
+      return request;
+    }
+    if (action == "inspectRelink" || action == "confirmMatchingRelink") {
+      nodeFields(value, {"action", "sourceKey", "path"}, "review relink");
+      request.action = action == "inspectRelink" ? Action::InspectRelink : Action::ConfirmMatchingRelink;
+      request.sourceKey = string("sourceKey");
+      request.path = std::filesystem::u8path(string("path"));
+      if (request.sourceKey.empty() || request.path.empty())
+        throw std::invalid_argument("Capture relink requires a source key and file path");
+      return request;
+    }
+    if (action == "recoverCheckpoint") {
+      nodeFields(value, {"action", "checkpoint"}, "review recovery");
+      request.action = Action::RecoverCheckpoint;
+      request.checkpoint = string("checkpoint");
+      if (request.checkpoint.empty()) throw std::invalid_argument("Capture recovery requires a checkpoint ID");
+      return request;
+    }
     if (action == "addRecording") {
       nodeFields(value, {"action", "path"}, "review recording");
       request.action = Action::AddRecording;

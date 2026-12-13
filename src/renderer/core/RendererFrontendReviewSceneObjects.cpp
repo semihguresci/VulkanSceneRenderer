@@ -1102,6 +1102,43 @@ void RendererFrontend::restoreReviewSceneObjects(const util::ReviewSceneObjects&
 void RendererFrontend::applyCaptureReviewObject(const temporal::CaptureReviewObject& event) {
   using Request = temporal::CaptureReviewObject::Action;
   if (!subs_.guiManager) throw std::invalid_argument("Review object replay requires an editor session.");
+  auto& gui = *subs_.guiManager;
+  if (event.action == Request::MeasureDistance) {
+    if (!gui.canStartDistanceMeasurement() || componentAlignmentPicking() || modelLoadPending())
+      throw std::runtime_error("Distance measurement requires an idle two-point ruler and a loaded scene.");
+    const auto extent = svc_.swapChainManager.extent();
+    for (const auto& point : event.endpoints) {
+      // The requested points determine rays only. Use the actual picked geometry
+      // to populate the saved anchors, source identities and calibrated length.
+      const auto pixel = ProjectMeasurementPoint(glm::dmat4(buffers_.cameraData.viewProj),
+                                                 glm::dvec2(extent.width, extent.height), point);
+      if (!pixel) {
+        gui.cancelMeasurement();
+        throw std::runtime_error("Distance measurement endpoint is outside the viewport.");
+      }
+      updateMeasurementAtCursor(pixel->screenPixels.x, pixel->screenPixels.y, true);
+    }
+    if (!gui.finishMeasurement()) {
+      gui.cancelMeasurement();
+      throw std::runtime_error("Distance measurement requires two visible geometry hits.");
+    }
+    return;
+  }
+  if (event.action == Request::InspectRelink || event.action == Request::ConfirmMatchingRelink) {
+    const auto path = util::pathToUtf8(fs::absolute(event.path).lexically_normal());
+    if (!gui.requestMatchingRelink(event.sourceKey, path, event.action == Request::ConfirmMatchingRelink))
+      throw std::runtime_error("Finish loading and inspect a matching source before relinking " + event.sourceKey);
+    return;
+  }
+  if (event.action == Request::RecoverCheckpoint) {
+    // --save-review-project may have already written a separate copy. Match
+    // the checkpoint's base against the explicit input, never a recent file.
+    if (svc_.config.reviewRecoveryDirectory.empty() || svc_.config.reviewProjectPath.empty() ||
+        !gui.requestCheckpointRecovery(event.checkpoint, util::pathToUtf8(
+            fs::absolute(util::pathFromUtf8(svc_.config.reviewProjectPath)).lexically_normal())))
+      throw std::runtime_error("Recovery requires --review-recovery-dir and an available checkpoint for the clean project.");
+    return;
+  }
   if (!authoredScene_) authoredScene_ = std::make_shared<AuthoredScene>();
   auto& state = *authoredScene_;
   auto& controls = subs_.guiManager->reviewSceneObjectControls();

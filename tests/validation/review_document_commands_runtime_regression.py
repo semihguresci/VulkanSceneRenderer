@@ -50,13 +50,13 @@ def steps(recording, controls):
     }
 
 
-def run(renderer, work, inputs, actions):
+def run(renderer, work, inputs, actions, *, camera_z=4, recovery=None, interval=2):
     work.mkdir()
-    # Observe the frame after each command, so tile publication, draw state and
-    # native scene telemetry must agree before the following command.
-    events = [dict(frame=3 + 2 * i, **event) for i, event in enumerate(actions.values())]
-    frames = {"start": 2} if events else {"reopen": 8}
-    frames.update({label: event["frame"] + 1 for label, event in zip(actions, events)})
+    # Observe the frame before the next command. Recovery discovery and
+    # inspection run asynchronously and need a longer interval than edits.
+    events = [dict(frame=1 + interval * (i + 1), **event) for i, event in enumerate(actions.values())]
+    frames = {"start": interval} if events else {"reopen": 8}
+    frames.update({label: event["frame"] + interval - 1 for label, event in zip(actions, events)})
     end = max(frames.values())
     sequence = work / "sequence.json"
     write_json(sequence, dict(schemaVersion=1, frames=end, sampleFrames=[end],
@@ -64,10 +64,10 @@ def run(renderer, work, inputs, actions):
     (work / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
     command = [
         renderer, *inputs, "--hidden", "--validation", "--width", "1280", "--height", "800",
-        "--camera-position", "0", "0", "4", "--camera-target", "0", "0", "0", "--camera-fov", "43",
+        "--camera-position", "0", "0", str(camera_z), "--camera-target", "0", "0", "0", "--camera-fov", "43",
         "--import-scale", "1", "--no-ray-query", "--no-ddgi", "--no-taa", "--no-bloom", "--msaa", "1",
         "--render-technique", "deferred-raster", "--sky", "plain", "--fixed-dt", ".016666667",
-        "--editor-layout", work / "layout.ini", "--review-recovery-dir", work / "recovery",
+        "--editor-layout", work / "layout.ini", "--review-recovery-dir", recovery or work / "recovery",
         "--capture-sequence", sequence, "--screenshot", work / "frame.png",
     ]
     log = work / "native.log"
