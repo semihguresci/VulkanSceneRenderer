@@ -12,6 +12,8 @@
 #include "Container/renderer/resources/FrameResourceRegistry.h"
 #include "Container/renderer/shadow/ShadowPipelineBridge.h"
 #include "Container/renderer/shadow/ShadowResourceBridge.h"
+#include "../../../src/renderer/core/RendererPublicationBindings.h"
+#include "../scene/material_publication_allocations.h"
 
 #include <gtest/gtest.h>
 
@@ -58,6 +60,7 @@ using container::renderer::deferredRasterSampler;
 using container::renderer::deferredRasterSamplerBinding;
 using container::renderer::DeferredRasterSamplerId;
 using container::renderer::DeferredRasterTechnique;
+using container::renderer::detail::PreparedFrameBindings;
 using container::renderer::forwardRasterBuffer;
 using container::renderer::forwardRasterBufferBinding;
 using container::renderer::ForwardRasterBufferId;
@@ -327,6 +330,96 @@ TEST(FrameResourceRegistryTests, ExchangesStagedBindingsAndPreservesHandleSequen
                          .usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT});
   EXPECT_NE(next,original);
   EXPECT_NE(next,added);
+}
+
+TEST(PreparedFrameBindingsTests, PublishesEachTechniqueAndImageOnceWithoutAllocation) {
+  for (const auto active : {RenderTechniqueId::PathTracing, RenderTechniqueId::ForwardRaster}) {
+    FrameResourceRegistry live;
+    live.registerDescriptorSet(active, "light-descriptor-set");
+    const auto old = live.bindDescriptorSet(active, "light-descriptor-set", 0, {fakeHandle<VkDescriptorSet>(1)});
+    PreparedFrameBindings frames(live, 2, active);
+    uint32_t visits = 0;
+    frames.stage([&](FrameResourceRegistry& staged, RenderTechniqueId technique, uint32_t image) {
+      ++visits;
+      staged.bindDescriptorSet(technique, "light-descriptor-set", image,
+                               {fakeHandle<VkDescriptorSet>(0x10 + image)});
+      staged.bindBuffer(technique, "scene-object-buffer", image,
+                        {fakeHandle<VkBuffer>(0x20 + image), 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT});
+    });
+    EXPECT_EQ(visits, active == RenderTechniqueId::PathTracing ? 6u : 4u);
+    ASSERT_EQ(live.bindingCount(), 1u);
+    ASSERT_NE(live.findBinding(old), nullptr);
+    EXPECT_EQ(live.findBinding(old)->descriptor.descriptorSet, fakeHandle<VkDescriptorSet>(1));
+
+    material_publication_test::AllocationGuard deny(true);
+    const bool ready = frames.matches(live, 2, active);
+    if (ready) frames.exchange();
+    const bool reusable = frames.matches(live, 2, active);
+    deny.disable();
+    ASSERT_TRUE(ready);
+    EXPECT_FALSE(reusable);
+    EXPECT_EQ(deny.allocations(), 0u);
+    EXPECT_EQ(live.bindingCount(), 2u * visits);
+    for (const auto technique : {RenderTechniqueId::DeferredRaster, RenderTechniqueId::ForwardRaster, active}) {
+      for (uint32_t image = 0; image < 2; ++image) {
+        const auto* light = live.findBinding({technique, "light-descriptor-set"}, image);
+        const auto* objects = live.findBinding({technique, "scene-object-buffer"}, image);
+        ASSERT_NE(light, nullptr);
+        ASSERT_NE(objects, nullptr);
+        EXPECT_EQ(light->descriptor.descriptorSet, fakeHandle<VkDescriptorSet>(0x10 + image));
+        EXPECT_EQ(objects->buffer.buffer, fakeHandle<VkBuffer>(0x20 + image));
+      }
+    }
+  }
+}
+
+TEST(PreparedFrameBindingsTests, RejectsReplacementRegistryAndSameSizeChanges) {
+  constexpr auto active = RenderTechniqueId::RayTracing;
+  const auto registry = [=](VkDeviceSize size) {
+    FrameResourceRegistry result;
+    result.registerBuffer(active, "objects", {.size = size});
+    result.bindBuffer(active, "objects", 1, {fakeHandle<VkBuffer>(0x10), 64});
+    result.bindDescriptorSet(active, "light", 1, {fakeHandle<VkDescriptorSet>(0x20)});
+    return result;
+  };
+  auto live = registry(64);
+  PreparedFrameBindings frames(live, 2, active);
+  frames.stage([](FrameResourceRegistry& staged, RenderTechniqueId technique, uint32_t image) {
+    staged.bindDescriptorSet(technique, "light", image, {fakeHandle<VkDescriptorSet>(0x30 + image)});
+  });
+  ASSERT_TRUE(frames.matches(live, 2, active));
+  EXPECT_FALSE(frames.matches(registry(64), 2, active));
+  EXPECT_FALSE(frames.matches(live, 1, active));
+  EXPECT_FALSE(frames.matches(live, 2, RenderTechniqueId::PathTracing));
+  live.bindDescriptorSet(active, "light", 1, {fakeHandle<VkDescriptorSet>(0x40)});
+  EXPECT_FALSE(frames.matches(live, 2, active));
+  live = registry(64);
+  live.bindBuffer(active, "objects", 1, {fakeHandle<VkBuffer>(0x11), 64});
+  EXPECT_FALSE(frames.matches(live, 2, active));
+  live = registry(128);
+  EXPECT_FALSE(frames.matches(live, 2, active));
+  live = registry(64);
+  live.bindBuffer(RenderTechniqueId::ForwardRaster, "temporary", 0, {});
+  live.clearTechnique(RenderTechniqueId::ForwardRaster);
+  // The rows are identical again, but the next binding handle has advanced.
+  EXPECT_FALSE(frames.matches(live, 2, active));
+}
+
+TEST(PreparedFrameBindingsTests, FailedStagingLeavesExistingBindingsIntact) {
+  constexpr auto active = RenderTechniqueId::DeferredRaster;
+  FrameResourceRegistry live;
+  const auto handle = live.bindDescriptorSet(active, "light", 0, {fakeHandle<VkDescriptorSet>(0x10)});
+  PreparedFrameBindings frames(live, 2, active);
+  const auto stage = [](FrameResourceRegistry& staged, RenderTechniqueId technique, uint32_t image) {
+    staged.bindDescriptorSet(technique, "light", image, {fakeHandle<VkDescriptorSet>(0x20)});
+    if (image == 1) throw std::bad_alloc();
+  };
+  EXPECT_THROW(frames.stage(stage), std::bad_alloc);
+  EXPECT_FALSE(frames.matches(live, 2, active));
+  EXPECT_THROW(frames.stage(stage), std::logic_error);
+  ASSERT_EQ(live.bindingCount(), 1u);
+  ASSERT_NE(live.findBinding(handle), nullptr);
+  EXPECT_EQ(live.findBinding(handle)->descriptor.descriptorSet, fakeHandle<VkDescriptorSet>(0x10));
 }
 
 TEST(FrameResourceRegistryTests, BindsProductionFrameResourcesByHandle) {

@@ -1,5 +1,7 @@
 #include "Container/renderer/core/RendererFrontend.h"
-#include "RendererScenePublicationProof.h"
+#include "PreparedRenderPublication.h"
+#include "RendererPublicationBindings.h"
+#include "RendererPublicationReaders.h"
 #include "Container/renderer/core/RenderTechnique.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/culling/GpuCullManager.h"
@@ -28,7 +30,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cassert>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -336,6 +337,7 @@ struct RendererFrontend::MaterialPublication {
   std::optional<container::scene::SceneManager::PreparedSourceResourceRetirement> resources;
   int32_t editedSource{-1};
   uint64_t tangentWorkRemaining{kDefaultGltfTangentWorkBudget};
+  std::stop_token stop;
 };
 struct RendererFrontend::MaterialBindingHistory {
   ~MaterialBindingHistory() {if(budget) budget->reserved-=reservation;}
@@ -685,26 +687,33 @@ bool RendererFrontend::publishMaterialTransaction(MaterialPublication& publicati
   if(!subs_.sceneManager || !subs_.sceneController || !subs_.lightingManager || !subs_.frameResourceManager ||
       !subs_.frameRuntimeResourceRegistry || !subs_.sceneProviderSynchronizer || !subs_.sceneProviderRegistry)
     throw std::runtime_error("Material editing requires an initialized scene renderer");
-  if(materialPublications_==UINT64_MAX) throw std::overflow_error("Material publication counter exhausted");
-  auto& manager=*subs_.sceneManager;auto& controller=*subs_.sceneController;auto& lighting=*subs_.lightingManager;
-  const auto imageCount=uint32_t(svc_.swapChainManager.imageCount());
-  if(!imageCount || buffers_.cameras.size()!=imageCount || buffers_.objects.size()!=imageCount ||
-      buffers_.objectCapacities.size()!=imageCount || subs_.frameResourceManager->frameCount()!=imageCount)
-    throw std::runtime_error("Material editing frame resources are not ready");
-  if(subs_.ddgiManager) subs_.ddgiManager->synchronizeAsync();
-  if(vkDeviceWaitIdle(svc_.ctx.deviceWrapper->device())!=VK_SUCCESS)
-    throw std::runtime_error("Failed to retire material readers");
-  const bool showDiagCube=subs_.guiManager && subs_.guiManager->showNormalDiagCube();
-  if(!controller.materialRoutingCacheCurrent(showDiagCube))
+  auto& manager = *subs_.sceneManager;
+  auto& controller = *subs_.sceneController;
+  auto& lighting = *subs_.lightingManager;
+  auto& material = publication.material;
+  auto& bindings = publication.bindings;
+  auto& resources = publication.resources;
+  const auto imageCount = uint32_t(svc_.swapChainManager.imageCount());
+  const detail::RenderPublicationReaders readers(sceneGraph_, subs_, svc_.ctx.deviceWrapper->device());
+  detail::PreparedRenderPublication transaction(publication.stop, [&] { readers.retire(); });
+  if (!transaction.prepare([&] {
+    if (materialPublications_ == UINT64_MAX) throw std::overflow_error("Material publication counter exhausted");
+    if (!imageCount || buffers_.cameras.size() != imageCount || buffers_.objects.size() != imageCount ||
+        buffers_.objectCapacities.size() != imageCount || subs_.frameResourceManager->frameCount() != imageCount)
+      throw std::runtime_error("Material editing frame resources are not ready");
+    if ((!material && !bindings && !resources) || (resources && (material || bindings)))
+      throw std::invalid_argument("Material/resource publication has an invalid candidate combination");
+    if (!material && manager.materialCount() > 1'000'000)
+      throw std::length_error("Material routing table exceeds its limit");
+  })) return false;
+
+  const bool showDiagCube = subs_.guiManager && subs_.guiManager->showNormalDiagCube();
+  if (!controller.materialRoutingCacheCurrent(showDiagCube))
     throw std::runtime_error("Scene object state changed; finish its publication before editing materials");
-  const auto graphIdentity=sceneGraph_.identity(),graphRevision=sceneGraph_.revision();
-  const auto epoch=manager.generationEpoch(),geometry=controller.geometryRevision(),objectRevision=controller.objectDataRevision();
-  auto& material=publication.material;auto& bindings=publication.bindings;auto& resources=publication.resources;
-  if((!material && !bindings && !resources) || (resources && (material || bindings)))
-    throw std::invalid_argument("Material/resource publication has an invalid candidate combination");
+  const auto epoch = manager.generationEpoch();
+  const auto geometry = controller.geometryRevision(), objectRevision = controller.objectDataRevision();
   std::vector<container::scene::MaterialRenderProperties> residentProperties;
-  if(!material) {
-    if(manager.materialCount()>1'000'000) throw std::length_error("Material routing table exceeds its limit");
+  if (!material) {
     residentProperties.reserve(manager.materialCount());
     for(uint32_t i=0;i<manager.materialCount();++i) residentProperties.push_back(manager.materialRenderProperties(i));
   }
@@ -713,21 +722,35 @@ bool RendererFrontend::publishMaterialTransaction(MaterialPublication& publicati
   const bool extended=material?material->hasExtendedPbrMaterials():manager.hasExtendedPbrMaterials();
   MaterialExternalProof external(subs_.bimManager.get(),*subs_.sceneProviderRegistry,facts.size(),facts.size()<manager.materialCount(),
       material?material->retiringMaterial():std::nullopt,resources?&manager:nullptr);
-  if(resources && !resources->runtimeChanged()) {
-    // Source phases and export/cache authority can change without touching a
-    // sampled runtime row. Keep the existing descriptor/ray/lighting histories
-    // when the candidate proves that its actual sampling resources are equal.
-    if(subs_.ddgiManager) subs_.ddgiManager->synchronizeAsync();
-    if(vkDeviceWaitIdle(svc_.ctx.deviceWrapper->device())!=VK_SUCCESS)
-      throw std::runtime_error("Failed to retire source resource readers");
-    if(sceneGraph_.identity()!=graphIdentity || sceneGraph_.revision()!=graphRevision ||
-        controller.geometryRevision()!=geometry || controller.objectDataRevision()!=objectRevision ||
-        pendingSceneRetirement_ || sceneEditPublicationPending_ || !external.matches(*subs_.sceneProviderRegistry) ||
-        !manager.canExchangeSourceResourceRetirement(*resources,gltfAnimation_.get()))
-      throw std::runtime_error("Scene changed while preparing a source resource edit");
-    manager.exchangeSourceResourceRetirement(*resources,gltfAnimation_.get());
-    lastEditedSourceMaterial_=-1;++materialPublications_;return true;
+  const auto sceneCurrent = [&] {
+    return readers.matches(external) && subs_.sceneController.get() == &controller &&
+           controller.geometryRevision() == geometry && controller.objectDataRevision() == objectRevision &&
+           controller.materialRoutingCacheCurrent(showDiagCube);
+  };
+  const auto exchangeResources = [&]() noexcept {
+    manager.exchangeSourceResourceRetirement(*resources, gltfAnimation_.get());
+    detail::requirePublicationExchange(!*resources);
+  };
+  if (resources && !resources->runtimeChanged()) {
+    // Source-only edits leave sampled descriptors, ray resources and histories intact.
+    return transaction.publish([&] {
+      if (!sceneCurrent() || pendingSceneRetirement_ || sceneEditPublicationPending_ ||
+          !manager.canExchangeSourceResourceRetirement(*resources, gltfAnimation_.get()))
+        throw std::runtime_error("Scene changed while preparing a source resource edit");
+    }, exchangeResources, [&]() noexcept {
+      lastEditedSourceMaterial_ = -1;
+      ++materialPublications_;
+    });
   }
+
+  const auto* frameOwner = subs_.frameResourceManager.get();
+  const auto* providerOwner = subs_.sceneProviderSynchronizer.get();
+  const auto* cullOwner = subs_.gpuCullManager.get();
+  const auto* shadowOwner = subs_.shadowCullManager.get();
+  const auto* rayOwner = subs_.rayShadowManager.get();
+  const auto* auxiliaryOwner = subs_.pbrAuxiliaryPass.get();
+  detail::PreparedFrameBindings frames(*subs_.frameRuntimeResourceRegistry, imageCount,
+                                       detail::publicationTechnique(subs_.activeTechnique));
   std::optional<SceneController::PreparedMaterialRouting> routing;
   if(bindings) routing=controller.prepareMaterialRouting(facts,*bindings,imageCount,showDiagCube,epoch,
       {},&publication.tangentWorkRemaining);
@@ -866,72 +889,106 @@ bool RendererFrontend::publishMaterialTransaction(MaterialPublication& publicati
   }
   std::optional<DdgiManager::PreparedSceneHistoryReset> ddgi;
   if(subs_.ddgiManager) ddgi=subs_.ddgiManager->prepareSceneHistoryReset();
-  auto runtime=*subs_.frameRuntimeResourceRegistry;
-  for(uint32_t i=0;i<imageCount;++i) for(const auto technique:{RenderTechniqueId::DeferredRaster,RenderTechniqueId::ForwardRaster}) {
-    runtime.bindDescriptorSet(technique,"scene-descriptor-set",i,{descriptorSet(i)});
-    runtime.bindDescriptorSet(technique,"light-descriptor-set",i,{lightBindings?lightBindings->lightDescriptorSet(i):lighting.lightDescriptorSet(i)});
-    if(subs_.bimManager && subs_.bimManager->hasScene()) runtime.bindDescriptorSet(technique,"bim-scene-descriptor-set",i,{auxiliaryDescriptorSet(i)});
-    runtime.bindBuffer(technique,"scene-object-buffer",i,{objects[i].buffer,sizeof(container::gpu::ObjectData)*capacities[i],VK_BUFFER_USAGE_STORAGE_BUFFER_BIT});
-  }
-  std::vector<container::gpu::AllocatedBuffer> nextObjects(objects.begin(),objects.end());
-  std::vector<size_t> nextCapacities(capacities.begin(),capacities.end());
-  std::vector<bool> shadowReady(imageCount,shadowCulling.has_value());std::string reason=resources?"resource retirement":"material edit";
-  if(subs_.ddgiManager) subs_.ddgiManager->synchronizeAsync();
-  if(vkDeviceWaitIdle(svc_.ctx.deviceWrapper->device())!=VK_SUCCESS) throw std::runtime_error("Failed to retire staged material readers");
-  if(sceneGraph_.identity()!=graphIdentity || sceneGraph_.revision()!=graphRevision || controller.geometryRevision()!=geometry ||
-      controller.objectDataRevision()!=objectRevision ||
-      !external.matches(*subs_.sceneProviderRegistry) ||
-      (material && !manager.canExchangeMaterialGeneration(*material,gltfAnimation_.get())) ||
-      (resources && !manager.canExchangeSourceResourceRetirement(*resources,gltfAnimation_.get())) ||
-      (sceneBindings && !manager.canExchangeSceneBindings(*sceneBindings,resources?gltfAnimation_.get():nullptr)) ||
-      (bindings && !container::scene::CanPublishMaterialBindings(sceneGraph_,*bindings,materialBindingContext(manager))) ||
-      (routing && !controller.canExchangeMaterialRouting(*routing,epoch)) ||
-      (culling && !subs_.gpuCullManager->canExchangeGeneration(*culling)) ||
-      (shadowCulling && !subs_.shadowCullManager->canExchangeGeneration(*shadowCulling)) ||
-      (ray && !subs_.rayShadowManager->canExchangeGeneration(*ray)) ||
-      (lightBindings && !lighting.canExchangeRayShadowBindings(*lightBindings)) ||
-      !subs_.frameResourceManager->canPublishAuxiliaryBindings(auxiliaryBindings) ||
-      (ddgi && !subs_.ddgiManager->canPublishSceneHistoryReset(*ddgi)))
-    throw std::runtime_error("Scene changed while preparing a material edit");
-  if(bindings) {const bool ok=container::scene::PublishMaterialBindings(sceneGraph_,*bindings,materialBindingContext(manager));assert(ok);}
-  if(material) manager.exchangeMaterialGeneration(*material,gltfAnimation_.get());
-  else {
-    if(resources) manager.exchangeSourceResourceRetirement(*resources,gltfAnimation_.get());
-    manager.exchangeSceneBindings(*sceneBindings,resources?gltfAnimation_.get():nullptr);
-  }
-  if(routing) controller.exchangeMaterialRouting(*routing,manager.materialRevision(),manager.generationEpoch());
-  else controller.acknowledgeMaterialRevision(manager.materialRevision());
-  if(geometryChanged) {
-    subs_.gltfDeformationPass.swap(deformation);
-    syncSceneStateFromController();
-    gltfDeformationGraphIdentity_=subs_.gltfDeformationPass?sceneGraph_.identity():0;
-    gltfDeformationSourceRevision_=manager.geometryRevision();
-    gltfDeformationTopologyRevision_=topology;
-    gltfDeformationVertexCount_=bindVertexCount;
-    gltfDeformationImageCount_=imageCount;
-    gltfDeformationSubmittedEpoch_.reset();
-    gltfDeformationHistoryReset_=true;
-    gltfDeformationMaxPositionDelta_=0;
-    selectedDrawCommands_.clear();
-  }
-  if(culling){const bool ok=subs_.gpuCullManager->exchangeGeneration(*culling);assert(ok);}
-  if(shadowCulling){const bool ok=subs_.shadowCullManager->exchangeGeneration(*shadowCulling);assert(ok);}
-  if(ray){const bool ok=subs_.rayShadowManager->exchangeGeneration(*ray);assert(ok);}
-  if(lightBindings){const bool ok=lighting.exchangeRayShadowBindings(*lightBindings);assert(ok);}
-  if(ddgi){const bool ok=subs_.ddgiManager->publishSceneHistoryReset(*ddgi);assert(ok);}
-  {const bool ok=subs_.frameResourceManager->publishAuxiliaryBindings(auxiliaryBindings);assert(ok);}
-  if(auxiliary) subs_.pbrAuxiliaryPass.swap(auxiliary);
-  subs_.sceneProviderSynchronizer->exchangeState(providers,*subs_.sceneProviderRegistry,registry);
-  subs_.frameRuntimeResourceRegistry->swapState(runtime);std::swap(meshProviderAssetCache_,assetCache);
-  if(routing) {
-    buffers_.objects.swap(nextObjects);buffers_.objectCapacities.swap(nextCapacities);buffers_.shadowObjectDescriptorReady.swap(shadowReady);
-    for(auto& old:nextObjects) if(old.buffer && !controller.ownsObjectBuffer(old.buffer) &&
-        std::ranges::none_of(routing->objectBuffers(),[&](const auto& owned){return owned.buffer==old.buffer;})) svc_.allocationManager.destroyBuffer(old);
-  }
-  ddgiSceneChanges_.clear();ddgiTrackedSceneRevision_=0;
-  if(subs_.temporalManager) subs_.temporalManager->reset(std::move(reason));
-  lastEditedSourceMaterial_=publication.editedSource;++materialPublications_;
-  return true;
+  frames.stage([&](FrameResourceRegistry& runtime, RenderTechniqueId technique, uint32_t i) {
+    runtime.bindDescriptorSet(technique, "scene-descriptor-set", i, {descriptorSet(i)});
+    runtime.bindDescriptorSet(technique, "light-descriptor-set", i,
+                              {lightBindings ? lightBindings->lightDescriptorSet(i) : lighting.lightDescriptorSet(i)});
+    if (subs_.bimManager && subs_.bimManager->hasScene())
+      runtime.bindDescriptorSet(technique, "bim-scene-descriptor-set", i, {auxiliaryDescriptorSet(i)});
+    runtime.bindBuffer(technique, "scene-object-buffer", i,
+                       {objects[i].buffer, sizeof(container::gpu::ObjectData) * capacities[i], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT});
+  });
+  std::vector<container::gpu::AllocatedBuffer> nextObjects(objects.begin(), objects.end());
+  std::vector<size_t> nextCapacities(capacities.begin(), capacities.end());
+  std::vector<bool> shadowReady(imageCount, shadowCulling.has_value());
+  std::string reason = resources ? "resource retirement" : "material edit";
+  container::scene::MaterialBindingContext bindingContext;
+  const auto validate = [&] {
+    if (!sceneCurrent() || subs_.lightingManager.get() != &lighting || subs_.frameResourceManager.get() != frameOwner ||
+        subs_.sceneProviderSynchronizer.get() != providerOwner || subs_.gpuCullManager.get() != cullOwner ||
+        subs_.shadowCullManager.get() != shadowOwner || subs_.rayShadowManager.get() != rayOwner ||
+        subs_.pbrAuxiliaryPass.get() != auxiliaryOwner || !subs_.frameRuntimeResourceRegistry ||
+        !frames.matches(*subs_.frameRuntimeResourceRegistry, svc_.swapChainManager.imageCount(),
+                        detail::publicationTechnique(subs_.activeTechnique)))
+      throw std::runtime_error("Scene changed while preparing a material edit");
+
+    if (bindings) bindingContext = materialBindingContext(manager);
+    if ((material && !manager.canExchangeMaterialGeneration(*material, gltfAnimation_.get())) ||
+        (resources && !manager.canExchangeSourceResourceRetirement(*resources, gltfAnimation_.get())) ||
+        (sceneBindings && !manager.canExchangeSceneBindings(*sceneBindings, resources ? gltfAnimation_.get() : nullptr)) ||
+        (bindings && !container::scene::CanPublishMaterialBindings(sceneGraph_, *bindings, bindingContext)) ||
+        (routing && !controller.canExchangeMaterialRouting(*routing, epoch)) ||
+        (culling && !subs_.gpuCullManager->canExchangeGeneration(*culling)) ||
+        (shadowCulling && !subs_.shadowCullManager->canExchangeGeneration(*shadowCulling)) ||
+        (ray && !subs_.rayShadowManager->canExchangeGeneration(*ray)) ||
+        (lightBindings && !lighting.canExchangeRayShadowBindings(*lightBindings)) ||
+        !subs_.frameResourceManager->canPublishAuxiliaryBindings(auxiliaryBindings) ||
+        (ddgi && !subs_.ddgiManager->canPublishSceneHistoryReset(*ddgi)))
+      throw std::runtime_error("Material consumers changed while preparing the edit");
+  };
+  const auto exchange = [&]() noexcept {
+    using detail::requirePublicationExchange;
+    if (bindings)
+      requirePublicationExchange(container::scene::PublishMaterialBindings(sceneGraph_, *bindings, bindingContext));
+    if (material) {
+      manager.exchangeMaterialGeneration(*material, gltfAnimation_.get());
+      requirePublicationExchange(!*material);
+    } else {
+      if (resources) exchangeResources();
+      manager.exchangeSceneBindings(*sceneBindings, resources ? gltfAnimation_.get() : nullptr);
+      requirePublicationExchange(!*sceneBindings);
+    }
+    if (routing) {
+      controller.exchangeMaterialRouting(*routing, manager.materialRevision(), manager.generationEpoch());
+      requirePublicationExchange(controller.objectDataRevision() == futureObject &&
+                                 controller.geometryRevision() == futureGeometry);
+    } else {
+      controller.acknowledgeMaterialRevision(manager.materialRevision());
+    }
+    if (geometryChanged) {
+      subs_.gltfDeformationPass.swap(deformation);
+      syncSceneStateFromController();
+      gltfDeformationGraphIdentity_ = subs_.gltfDeformationPass ? sceneGraph_.identity() : 0;
+      gltfDeformationSourceRevision_ = manager.geometryRevision();
+      gltfDeformationTopologyRevision_ = topology;
+      gltfDeformationVertexCount_ = bindVertexCount;
+      gltfDeformationImageCount_ = imageCount;
+      gltfDeformationSubmittedEpoch_.reset();
+      gltfDeformationHistoryReset_ = true;
+      gltfDeformationMaxPositionDelta_ = 0;
+      selectedDrawCommands_.clear();
+    }
+    if (culling) requirePublicationExchange(subs_.gpuCullManager->exchangeGeneration(*culling));
+    if (shadowCulling) requirePublicationExchange(subs_.shadowCullManager->exchangeGeneration(*shadowCulling));
+    if (ray) requirePublicationExchange(subs_.rayShadowManager->exchangeGeneration(*ray));
+    if (lightBindings) requirePublicationExchange(lighting.exchangeRayShadowBindings(*lightBindings));
+    requirePublicationExchange(subs_.frameResourceManager->publishAuxiliaryBindings(auxiliaryBindings));
+    if (auxiliary) subs_.pbrAuxiliaryPass.swap(auxiliary);
+    subs_.sceneProviderSynchronizer->exchangeState(providers, *subs_.sceneProviderRegistry, registry);
+    frames.exchange();
+    std::swap(meshProviderAssetCache_, assetCache);
+    if (routing) {
+      buffers_.objects.swap(nextObjects);
+      buffers_.objectCapacities.swap(nextCapacities);
+      buffers_.shadowObjectDescriptorReady.swap(shadowReady);
+    }
+  };
+  return transaction.publish(validate, exchange, [&]() noexcept {
+    // Only the old frontend-owned buffers need explicit release. The controller
+    // and routing candidate retain ownership of their live and retired buffers.
+    if (routing) {
+      for (auto& old : nextObjects)
+        if (old.buffer && !controller.ownsObjectBuffer(old.buffer) &&
+            std::ranges::none_of(routing->objectBuffers(), [&](const auto& owned) { return owned.buffer == old.buffer; }))
+          svc_.allocationManager.destroyBuffer(old);
+    }
+    if (ddgi) detail::requirePublicationExchange(subs_.ddgiManager->publishSceneHistoryReset(*ddgi));
+    ddgiSceneChanges_.clear();
+    ddgiTrackedSceneRevision_ = 0;
+    if (subs_.temporalManager) subs_.temporalManager->reset(std::move(reason));
+    lastEditedSourceMaterial_ = publication.editedSource;
+    ++materialPublications_;
+  });
 }
 
 bool RendererFrontend::replayMaterialEdit(const MaterialEditHistory& state,GltfMaterialEditSide side) {

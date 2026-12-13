@@ -1,4 +1,6 @@
 #include "../scene/camera_generation_test_support.h"
+#include "../../../src/renderer/core/PreparedRenderPublication.h"
+#include "../../../src/renderer/core/RendererPublicationReaders.h"
 
 #include <Container/ecs/World.h>
 #include <Container/renderer/lighting/ImportedSceneLightEdits.h>
@@ -144,6 +146,76 @@ TEST_F(LightEditGenerationGpu, ImportedPointPublishesActualDescriptorsForEveryIm
   EXPECT_EQ(manager->generationEpoch(),epoch);EXPECT_EQ(manager->geometryRevision(),geometry);EXPECT_EQ(manager->materialRevision(),material);
   EXPECT_EQ(world.entityCount(),worldCount);EXPECT_EQ(world.activeCamera(),camera);EXPECT_EQ(context.data(),contextBytes);
   EXPECT_EQ(world.registry().ctx().find<std::string>(),&context);
+}
+
+TEST_F(LightEditGenerationGpu, StaleBimReaderAndLateStopPreserveBothImagesAndTheHistoryCommand) {
+  namespace publication = container::renderer::detail;
+  BimSceneProvider provider({"auxiliary-bim-scene"});
+  BimSceneAsset asset;
+  asset.elementCount = 1;
+  provider.update(asset, {1, 1, 1});
+  struct Owners {
+    const std::unique_ptr<SceneManager>& sceneManager;
+    std::unique_ptr<SceneProviderRegistry> sceneProviderRegistry{std::make_unique<SceneProviderRegistry>()};
+    std::unique_ptr<BimManager> bimManager;
+    std::unique_ptr<DdgiManager> ddgiManager;
+  } owners{manager};
+  owners.sceneProviderRegistry->registerProvider(provider);
+
+  const auto before = read();
+  const auto revision = lighting->lightEditRevision();
+  const std::array sets{lighting->lightDescriptorSet(0), lighting->lightDescriptorSet(1)};
+  const auto initialAllocations = allocations();
+  unsigned receipts{};
+  enum class Case { Stale, Cancel, Commit };
+  for (const auto scenario : {Case::Stale, Case::Cancel, Case::Commit}) {
+    EXPECT_EQ(allocations(), initialAllocations);
+    auto edit = lighting->prepareLightEdit(selected(EditableLightType::Point).target, pointPatch());
+    const auto command = edit.command();
+    std::stop_source stop;
+    publication::RenderPublicationReaders readers(graph, owners, device->device());
+    publication::PreparedRenderPublication tx(stop.get_token(), [&] { readers.retire(); });
+    ASSERT_TRUE(tx.prepare([] {}));
+    publication::ScenePublicationExternalProof proof(nullptr, *owners.sceneProviderRegistry,
+        manager->materialCount(), false, std::nullopt, manager.get());
+    if (scenario == Case::Stale) {
+      ++asset.nativeCurveRangeCount;
+      provider.update(asset, {1, 1, 1}); // unchanged revision, changed reader contents
+    }
+    const auto publishEdit = [&] {
+      return tx.publish([&] {
+        material_publication_test::AllocationGuard deny(true);
+        const bool current = readers.matches(proof) && lighting->canExchangeLightEdit(edit);
+        deny.disable();
+        EXPECT_EQ(deny.allocations(), 0u);
+        if (!current) throw std::runtime_error("Stale light readers");
+        if (scenario == Case::Cancel) stop.request_stop();
+      }, [&]() noexcept {
+        material_publication_test::AllocationGuard deny(true);
+        publication::requirePublicationExchange(lighting->exchangeLightEdit(edit));
+      }, [&]() noexcept { ++receipts; });
+    };
+    if (scenario == Case::Commit) {
+      ASSERT_TRUE(publishEdit());
+      EXPECT_TRUE(command.published());
+      EXPECT_EQ(receipts, 1u);
+      auto expected = before;
+      expected[5] = bits({-4,-3,2,5});
+      expected[6] = bits({.125f,.25f,.5f,11});
+      everyFrame(expected);
+    } else {
+      if (scenario == Case::Stale) {
+        EXPECT_THROW((void)publishEdit(), std::runtime_error);
+      } else {
+        EXPECT_FALSE(publishEdit());
+      }
+      EXPECT_FALSE(command.published());
+      EXPECT_EQ(receipts, 0u);
+      EXPECT_EQ(lighting->lightEditRevision(), revision);
+      for (uint32_t image = 0; image < 2; ++image) EXPECT_EQ(lighting->lightDescriptorSet(image), sets[image]);
+      everyFrame(before);
+    }
+  }
 }
 
 TEST_F(LightEditGenerationGpu, AcquiredImageUploadLeavesOtherLightDescriptorsOnPriorSnapshot) {

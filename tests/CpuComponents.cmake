@@ -30,6 +30,12 @@ add_custom_test(async_model_preparation_tests
     Threads::Threads)
 set_tests_properties(async_model_preparation_tests PROPERTIES LABELS "cpu;assets")
 
+add_custom_test(prepared_render_publication_tests
+    ${TESTS_DIR}/renderer/core/prepared_render_publication_tests.cpp "" ${TEST_RESULTS_DIR}
+    Threads::Threads)
+target_include_directories(prepared_render_publication_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/renderer/core)
+set_tests_properties(prepared_render_publication_tests PROPERTIES LABELS "cpu;renderer")
+
 add_custom_test(bim_analysis_job_tests
     ${TESTS_DIR}/utility/bim_analysis_job_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_bim_analysis)

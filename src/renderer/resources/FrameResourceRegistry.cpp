@@ -290,6 +290,34 @@ std::vector<const FrameResourceBinding*> FrameResourceRegistry::bindingsForFrame
   return matches;
 }
 
+bool FrameResourceRegistry::sameState(const FrameResourceRegistry& other) const noexcept {
+  if (nextBindingHandleId_ != other.nextBindingHandleId_) return false;
+  const auto sameImage = [](const auto& a, const auto& b) {
+    return a.format == b.format && a.extent.width == b.extent.width &&
+           a.extent.height == b.extent.height && a.extent.depth == b.extent.depth &&
+           a.usage == b.usage && a.samples == b.samples;
+  };
+  const auto sameBuffer = [](const auto& a, const auto& b) {
+    return a.size == b.size && a.usage == b.usage;
+  };
+  const auto sameDescriptor = [&](const FrameResourceDesc& a, const FrameResourceDesc& b) {
+    return a.key == b.key && a.kind == b.kind && a.lifetime == b.lifetime &&
+           sameImage(a.image, b.image) && sameBuffer(a.buffer, b.buffer) &&
+           a.framebuffer.attachmentCount == b.framebuffer.attachmentCount;
+  };
+  const auto sameBinding = [&](const FrameResourceBinding& a, const FrameResourceBinding& b) {
+    return a.handle == b.handle && a.key == b.key && a.frameIndex == b.frameIndex && a.kind == b.kind &&
+           a.image.image == b.image.image && a.image.view == b.image.view && sameImage(a.image, b.image) &&
+           a.buffer.buffer == b.buffer.buffer && sameBuffer(a.buffer, b.buffer) &&
+           a.framebuffer.framebuffer == b.framebuffer.framebuffer && a.framebuffer.renderPass == b.framebuffer.renderPass &&
+           a.framebuffer.extent.width == b.framebuffer.extent.width && a.framebuffer.extent.height == b.framebuffer.extent.height &&
+           a.framebuffer.attachmentCount == b.framebuffer.attachmentCount &&
+           a.descriptor.descriptorSet == b.descriptor.descriptorSet && a.sampler.sampler == b.sampler.sampler;
+  };
+  return std::ranges::equal(resources_, other.resources_, sameDescriptor) &&
+         std::ranges::equal(bindings_, other.bindings_, sameBinding);
+}
+
 void FrameResourceRegistry::clearTechnique(RenderTechniqueId technique) {
   std::erase_if(resources_, [technique](const FrameResourceDesc& resource) {
     return resource.key.technique == technique;

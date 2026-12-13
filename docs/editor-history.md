@@ -54,6 +54,34 @@ physics checks, object/provider refresh, asynchronous DDGI synchronization and
 temporal invalidation. GPU publication occurs after frame readers retire;
 input-time drags only queue publication.
 
+### Material, resource and light edits
+
+The renderer uses `PreparedRenderPublication` for both direct edits and history
+replay. Each edit owns its detached manager resources until the render thread
+has retired DDGI and device readers twice, once before staging dependent
+resources and once before checking the final scene, provider and frame
+bindings. A failed check or a stop request before commit discards the
+candidate and leaves the history cursor in place. The gate accepts an
+optional stop token. Interactive edits still run synchronously, and Esc
+replays the original state of a gesture that has already been previewed.
+
+After the final cancellation check, the renderer exchanges the prepared
+resources without allocating or throwing. The detached owners then hold
+the old resources. Both raster techniques and the active technique receive
+the new bindings for every frame image. A light edit preserves geometry and
+acceleration structures. A source-only resource change leaves sampled
+bindings and temporal history intact. Edits that change rendered content
+reset the relevant histories after the exchanges succeed.
+
+`prepared_render_publication_tests` exercises cancellation and failure at
+each phase in both build profiles. The desktop `resource_pipeline_registry_tests`
+checks two-image binding exchanges with allocation denied. Run
+`light_edit_generation_gpu_tests` with `CONTAINER_RUN_GPU_LIGHT_EDITS=1` to
+verify that stale BIM readers and cancelled edits preserve both descriptor
+sets and the original history command on the GPU.
+
+### History validation
+
 Build and run `edit_history_tests`, `scene_edit_history_tests`,
 `scene_graph_edit_tests`, `scene_hierarchy_ui_tests`, and `physics_scene_tests`.
 These cover branching/eviction, rejected commands, exact affine replay,
