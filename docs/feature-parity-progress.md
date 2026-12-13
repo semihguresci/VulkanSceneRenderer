@@ -1,5 +1,8 @@
 # Feature parity implementation progress
 
+> **Historical snapshot.** The status and limitations below apply to this document.
+> See the [current architecture](architecture.md) and [capability map](capabilities.md) for shipped and tested behavior.
+
 Tracker: [#121](https://github.com/semihguresci/VulkanSceneRenderer/issues/121).
 First implementation batch, validated on 2026-10-25. Changes are in the local
 working tree; no commit, push or pull request was created by this batch.

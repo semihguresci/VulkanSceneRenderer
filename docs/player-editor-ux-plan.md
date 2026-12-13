@@ -1,5 +1,8 @@
 # Player and Editor UX Plan
 
+> **Historical snapshot.** The status and limitations below apply to this document.
+> See the [current architecture](architecture.md) and [capability map](capabilities.md) for shipped and tested behavior.
+
 This plan defines the user experience direction for splitting the renderer into
 two primary modes: a focused player/renderer mode and a full editor mode. The
 goal is to grow the project toward a professional scene creation tool using

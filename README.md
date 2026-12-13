@@ -6,6 +6,9 @@ glTF/GLB and IFC/IFCX loading.
 Inspect complex scenes, edit materials and transforms, play animation, and save
 portable glTF or GLB assets.
 
+See the [capability map](docs/capabilities.md) for supported APIs, examples,
+tested configurations and the contents of published previews.
+
 ## Editor workspace
 
 ![Path-traced Tekla House with floor-plan linework and docked Scene Controls](docs/images/readme/editor-docked.png)

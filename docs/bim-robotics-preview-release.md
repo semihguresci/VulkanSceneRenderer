@@ -21,6 +21,13 @@ platform.
 - `robotics-preview-windows-x64` contains the Windows ZIP.
 - `robotics-preview-linux-x64` contains the Ubuntu Nav2 tarball.
 
+[Paired build 46158536771](https://github.com/semihguresci/VulkanSceneRenderer/actions/runs/46158536771)
+from the [preview branch commit](https://github.com/semihguresci/VulkanSceneRenderer/commit/030d62c8b3dbbde0e68af1c4e725233de58a1c48)
+`030d62c8` had both archives on 13 December 2026. Their listed expiry
+is 26 February 2027 at 15:11 UTC. The validation run linked in the table
+below records checks only. See [release availability](capabilities.md#build-and-release-availability)
+for the separate Windows application previews.
+
 Use downloads from the same run for matching source revisions. Sign in to
 GitHub to download the artifacts before they expire.
 [Workflow runs](https://github.com/semihguresci/VulkanSceneRenderer/actions/workflows/robotics-physics-validation.yml) · [GitHub artifact downloads](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)

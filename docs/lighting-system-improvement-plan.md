@@ -1,5 +1,8 @@
 # VulkanSceneRenderer — Lighting System Improvement Plan
 
+> **Historical snapshot.** The status and limitations below apply to this document.
+> See the [current architecture](architecture.md) and [capability map](capabilities.md) for shipped and tested behavior.
+
 > **Project:** VulkanSceneRenderer
 > **Branch:** `main`  
 > **Date:** 2025  

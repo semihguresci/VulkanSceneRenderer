@@ -1,5 +1,8 @@
 # VulkanSceneRenderer — Architecture Refactoring Plan
 
+> **Historical snapshot.** The status and limitations below apply to this document.
+> See the [current architecture](architecture.md) and [capability map](capabilities.md) for shipped and tested behavior.
+
 > **Project:** VulkanSceneRenderer
 > **Branch:** `refactor`  
 > **Date:** 2025  

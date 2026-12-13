@@ -1,5 +1,8 @@
 # BIM, editor, design, and rendering workflow audit
 
+> **Historical snapshot.** The status and limitations below apply to this audit.
+> See the [current architecture](architecture.md) and [capability map](capabilities.md) for shipped and tested behavior.
+
 The audit used Windows 11, the MSVC Release renderer at `6463e46d0fa42654a9cb63278eda20fa0f39151b`, and a GeForce RTX 2080 SUPER. The executable SHA-256 was `988f441815c45ae699568e5df8f3bc95af7615316c84dcf3954838c99a3ba761`. The build includes OpenVDB and has physics disabled. The audit covers the Dear ImGui desktop workspace. [Tracking issue #444](https://github.com/semihguresci/VulkanSceneRenderer/issues/444) · [Editor controls](current-editor-controls.md)
 
 **Verified** means the described interaction or capture worked on the pinned build. **Partial** means part of the workflow worked and a specific step or format lost information. **Missing** means the editor or output format has no implementation for the stated capability. **Unverified** means the source, fixture, or test could establish only a narrower result. Each row specifies the evidence and its scope.
