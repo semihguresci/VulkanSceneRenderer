@@ -262,8 +262,11 @@ def main():
     counts['editor-controls'] = len(gui)
     counts['png-opacity'] = png_opacity_cases(renderer, output)
     if not args.raster_only:
+        # Match the raster cases. Editing the point clears the initial mesh
+        # outline, so select the same light before the baseline capture too.
         states = run(renderer, output, 'reference', source, 'path-tracing', [2, 4, 6, 8],
-                     [edit(3, dict(intensity=45)), action(5, 'undo'), action(7, 'redo')],
+                     [dict(frame=1, lightSelection=POINT), edit(3, dict(intensity=45)),
+                      action(5, 'undo'), action(7, 'redo')],
                      ('--path-spp', '16', '--path-samples', '32', '--path-bounces', '3', '--path-seed', '7'))
         for image, state in states.values():
             path = state['referencePath']
