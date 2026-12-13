@@ -1,6 +1,8 @@
 #include "Container/app/AppConfig.h"
 #include "Container/common/CommonMath.h"
 #include "Container/renderer/bim/BimManager.h"
+#include "Container/renderer/core/FrameRecorder.h"
+#include "Container/renderer/core/ScreenshotCaptureRecorder.h"
 #include "Container/renderer/debug/DebugOverlayRenderer.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
 #include "Container/utility/Camera.h"
@@ -894,13 +896,23 @@ TEST(RenderingConventionTests, DeferredRasterDebugOverlaysUsePlanner) {
                        "recordDeferredDebugOverlayNormalValidationCommands"));
   EXPECT_TRUE(contains(overlayRouting,
                        "recordDeferredDebugOverlaySurfaceNormalCommands"));
-  const size_t sortedWireframe =
-      lightingBlock.find("!recordWireframeOitOverlay(");
-  const size_t directWireframe =
-      lightingBlock.find("recordDeferredDebugOverlayWireframeOverlayCommands(");
-  ASSERT_NE(sortedWireframe, std::string::npos);
-  ASSERT_NE(directWireframe, std::string::npos);
-  EXPECT_LT(sortedWireframe, directWireframe);
+  // Both recording scopes share the OIT-first fallback.
+  const size_t wireframeHelper = lightingPassRecorder.find("void recordWireframeOverlay(");
+  ASSERT_NE(wireframeHelper, std::string::npos);
+  ASSERT_LT(wireframeHelper, lightingPass);
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      lightingPassRecorder.substr(wireframeHelper, lightingPass - wireframeHelper),
+      "if (!recordWireframeOitOverlay(cmd, p, inputs, depthTest, oitSet))"
+      " (void)recordDeferredDebugOverlayWireframeOverlayCommands(cmd, inputs);"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      lightingBlock,
+      "recordWireframeOverlay(cmd, p, debugOverlayRecordInputs,"
+      " wireframeSettings.depthTest, bimOverlays.nativeOitSet);"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      lightingPassRecorder.substr(lightingPassEnd),
+      "recordWireframeOverlay(cmd, p, inputs, lightingState.wireframeSettings.depthTest,"
+      " overlays.nativeOitSet);"));
+  EXPECT_FALSE(contains(lightingBlock, "recordDeferredDebugOverlayWireframeOverlayCommands("));
   EXPECT_TRUE(contains(lightingBlock, "recordBimRasterOverlays("));
   EXPECT_FALSE(contains(lightingBlock, "pipelineForDeferredDebugOverlay"));
   EXPECT_FALSE(contains(lightingBlock, "drawWireframeSource"));
@@ -1233,9 +1245,6 @@ TEST(RenderingConventionTests,
   EXPECT_TRUE(contains(
       deferred, "fragMain(VSOutput input DEFERRED_GBUFFER_SAMPLE_INPUT)"));
   EXPECT_TRUE(contains(
-      deferred,
-      "[[vk::binding(3, 2)]] StructuredBuffer<GpuMaterial> uMaterials"));
-  EXPECT_TRUE(contains(
       deferred, "uint materialIndex = DecodeGBufferMaterialIndex(material.w)"));
   EXPECT_TRUE(contains(deferred,
                        "GpuMaterial materialData = uMaterials[materialIndex]"));
@@ -1244,26 +1253,10 @@ TEST(RenderingConventionTests,
   EXPECT_FALSE(contains(deferred, "bool thinSurface = material.w > 0.5"));
   EXPECT_TRUE(contains(renderGraph, "\"GBufferSpecular\""));
 
-  const size_t lightingLayoutPos = pipelineBuilder.find(
-      "std::vector<VkDescriptorSetLayout> lightingSets{");
-  ASSERT_NE(lightingLayoutPos, std::string::npos);
+  // shader_interfaces covers the compiled non-tiled lighting layout.
   const size_t tiledLayoutPos =
-      pipelineBuilder.find("std::vector<VkDescriptorSetLayout> tiledSets{",
-                           lightingLayoutPos);
+      pipelineBuilder.find("std::vector<VkDescriptorSetLayout> tiledSets{");
   ASSERT_NE(tiledLayoutPos, std::string::npos);
-  const std::string lightingLayoutBlock = pipelineBuilder.substr(
-      lightingLayoutPos, tiledLayoutPos - lightingLayoutPos);
-  EXPECT_TRUE(contains(lightingLayoutBlock, "descriptorLayouts.lighting"));
-  EXPECT_TRUE(contains(lightingLayoutBlock, "descriptorLayouts.light"));
-  EXPECT_TRUE(contains(lightingLayoutBlock, "descriptorLayouts.scene"));
-  EXPECT_TRUE(containsIgnoringWhitespace(
-      lightingLayoutBlock,
-      "lightingSets{descriptorLayouts.lighting, descriptorLayouts.light,"
-      "descriptorLayouts.scene};"));
-  EXPECT_TRUE(containsIgnoringWhitespace(
-      lightingLayoutBlock,
-      "layouts.lighting = pipelineManager_.createPipelineLayout("
-      "lightingSets, {lightPCR});"));
   const size_t shadowLayoutPos =
       pipelineBuilder.find("layouts.shadow", tiledLayoutPos);
   ASSERT_NE(shadowLayoutPos, std::string::npos);
@@ -1480,10 +1473,6 @@ TEST(RenderingConventionTests,
       readRepoTextFile("shaders/area_light_common.slang");
   const std::string transparent =
       readRepoTextFile("shaders/forward_transparent.slang");
-  const std::string pushConstantsCommon =
-      readRepoTextFile("shaders/push_constants_common.slang");
-  const std::string lightPushConstants = readRepoTextFile(
-      "include/Container/renderer/lighting/LightPushConstants.h");
   const std::string sceneData =
       readRepoTextFile("include/Container/utility/SceneData.h");
   const std::string guiManager = readRepoTextFile("src/utility/GuiManager.cpp");
@@ -1561,17 +1550,6 @@ TEST(RenderingConventionTests,
   EXPECT_TRUE(contains(shadowManager, "sourceRadius"));
   EXPECT_FALSE(contains(shadowManager, "kLocalShadowFallbackRange"));
 
-  EXPECT_TRUE(contains(pushConstantsCommon, "uint contactVisibilityEnabled"));
-  EXPECT_TRUE(contains(pushConstantsCommon, "uint localShadowEnabled"));
-  EXPECT_TRUE(
-      contains(lightPushConstants, "uint32_t contactVisibilityEnabled"));
-  EXPECT_TRUE(contains(lightPushConstants, "uint32_t localShadowEnabled"));
-  EXPECT_TRUE(
-      contains(lightPushConstants,
-               "offsetof(LightPushConstants, contactVisibilityEnabled) == 64"));
-  EXPECT_TRUE(
-      contains(lightPushConstants,
-               "offsetof(LightPushConstants, localShadowEnabled) == 68"));
   EXPECT_TRUE(contains(sceneData, "uint32_t contactVisibilityEnabled"));
   EXPECT_TRUE(contains(sceneData, "uint32_t localShadowEnabled"));
   EXPECT_TRUE(contains(
@@ -2840,7 +2818,6 @@ TEST(RenderingConventionTests, SectionPlanePushConstantsMatchShaderContracts) {
 
   const std::string pushConstants =
       readRepoTextFile("shaders/push_constants_common.slang");
-  EXPECT_TRUE(contains(pushConstants, "struct BindlessPushConstants"));
   EXPECT_TRUE(contains(pushConstants, "struct ShadowPushConstants"));
   EXPECT_TRUE(contains(pushConstants, "struct WireframePushConstants"));
   EXPECT_TRUE(contains(pushConstants, "struct NormalValidationPushConstants"));
@@ -2932,13 +2909,29 @@ TEST(RenderingConventionTests, SectionedSelectionUsesVisibleGpuPickFirst) {
 
   const size_t sectionPlane =
       selectBlock.find("const bool sectionPlaneEnabled");
-  const size_t gpuPick = selectBlock.find("samplePickIdAtCursor");
+  // Overview may sample a light icon before mapping the cursor to scene UVs.
+  // The scene ID must still be sampled unconditionally with clipping enabled.
+  const size_t gpuPick = selectBlock.find("samplePickIdAtCursor(cursorX, cursorY, gpuPickId)");
+  const size_t gpuBranch = selectBlock.find("if (hasGpuPick)");
+  const size_t cpuScenePick = selectBlock.find("pickRenderableNodeHit");
+  const size_t cpuBimPick = selectBlock.find("pickRenderableObject");
   ASSERT_NE(sectionPlane, std::string::npos);
   ASSERT_NE(gpuPick, std::string::npos);
+  ASSERT_NE(gpuBranch, std::string::npos);
+  ASSERT_NE(cpuScenePick, std::string::npos);
+  ASSERT_NE(cpuBimPick, std::string::npos);
   EXPECT_LT(sectionPlane, gpuPick);
-  EXPECT_FALSE(contains(selectBlock, "!sectionPlaneEnabled &&"));
-  EXPECT_TRUE(
-      contains(selectBlock, "const bool hasGpuPick = samplePickIdAtCursor"));
+  EXPECT_LT(gpuPick, gpuBranch);
+  EXPECT_LT(gpuBranch, cpuScenePick);
+  EXPECT_LT(gpuBranch, cpuBimPick);
+  EXPECT_FALSE(containsIgnoringWhitespace(selectBlock, "!sectionPlaneEnabled &&"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      selectBlock,
+      "const bool sampledPick = samplePickIdAtCursor(cursorX, cursorY, gpuPickId);"
+      "const auto gpuTarget = sampledPick ? decodeGpuPickId(gpuPickId) : GpuPickTarget{};"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      selectBlock, "const bool hasGpuPick = sampledPick &&"
+                   " (!overview || gpuTarget.kind != GpuPickTargetKind::Light);"));
 }
 
 TEST(RenderingConventionTests, HoverPickingUsesGpuPickBeforeCpuTraversal) {
@@ -2961,8 +2954,15 @@ TEST(RenderingConventionTests, HoverPickingUsesGpuPickBeforeCpuTraversal) {
   ASSERT_NE(cpuBimPick, std::string::npos);
   EXPECT_LT(gpuPick, cpuScenePick);
   EXPECT_LT(gpuPick, cpuBimPick);
-  EXPECT_TRUE(contains(hoverBlock, "GpuPickTarget target"));
-  EXPECT_TRUE(contains(hoverBlock, "} else {"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      hoverBlock,
+      "const bool sampledPick = samplePickIdAtCursor(cursorX, cursorY, gpuPickId);"
+      "const auto target = sampledPick ? decodeGpuPickId(gpuPickId) : GpuPickTarget{};"
+      "const bool hasGpuPick = sampledPick && (!overview || target.kind != GpuPickTargetKind::Light);"));
+  EXPECT_TRUE(containsIgnoringWhitespace(hoverBlock, "else if (hasGpuPick) {"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      hoverBlock, "} else { const SceneNodePickHit sceneHit = "
+                  "subs_.sceneController->pickRenderableNodeHit("));
 }
 
 TEST(RenderingConventionTests, TransformGizmoOverlaysAfterOitResolve) {
@@ -5050,12 +5050,6 @@ TEST(RenderingConventionTests, DeferredLightingDescriptorsUsePlanner) {
   EXPECT_FALSE(contains(planner, "GuiManager"));
   EXPECT_FALSE(contains(planner, "BimManager"));
   EXPECT_FALSE(contains(planner, "vkCmd"));
-  EXPECT_TRUE(
-      contains(frameResourceManager, "{18, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER"));
-  EXPECT_TRUE(
-      contains(frameResourceManager, "{19, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE"));
-  EXPECT_TRUE(
-      contains(frameResourceManager, "{20, VK_DESCRIPTOR_TYPE_SAMPLER"));
   EXPECT_TRUE(contains(frameResourceManager,
                        "sizeof(container::gpu::LocalShadowData)"));
   EXPECT_TRUE(contains(frameResourceManager, "fallbackLocalShadowDataBuffer_"));
@@ -5133,8 +5127,6 @@ TEST(RenderingConventionTests, DeferredLightGizmosUseRecorder) {
       readRepoTextFile("include/Container/renderer/lighting/LightingManager.h");
   const std::string lightingManager =
       readRepoTextFile("src/renderer/lighting/LightingManager.cpp");
-  const std::string pushConstantsHeader = readRepoTextFile(
-      "include/Container/renderer/lighting/LightPushConstants.h");
   const std::string pushConstantBlock =
       readRepoTextFile("include/Container/renderer/core/PushConstantBlock.h");
   const std::string pipelineBuilder =
@@ -5202,11 +5194,8 @@ TEST(RenderingConventionTests, DeferredLightGizmosUseRecorder) {
 
   EXPECT_TRUE(contains(lightingManagerHeader, "LightPushConstants.h"));
   EXPECT_FALSE(contains(lightingManagerHeader, "struct LightPushConstants"));
-  EXPECT_TRUE(contains(pushConstantsHeader, "struct LightPushConstants"));
-  EXPECT_TRUE(contains(pushConstantsHeader, "offsetof(LightPushConstants"));
   EXPECT_TRUE(contains(pushConstantBlock, "LightPushConstants.h"));
   EXPECT_FALSE(contains(pushConstantBlock, "LightingManager.h"));
-  EXPECT_TRUE(contains(pipelineBuilder, "LightPushConstants.h"));
   EXPECT_FALSE(contains(pipelineBuilder, "LightingManager.h"));
 
   EXPECT_TRUE(contains(plannerHeader, "DeferredLightGizmoPlanInputs"));
@@ -6341,7 +6330,23 @@ TEST(RenderingConventionTests, ScreenshotCopyRecordingUsesCaptureHelper) {
   EXPECT_TRUE(contains(screenshotRecorder, "hasScreenshotCopyWork"));
   EXPECT_TRUE(contains(screenshotRecorder, "vkCmdCopyImageToBuffer"));
   EXPECT_TRUE(contains(screenshotRecorder, "VK_PIPELINE_STAGE_HOST_BIT"));
-  EXPECT_TRUE(contains(screenshotRecorder, "VK_IMAGE_LAYOUT_PRESENT_SRC_KHR"));
+  EXPECT_EQ(container::renderer::FrameScreenshotCapture{}.sourceLayout,
+            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+  EXPECT_EQ(container::renderer::ScreenshotCopyInputs{}.sourceLayout,
+            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      readRepoTextFile("src/renderer/core/RendererFrontend.cpp"),
+      "if (svc_.swapChainManager.offscreen())"
+      " p.screenshot.sourceLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;"));
+  EXPECT_TRUE(contains(screenshotBlock, ".sourceLayout = p.screenshot.sourceLayout"));
+  const size_t toTransfer = screenshotRecorder.find("toTransfer.oldLayout = inputs.sourceLayout");
+  const size_t copy = screenshotRecorder.find("vkCmdCopyImageToBuffer");
+  const size_t restore = screenshotRecorder.find("toSource.newLayout = inputs.sourceLayout");
+  ASSERT_NE(toTransfer, std::string::npos);
+  ASSERT_NE(copy, std::string::npos);
+  ASSERT_NE(restore, std::string::npos);
+  EXPECT_LT(toTransfer, copy);
+  EXPECT_LT(copy, restore);
 }
 
 TEST(RenderingConventionTests, AutoExposurePercentileMeteringRejectsOutliers) {

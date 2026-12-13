@@ -1,4 +1,5 @@
 #include "Container/renderer/lighting/DdgiManager.h"
+#include "Container/renderer/pipeline/RasterShaderInterface.h"
 #include "Container/renderer/pipeline/RayEffectPipelines.h"
 #include "Container/renderer/lighting/DdgiAsyncHistory.h"
 #include "Container/renderer/lighting/DdgiDeviceSupport.h"
@@ -771,23 +772,15 @@ void DdgiManager::createPipelines(const std::filesystem::path &root,
   const auto &vk = p.device->raii();
   std::vector<vk::DescriptorSetLayoutBinding> bindings;
   for (uint32_t i = 0; i < 12; ++i) {
-    auto type = i == 0 ? vk::DescriptorType::eUniformBuffer
-                : i == 1 || i == 2 || i == 9 ? vk::DescriptorType::eSampledImage
-                : i == 3 || i == 10          ? vk::DescriptorType::eSampler
-                : i == 7 || i == 8           ? vk::DescriptorType::eStorageImage
-                                   : vk::DescriptorType::eStorageBuffer;
+    const auto type = static_cast<vk::DescriptorType>(raster::ddgiDescriptorType(i));
     bindings.emplace_back(i, type, 1, vk::ShaderStageFlagBits::eCompute);
   }
   p.computeSetLayout = vk::raii::DescriptorSetLayout(
       vk, vk::DescriptorSetLayoutCreateInfo({}, bindings));
   std::vector<vk::DescriptorSetLayoutBinding> readBindings;
-  for (auto b : bindings)
-    if (b.binding == 0 || b.binding == 1 || b.binding == 2 || b.binding == 3 ||
-        b.binding == 4 || b.binding == 11) {
-      b.stageFlags =
-          vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eVertex;
-      readBindings.push_back(b);
-    }
+  for (const auto& b : raster::ddgiReadBindings())
+    readBindings.emplace_back(b.binding, static_cast<vk::DescriptorType>(b.descriptorType),
+                              b.descriptorCount, vk::ShaderStageFlags(b.stageFlags));
   p.layout = vk::raii::DescriptorSetLayout(
       vk, vk::DescriptorSetLayoutCreateInfo({}, readBindings));
   vk::SamplerCreateInfo sampler{};

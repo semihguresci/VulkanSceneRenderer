@@ -6,6 +6,7 @@
 #include "Container/renderer/effects/OitManager.h"
 #include "Container/renderer/forward/ForwardRasterResourceBridge.h"
 #include "Container/renderer/lighting/SubmittedUploadWait.h"
+#include "Container/renderer/pipeline/RasterShaderInterface.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/Logger.h"
 #include "Container/utility/PipelineManager.h"
@@ -31,10 +32,10 @@ constexpr RenderTechniqueId kDeferredRasterTechnique =
     RenderTechniqueId::DeferredRaster;
 constexpr RenderTechniqueId kForwardRasterTechnique =
     RenderTechniqueId::ForwardRaster;
-constexpr uint32_t kOpaqueReceiverIdBinding = 27;
-constexpr uint32_t kSceneRefractionColorBinding = 28;
-constexpr uint32_t kSceneRefractionDepthBinding = 29;
-constexpr uint32_t kSceneRefractionAvailabilityBinding = 30;
+using raster::kOpaqueReceiverIdBinding;
+using raster::kSceneRefractionColorBinding;
+using raster::kSceneRefractionDepthBinding;
+using raster::kSceneRefractionAvailabilityBinding;
 constexpr VkImageUsageFlags kOpaqueReceiverIdUsage =
     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
@@ -293,49 +294,7 @@ FrameResourceManager::~FrameResourceManager() {
 // -----------------------------------------------------------------------
 void FrameResourceManager::createDescriptorSetLayouts() {
   if (lightingLayout_ == VK_NULL_HANDLE) {
-    std::array<VkDescriptorSetLayoutBinding, 31> b = {{
-        {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,  1,
-         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {1, VK_DESCRIPTOR_TYPE_SAMPLER,          1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {6, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {7, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,   1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {8, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {9, VK_DESCRIPTOR_TYPE_SAMPLER,           1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        // IBL bindings (10-14)
-        {10, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,   1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // irradiance cubemap
-        {11, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,   1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // prefiltered specular cubemap
-        {12, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,   1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // BRDF LUT
-        {13, VK_DESCRIPTOR_TYPE_SAMPLER,          1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // env sampler
-        {14, VK_DESCRIPTOR_TYPE_SAMPLER,          1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // BRDF LUT sampler
-        // AO bindings (15-16)
-        {15, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,   1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // AO texture
-        {16, VK_DESCRIPTOR_TYPE_SAMPLER,          1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // AO sampler
-        {17, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,   1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},  // specular/F0 G-buffer
-        // Local light shadow bindings (18-20)
-        {18, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,   1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {19, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {20, VK_DESCRIPTOR_TYPE_SAMPLER,          1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {21, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // material layers
-        {22, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // material sheen
-        {23, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // anisotropy tangent/strength
-        {24, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // diffuse transmission color/factor
-        {25, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // resolved contact depth
-        {26, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // resolved contact normal
-    }};
-    b[kOpaqueReceiverIdBinding] = {kOpaqueReceiverIdBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1,
-                                   VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    b[kSceneRefractionColorBinding] = {kSceneRefractionColorBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1,
-                                      VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    b[kSceneRefractionDepthBinding] = {kSceneRefractionDepthBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1,
-                                      VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    b[kSceneRefractionAvailabilityBinding] = {kSceneRefractionAvailabilityBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
-                                             VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    for (const auto binding : {0, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17, 21, 22, 23, 24})
-      b[binding].stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
+    constexpr auto b = raster::lightingBindings();
     const std::vector<VkDescriptorBindingFlags> flags(b.size(), 0);
     lightingLayout_ = pipelineMgr_->createDescriptorSetLayout(
         {b.begin(), b.end()}, flags);

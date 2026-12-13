@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "blocks": {
+    "uCamera": "CameraBuffer",
+    "uObjects": "ObjectBuffer",
+    "uMaterials": "GpuMaterial",
+    "uTextureMetadata": "GpuTextureMetadata",
+    "uSceneClip": "SceneClipState",
+    "uLighting": "LightingBuffer",
+    "uPointLights": "PointLightData",
+    "uAreaLights": "AreaLightData",
+    "pc": {"GBuffer": "BindlessPushConstants", "ForwardOpaque": "BindlessPushConstants", "DeferredLighting": "LightPushConstants"}
+  },
+  "layoutRows": {
+    "Scene": ["uCamera", "uObjects", "materialSamplers", "uMaterials", "uTextureMetadata", "materialTextures", "uSceneClip"],
+    "Light": ["uLighting", "uPointLights", "uAreaLights", "uRayShadowRead", "gRayShadowVisibility", "areaLtcMatrix", "areaLtcAmplitude", "areaLtcSampler"],
+    "Lighting": [
+      "uCamera", null, "gAlbedoTexture", "gNormalTexture", "gMaterialTexture", "gEmissiveTexture", "gDepthTexture",
+      "uShadow", "gShadowAtlas", "gShadowSampler", "gIrradianceCubemap", "gPrefilteredCubemap", "gBrdfLUT",
+      "envSampler", "brdfSampler", "gAOTexture", "aoSampler", "gSpecularTexture", "uLocalShadow", "gLocalShadowAtlas",
+      "gLocalShadowSampler", "gMaterialLayersTexture", "gMaterialSheenTexture", "gAnisotropyTexture",
+      "gDiffuseTransmissionTexture", "gContactDepthTexture", "gContactNormalTexture", "gReceiverIds", null, null, null
+    ],
+    "DdgiRead": ["uDdgi", "gDdgiIrradiance", "gDdgiVisibility", "gDdgiSampler", "uDdgiStates", "uDdgiBasePositions"]
+  },
+  "aliases": {"gSceneDepthTexture": "gDepthTexture"},
+  "runtimeArrays": ["materialSamplers"],
+  "groups": {
+    "surface": ["uObjects", "materialSamplers", "uMaterials", "uTextureMetadata", "materialTextures", "pc"],
+    "illumination": ["uRayShadowRead", "gRayShadowVisibility", "uCamera", "uLighting", "uLocalShadow", "gLocalShadowAtlas", "gLocalShadowSampler"],
+    "environment": ["areaLtcMatrix", "areaLtcAmplitude", "areaLtcSampler", "uShadow", "gShadowAtlas", "gShadowSampler", "gIrradianceCubemap", "gPrefilteredCubemap", "gBrdfLUT", "envSampler", "brdfSampler", "uAreaLights"],
+    "gbuffer": ["gAnisotropyTexture", "gDiffuseTransmissionTexture", "gAlbedoTexture", "gNormalTexture", "gMaterialTexture", "gEmissiveTexture", "gDepthTexture", "gSpecularTexture", "gMaterialLayersTexture", "gMaterialSheenTexture", "gReceiverIds", "uMaterials"],
+    "ddgi": ["uDdgi", "gDdgiIrradiance", "gDdgiVisibility", "gDdgiSampler", "uDdgiStates", "uDdgiBasePositions"],
+    "contact": ["gContactDepthTexture", "gContactNormalTexture"]
+  },
+  "entries": {
+    "surfaceVertex": {"entry": "vertMain", "stage": "vertex", "active": ["surface", "uCamera"]},
+    "gbuffer": {"entry": "fragMain", "stage": "fragment", "active": ["surface", "uSceneClip"]},
+    "forward": {"entry": "fragMain", "stage": "fragment", "active": ["surface", "illumination", "environment", "uPointLights", "gSceneDepthTexture", "uSceneClip"]},
+    "directional": {"entry": "fragMain", "stage": "fragment", "active": ["illumination", "environment", "gbuffer", "gAOTexture", "aoSampler"]},
+    "point": {"entry": "fragMain", "stage": "fragment", "active": ["illumination", "gbuffer", "uPointLights", "pc"]}
+  },
+  "variants": {
+    "gbuffer.vert.spv": {"source": "gbuffer.slang", "pipeline": "GBuffer", "interface": "surfaceVertex"},
+    "gbuffer.frag.spv": {"source": "gbuffer.slang", "pipeline": "GBuffer", "interface": "gbuffer"},
+    "forward_opaque.vert.spv": {"source": "forward_opaque.slang", "pipeline": "ForwardOpaque", "interface": "surfaceVertex"},
+    "forward_opaque.frag.spv": {"source": "forward_opaque.slang", "pipeline": "ForwardOpaque", "interface": "forward", "ddgi": true},
+    "forward_opaque_no_ddgi.frag.spv": {"source": "forward_opaque.slang", "pipeline": "ForwardOpaque", "interface": "forward", "defines": ["DDGI_DISABLED=1"]},
+    "deferred_directional.frag.spv": {"source": "deferred_directional.slang", "pipeline": "DeferredLighting", "interface": "directional", "ddgi": true},
+    "deferred_directional_no_ddgi.frag.spv": {"source": "deferred_directional.slang", "pipeline": "DeferredLighting", "interface": "directional", "defines": ["DDGI_DISABLED=1"]},
+    "deferred_directional_msaa.frag.spv": {"source": "deferred_directional.slang", "pipeline": "DeferredLighting", "interface": "directional", "ddgi": true, "msaa": true, "defines": ["DEFERRED_MSAA_GBUFFER=1"]},
+    "deferred_directional_msaa_no_ddgi.frag.spv": {"source": "deferred_directional.slang", "pipeline": "DeferredLighting", "interface": "directional", "msaa": true, "defines": ["DEFERRED_MSAA_GBUFFER=1", "DDGI_DISABLED=1"]},
+    "point_light.frag.spv": {"source": "point_light.slang", "pipeline": "DeferredLighting", "interface": "point", "ddgi": true},
+    "point_light_no_ddgi.frag.spv": {"source": "point_light.slang", "pipeline": "DeferredLighting", "interface": "point", "defines": ["DDGI_DISABLED=1"]}
+  },
+  "unqualified": [
+    "Directional and point-light vertex stages have no active covered resources.",
+    "Shadow, DDGI, ray-read and environment payload internals are excluded. Active descriptor slots are checked.",
+    "Tiled lighting, transparency, OIT, forward SSR/ray-query variants, non-raster pipelines and other shader modules are outside this inventory.",
+    "Optional compilers, backends, runtime sampler capacity, GPU arithmetic and coordinate conventions require separate qualification."
+  ]
+}

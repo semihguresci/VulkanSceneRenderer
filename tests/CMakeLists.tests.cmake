@@ -1,6 +1,9 @@
 enable_testing()
 
 find_package(Python3 COMPONENTS Interpreter QUIET)
+if(SHADER_ABI_VARIANTS)
+    include("${SHADER_ABI_SOURCE}/Contracts.cmake")
+endif()
 if(Python3_Interpreter_FOUND)
     add_test(NAME render_queue_tests COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_SOURCE_DIR}/tests/python/test_render_queue.py")
@@ -1022,7 +1025,7 @@ add_custom_test(source_resource_retirement_gpu_tests
 
 add_custom_test(camera_projection_generation_gpu_tests
     ${CMAKE_SOURCE_DIR}/tests/renderer/scene/camera_projection_generation_gpu_tests.cpp "" ${TEST_RESULTS_DIR}
-    VulkanSceneRenderer_scene
+    VulkanSceneRenderer_scene Dep_Windowing
 )
 target_compile_definitions(camera_projection_generation_gpu_tests PRIVATE
     CONTAINER_CAMERA_PROJECTION_SHADER_PATH="${CONTAINER_CAMERA_PROJECTION_SPIRV}"

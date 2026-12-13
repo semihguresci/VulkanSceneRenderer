@@ -6,7 +6,7 @@
 #include "Container/renderer/effects/ScreenReflectionPass.h"
 #include "Container/renderer/forward/ForwardRasterPipelineBridge.h"
 #include "Container/renderer/lighting/DdgiDeviceSupport.h"
-#include "Container/renderer/lighting/LightPushConstants.h"
+#include "Container/renderer/pipeline/RasterShaderInterface.h"
 #include "Container/renderer/pipeline/VertexInput.h"
 #include "Container/utility/FileLoader.h"
 #include "Container/utility/Logger.h"
@@ -23,7 +23,6 @@
 
 namespace container::renderer {
 
-using container::gpu::BindlessPushConstants;
 using container::gpu::PostProcessPushConstants;
 using container::gpu::ShadowPushConstants;
 using container::gpu::TiledLightingPushConstants;
@@ -601,15 +600,8 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   transparentPickDS.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
 
   // ---- push constant ranges -------------------------------------------------
-  VkPushConstantRange scenePCR{};
-  scenePCR.stageFlags =
-      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-  scenePCR.size = sizeof(BindlessPushConstants);
-
-  VkPushConstantRange lightPCR{};
-  lightPCR.stageFlags =
-      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-  lightPCR.size = sizeof(LightPushConstants);
+  constexpr auto scenePCR = raster::pushRange(raster::Pipeline::GBuffer);
+  constexpr auto lightPCR = raster::pushRange(raster::Pipeline::DeferredLighting);
 
   VkPushConstantRange postPCR{};
   postPCR.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -655,15 +647,24 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   const auto rollback = [this](PipelineBuildResult* value) { destroy(*value); };
   std::unique_ptr<PipelineBuildResult, decltype(rollback)> guard(&result, rollback);
   auto& layouts = result.layouts;
-  layouts.scene = pipelineManager_.createPipelineLayout(
-      {descriptorLayouts.scene}, {scenePCR});
-  std::vector<VkDescriptorSetLayout> transparentSets{
-      descriptorLayouts.scene, descriptorLayouts.light, descriptorLayouts.oit,
-      descriptorLayouts.lighting};
-  if (descriptorLayouts.ddgiRead != VK_NULL_HANDLE)
-    transparentSets.push_back(descriptorLayouts.ddgiRead);
-  layouts.transparent =
-      pipelineManager_.createPipelineLayout(transparentSets, {scenePCR});
+  const auto createRasterLayout = [&](raster::Pipeline pipeline) {
+    const auto order = raster::sets(pipeline, descriptorLayouts.ddgiRead != VK_NULL_HANDLE);
+    std::vector<VkDescriptorSetLayout> setLayouts;
+    setLayouts.reserve(order.size());
+    for (const auto set : order) {
+      switch (set) {
+      case raster::Set::Scene: setLayouts.push_back(descriptorLayouts.scene); break;
+      case raster::Set::Light: setLayouts.push_back(descriptorLayouts.light); break;
+      case raster::Set::Lighting: setLayouts.push_back(descriptorLayouts.lighting); break;
+      case raster::Set::Oit: setLayouts.push_back(descriptorLayouts.oit); break;
+      case raster::Set::Empty: setLayouts.push_back(emptySet); break;
+      case raster::Set::DdgiRead: setLayouts.push_back(descriptorLayouts.ddgiRead); break;
+      }
+    }
+    return pipelineManager_.createPipelineLayout(setLayouts, {raster::pushRange(pipeline)});
+  };
+  layouts.scene = createRasterLayout(raster::Pipeline::GBuffer);
+  layouts.transparent = createRasterLayout(raster::Pipeline::ForwardOpaque);
   if (descriptorLayouts.rayShadowTrace != VK_NULL_HANDLE) {
     std::vector<VkDescriptorSetLayout> forwardRaySets{
         descriptorLayouts.scene, descriptorLayouts.light,
@@ -673,14 +674,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
     layouts.forwardRay =
         pipelineManager_.createPipelineLayout(forwardRaySets, {scenePCR});
   }
-  std::vector<VkDescriptorSetLayout> lightingSets{
-      descriptorLayouts.lighting, descriptorLayouts.light, descriptorLayouts.scene};
-  if (descriptorLayouts.ddgiRead != VK_NULL_HANDLE) {
-    lightingSets.push_back(emptySet);
-    lightingSets.push_back(descriptorLayouts.ddgiRead);
-  }
-  layouts.lighting =
-      pipelineManager_.createPipelineLayout(lightingSets, {lightPCR});
+  layouts.lighting = createRasterLayout(raster::Pipeline::DeferredLighting);
   layouts.lightGizmo = pipelineManager_.createPipelineLayout(
       {descriptorLayouts.lighting, descriptorLayouts.lightGizmo}, {lightPCR});
   std::vector<VkDescriptorSetLayout> tiledSets{

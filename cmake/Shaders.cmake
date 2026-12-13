@@ -188,6 +188,42 @@ configure_file("${CMAKE_CURRENT_LIST_DIR}/RuntimeShaderReload.cmake.in"
                "${RELOAD_SCRIPT}" @ONLY)
 file(WRITE "${CMAKE_BINARY_DIR}/runtime_shader_reload_tool.txt" "${CMAKE_COMMAND}")
 
+if(ENABLE_TESTS)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        set(SHADER_ABI_SOURCE "${CMAKE_SOURCE_DIR}/tests/validation/shader_abi")
+        set(SHADER_ABI_DIR "${CMAKE_BINARY_DIR}/shader-abi")
+        set(_inventory "${SHADER_ABI_SOURCE}/inventory.json")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_inventory}")
+        file(READ "${_inventory}" _contracts)
+        string(JSON _count LENGTH "${_contracts}" variants)
+        math(EXPR _last "${_count} - 1")
+        foreach(_index RANGE ${_last})
+            string(JSON _name MEMBER "${_contracts}" variants ${_index})
+            list(APPEND SHADER_ABI_VARIANTS "${_name}")
+        endforeach()
+        if(NOT SHADER_ABI_BUILD_ID)
+            string(RANDOM LENGTH 32 ALPHABET 0123456789abcdef _id)
+            set(SHADER_ABI_BUILD_ID "${_id}" CACHE INTERNAL "Raster interface build tree identity")
+        endif()
+        # A compiler update may replace just a shared library. Track both
+        # the files and changes in which libraries accompany the driver.
+        get_filename_component(_slang_bin "${SLANGC_EXECUTABLE}" DIRECTORY)
+        get_filename_component(_slang_prefix "${_slang_bin}" DIRECTORY)
+        set(_candidates)
+        foreach(_library IN ITEMS slang-compiler.dll slang.dll libslang.so libslang-compiler.so
+                                  libslang.dylib libslang-compiler.dylib)
+            list(APPEND _candidates "${_slang_bin}/${_library}" "${_slang_prefix}/lib/${_library}")
+        endforeach()
+        file(GLOB _slang_libraries CONFIGURE_DEPENDS ${_candidates})
+        list(JOIN _slang_libraries "\n" _libraries)
+        set(_library_list "${SHADER_ABI_DIR}/compiler-libraries.txt")
+        file(CONFIGURE OUTPUT "${_library_list}" NEWLINE_STYLE UNIX @ONLY CONTENT "${_libraries}")
+    else()
+        message(STATUS "Raster shader interfaces unqualified: Python interpreter unavailable")
+    endif()
+endif()
+
 function(add_slang_output OUTPUTS_VAR SLANG_SOURCE ENTRY_POINT OUTPUT_PATH)
     get_filename_component(_output_name "${OUTPUT_PATH}" NAME)
     get_filename_component(_output_directory "${OUTPUT_PATH}" DIRECTORY)
@@ -196,6 +232,9 @@ function(add_slang_output OUTPUTS_VAR SLANG_SOURCE ENTRY_POINT OUTPUT_PATH)
     set(_interface_flags)
     set(_interface_products)
     set(_fingerprint_command)
+    set(_record_interface)
+    set(_interface_dependencies)
+    set(_compile_flags ${SLANG_SPIRV_FLAGS} ${ARGN} -entry "${ENTRY_POINT}")
     set(_slang_output "${OUTPUT_PATH}")
     set(_slang_command "${SLANGC_EXECUTABLE}")
     get_filename_component(_source_directory "${SLANG_SOURCE}" DIRECTORY)
@@ -222,6 +261,20 @@ function(add_slang_output OUTPUTS_VAR SLANG_SOURCE ENTRY_POINT OUTPUT_PATH)
         endforeach()
         file(APPEND "${RELOAD_SCRIPT}"
             "compile_reload_shader([==[${SLANG_SOURCE}]==] [==[${ENTRY_POINT}]==] [==[${_output_name}]==]${_reload_args})\n")
+        if(_output_name IN_LIST SHADER_ABI_VARIANTS)
+            # Seal the pair in the compile rule. A later validation run must
+            # never generate a fresh receipt for an already stale module.
+            set(_recipe "${SHADER_ABI_DIR}/recipes/${_output_name}.txt")
+            list(JOIN _compile_flags "\n" _flags)
+            file(CONFIGURE OUTPUT "${_recipe}" NEWLINE_STYLE UNIX @ONLY
+                CONTENT "${SHADER_ABI_BUILD_ID}\n${SLANGC_EXECUTABLE}\n${SLANG_SOURCE}\n${_flags}\n")
+            set(_receipt "${SHADER_ABI_DIR}/recipes/${_output_name}.json")
+            list(APPEND _interface_products "${_receipt}")
+            set(_interface_dependencies "${_recipe}" "${SHADER_ABI_SOURCE}/evidence.py"
+                "${_library_list}" ${_slang_libraries})
+            set(_record_interface COMMAND "${Python3_EXECUTABLE}" -B "${SHADER_ABI_SOURCE}/evidence.py"
+                shader "${CMAKE_BINARY_DIR}" "${_output_name}")
+        endif()
     endif()
     add_custom_command(
         OUTPUT "${OUTPUT_PATH}"
@@ -229,15 +282,15 @@ function(add_slang_output OUTPUTS_VAR SLANG_SOURCE ENTRY_POINT OUTPUT_PATH)
         COMMAND ${CMAKE_COMMAND} -E make_directory "${_output_directory}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${RELOAD_INTERFACE_DIR}"
         COMMAND ${_slang_command} "${SLANG_SOURCE}"
-                ${SLANG_SPIRV_FLAGS}
-                ${ARGN}
-                -entry "${ENTRY_POINT}"
+                ${_compile_flags}
                 -depfile "${_depfile}"
                 ${_interface_flags}
                 -o "${_slang_output}"
         ${_fingerprint_command}
+        ${_record_interface}
         DEPFILE "${_depfile}"
         DEPENDS
+            ${_interface_dependencies}
             "${SLANG_SOURCE}"
             ${SLANG_INCLUDE_SOURCES}
             "${CMAKE_CURRENT_LIST_FILE}"
