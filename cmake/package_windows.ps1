@@ -364,6 +364,9 @@ try {
     Pop-Location
 }
 
+. (Join-Path $PSScriptRoot 'SelectedDependencyPackage.ps1')
+$selectedCatalogHash = Get-ContainerSelectedCatalogHash
+
 function Get-VerifiedExecutableHash([string]$Name, [string]$IdentityFile, [string]$Schema, [string]$Label) {
     $runtimePath = Join-Path $runtimeDirectory $Name
     if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) {
@@ -397,6 +400,11 @@ function Get-VerifiedExecutableHash([string]$Name, [string]$IdentityFile, [strin
     if ($identity.revision -cne $sourceCommit) {
         $component = $Label.Substring(0, 1).ToUpperInvariant() + $Label.Substring(1)
         throw "$component build revision '$($identity.revision)' does not match the clean checkout '$sourceCommit'. $rebuild"
+    }
+    if ($IdentityFile -ceq 'renderer.json' -and
+        ($null -eq $identity.PSObject.Properties['catalogSha256'] -or $identity.catalogSha256 -isnot [string] -or
+         $identity.catalogSha256 -cne $selectedCatalogHash)) {
+        throw "The renderer build identity does not match the selected dependency catalog. $rebuild"
     }
     $hash = (Get-FileHash -LiteralPath $runtimePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($hash -cne $identity.sha256) {
@@ -593,7 +601,10 @@ foreach ($coreLibrary in $coreLibraries) {
         throw "The selected $($coreLibrary.Name) build requires its verified version and notice: $notice"
     }
 }
-. (Join-Path $PSScriptRoot 'SelectedDependencyPackage.ps1')
+& cmake -P (Join-Path $PSScriptRoot 'CheckSelectedDependencies.cmake')
+if ($LASTEXITCODE -ne 0) { throw 'The selected dependency catalog and overlay checks failed.' }
+$selectedIndex = Join-Path $buildTreeDirectory 'third_party_licenses/selected-dependencies.json'
+$selectedIndexHash = (Get-FileHash -LiteralPath $selectedIndex -Algorithm SHA256).Hash
 $selectedDependencies = @(Read-ContainerSelectedDependencies -BuildDirectory $buildTreeDirectory)
 foreach ($path in $outputs) {
     if (Test-Path -LiteralPath $path) { throw "Output already exists: $path. Use a fresh output directory." }
@@ -711,9 +722,18 @@ foreach ($coreLibrary in $coreLibraries) {
     Copy-Item -LiteralPath (Join-Path $buildTreeDirectory ('third_party_licenses/' + $coreLibrary.Notice)) -Destination $licensesDirectory
 }
 foreach ($library in $selectedDependencies) {
-    Copy-Item -LiteralPath (Join-Path $buildTreeDirectory ('third_party_licenses/' + $library.notice)) -Destination $licensesDirectory
+    $target = Join-Path $licensesDirectory $library.notice
+    Copy-Item -LiteralPath (Join-Path $buildTreeDirectory ('third_party_licenses/' + $library.notice)) -Destination $target
+    if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $library.sha256) {
+        throw "Selected dependency notice changed during packaging: $target"
+    }
 }
-Copy-Item -LiteralPath (Join-Path $buildTreeDirectory 'third_party_licenses/selected-dependencies.json') -Destination $licensesDirectory
+$stagedIndex = Join-Path $licensesDirectory 'selected-dependencies.json'
+Copy-Item -LiteralPath $selectedIndex -Destination $stagedIndex
+if ((Get-FileHash -LiteralPath $stagedIndex -Algorithm SHA256).Hash -ne $selectedIndexHash -or
+    (Get-ContainerSelectedCatalogHash) -cne $selectedCatalogHash) {
+    throw 'The selected dependency index or catalog changed during packaging.'
+}
 if ($portableVulkanLoader) {
     Copy-Item -LiteralPath $vulkanLoaderLicense -Destination $licensesDirectory
 }
@@ -858,6 +878,7 @@ foreach ($file in ($hashedRuntimeFiles | Sort-Object FullName)) {
     shader_format = 'SPIR-V 1.6'
     glm = '1.0.3'
     vulkan_memory_allocator = '3.5.0'
+    selected_dependency_catalog_sha256 = $selectedCatalogHash
     selected_dependencies = $selectedDependencies
     video_decoder_enabled = $videoFeatures['DECODER']
     video_encoder_enabled = $videoFeatures['ENCODER']

@@ -120,9 +120,13 @@ notices updated together after the relevant build and runtime checks pass.
 An installed SDK or a reused cache can still select an older tool; this policy
 does not mean every dependency in the current build has already been updated.
 The scoped vcpkg overlays pin the [selected library releases](library-versions.md)
-without changing the registry baseline for unrelated ports. GLM remains
-header-only with the project's
-existing matrix, radians and depth definitions. CMake verifies the selected
+without changing the registry baseline for unrelated ports. Run
+`cmake -P cmake/CheckSelectedDependencies.cmake` to check the selected
+runtime ports offline. See the [catalog update procedure](selected-dependencies.md)
+for the hash policies and scope.
+
+GLM remains header-only with the project's existing matrix, radians and
+depth definitions. CMake verifies the selected
 headers and stages their notices from their actual package prefixes. For a
 standalone upstream install, also copy its unmodified `copying.txt` to
 `<prefix>/share/glm/copyright` or `LICENSE.txt` to
@@ -299,8 +303,11 @@ solution, point `RuntimeDirectory` at the build's `Release` directory and
 `BuildDirectory` at its CMake build root. Release links record the renderer
 and capture CLI source revisions and executable SHA-256 hashes in
 `release_identity/Release/renderer.json` and `release_identity/Release/capture-cli.json`.
-The packager checks both receipts against the clean checkout and the runtime
-executables, then checks the staged bytes again. Rebuild both targets before
+The renderer receipt also records `catalogSha256`. This digest must match
+both the [dependency inventory](selected-dependencies.md#what-the-hashes-cover)
+and the checked-out catalog. The packager checks both receipts against the
+clean checkout and the runtime executables, then checks the staged bytes
+again. Rebuild both targets before
 packaging a new commit. The capture diagnostic report includes the CLI's
 compiled `captureApp.buildIdentity` and checks it against `build-info.json`.
 Supply the actual vcpkg and TinyUSDZ
@@ -583,8 +590,9 @@ packages and the installed SDK consumer.
 | Physics only | Robotics and optional preview packaging | The preview configuration remains independent of the test-only FFmpeg SDK. |
 
 The [product runner](../tests/validation/run_product_validation.ps1) lists
-the required targets and CTests. The baseline uses 26 registrations. The
-[launch contract](renderer-launch-options.md) checks cover the CPU parser,
+the required targets and CTests. The baseline uses 28 registrations,
+including the selected dependency inventory and Windows package preflight
+tests. The [launch contract](renderer-launch-options.md) checks cover the CPU parser,
 the packaged option description, render technique registry, renderer and
 lighting CLI behavior and the Python render queue. glTF
 scene selection, instancing and provider extraction cover import and scene

@@ -1,5 +1,6 @@
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
+include("${CMAKE_CURRENT_LIST_DIR}/SelectedDependencyCatalog.cmake")
 
 # Keep package compatibility tied to the public product version.
 set(_version_header "${CMAKE_CURRENT_SOURCE_DIR}/include/Container/ContainerCore.h")
@@ -36,6 +37,12 @@ set_target_properties(Dep_Math PROPERTIES EXPORT_NAME _DriveMath)
 install(TARGETS Dep_Math EXPORT DriveTargets COMPONENT CpuSdk)
 container_install_cpu_component(VulkanSceneRenderer_robotics_drive Drive robotics/DifferentialDrive.h)
 
+# Resolve the catalog at build time so SDK consumers only need the installed
+# component and its matching public dependency.
+container_selected_library(nlohmann-json _sdk_json)
+string(JSON _sdk_json_package GET "${_sdk_json}" package)
+string(JSON _sdk_json_target GET "${_sdk_json}" target)
+string(JSON _sdk_json_notice GET "${_sdk_json}" notice)
 configure_package_config_file(
     "${CMAKE_CURRENT_LIST_DIR}/VulkanSceneRendererConfig.cmake.in"
     "${CMAKE_CURRENT_BINARY_DIR}/VulkanSceneRendererConfig.cmake"
@@ -50,7 +57,7 @@ install(FILES
 install(FILES LICENSE docs/cpu-sdk.md DESTINATION "${_sdk_data_dir}" COMPONENT CpuSdk)
 install(FILES
     "${CMAKE_BINARY_DIR}/third_party_licenses/GLM-${CONTAINER_GLM_VERSION}-LICENSE.txt"
-    "${CMAKE_BINARY_DIR}/third_party_licenses/nlohmann-json-${CONTAINER_JSON_VERSION}-LICENSE.txt"
+    "${CMAKE_BINARY_DIR}/third_party_licenses/${_sdk_json_notice}"
     DESTINATION "${_sdk_data_dir}/third_party_licenses" COMPONENT CpuSdk)
 install(FILES examples/cpu-sdk/CMakeLists.txt examples/cpu-sdk/main.cpp
     examples/cpu-sdk/version.cpp examples/cpu-sdk/inspection.gltf

@@ -104,21 +104,7 @@ if(ENABLE_VULKAN_VALIDATION_LAYERS)
   endif()
 endif()
 
-# ── Find all required packages ───────────────────────────────────────────────
-set(REQUIRED_PACKAGES
-    MaterialX
-    manifold
-    fmt
-    glfw3
-    imgui
-    EnTT
-    nlohmann_json
-    spdlog
-)
-
-foreach(pkg IN LISTS REQUIRED_PACKAGES)
-    find_package(${pkg} CONFIG REQUIRED)
-endforeach()
+find_package(manifold CONFIG REQUIRED)
 
 # The vcpkg header-only port supplies mapbox/earcut.hpp without a config file.
 find_package(earcut_hpp CONFIG QUIET)
@@ -173,26 +159,18 @@ endfunction()
 include("${CMAKE_CURRENT_LIST_DIR}/SceneIoLibraryDependencies.cmake")
 
 include("${CMAKE_CURRENT_LIST_DIR}/MergeSelectedDependencyIndices.cmake")
-set(_container_selected_runtime_versions
-    fmt=12.2.0 spdlog=1.17.0 glfw3=3.5.1 imgui=1.93.0 materialx=1.39.5
-    miniz=3.1.2 stb=snapshot-4e9b368bfc071e97206ea5c6adba68dd0cbf8897
-    entt=4.0.0 nlohmann-json=3.12.0 tinygltf=3.1.0 tinyexr=3.4.0)
 container_merge_selected_dependency_indices(
     "${CMAKE_BINARY_DIR}/third_party_licenses/selected-dependencies.json"
-    "${_container_selected_runtime_versions}"
     "${CMAKE_BINARY_DIR}/third_party_licenses/selected-active-dependencies.json"
     "${CMAKE_BINARY_DIR}/selected-ecs-json-dependencies.json"
     "${CMAKE_BINARY_DIR}/selected-import-dependencies.json")
 
-find_path(STB_INCLUDE_DIRS stb_image.h PATH_SUFFIXES stb)
-if(STB_INCLUDE_DIRS)
-    add_library(stb INTERFACE)
-    target_include_directories(stb INTERFACE "${STB_INCLUDE_DIRS}")
-    add_library(stb::stb ALIAS stb)
-    message(STATUS "✅ STB found (manual): ${STB_INCLUDE_DIRS}")
-else()
-    message(WARNING "⚠️ STB not found - some features may be disabled")
-endif()
+# Use the exact include directory already verified by ActiveLibraryDependencies.
+container_selected_library(stb _stb_library)
+string(JSON _stb_target GET "${_stb_library}" target)
+add_library(stb INTERFACE)
+target_include_directories(stb INTERFACE "${STB_INCLUDE_DIRS}")
+add_library("${_stb_target}" ALIAS stb)
 
 find_package(mikktspace CONFIG REQUIRED)
 
@@ -278,12 +256,12 @@ target_link_libraries(Dep_UI INTERFACE imgui::imgui)
 add_library(Dep_SceneIO INTERFACE)
 target_include_directories(Dep_SceneIO INTERFACE
     $<IF:$<TARGET_EXISTS:tinygltf::tinygltf>,${TINYGLTF_INCLUDE_DIRS},"">
-    $<IF:$<TARGET_EXISTS:stb::stb>,${STB_INCLUDE_DIRS},"">
+    "${STB_INCLUDE_DIRS}"
     $<IF:$<TARGET_EXISTS:tinyexr::tinyexr>,${TINYEXR_INCLUDE_DIRS},"">
 )
 target_link_libraries(Dep_SceneIO INTERFACE
     $<IF:$<TARGET_EXISTS:tinygltf::tinygltf>,tinygltf::tinygltf,"">
-    $<IF:$<TARGET_EXISTS:stb::stb>,stb::stb,"">
+    "${_stb_target}"
     $<IF:$<TARGET_EXISTS:tinyexr::tinyexr>,tinyexr::tinyexr,"">
     Dep_TinyUSDZ
     mikktspace::mikktspace

@@ -7,6 +7,8 @@ cmake_minimum_required(VERSION 3.23)
 cmake_policy(SET CMP0091 NEW)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 
+# Validate the selected ports before the toolchain can install them.
+include(cmake/CheckSelectedDependencies.cmake)
 # vcpkg resolves manifest features during project(), before dependencies load.
 include(cmake/Options.cmake)
 if(CONTAINER_VULKAN_CONTEXT_ONLY)
@@ -100,6 +102,7 @@ function(container_write_windows_build_identity target component)
             "-DEXECUTABLE=$<TARGET_FILE:${target}>"
             "-DCONFIGURATION=$<CONFIG>"
             "-DCOMPONENT=${component}"
+            "-DCATALOG_SHA256=${CONTAINER_SELECTED_CATALOG_SHA256}"
             "-DREVISION_FILE=${CMAKE_BINARY_DIR}/src/RendererBuildRevision.txt"
             "-DOUTPUT_FILE=${identity}"
             -P "${CMAKE_SOURCE_DIR}/cmake/WriteWindowsBuildIdentity.cmake"

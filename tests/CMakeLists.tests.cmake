@@ -4427,7 +4427,13 @@ if(WIN32)
                 "${TEST_CMAKE_DIR}/windows_package_selected_dependencies_tests.ps1"
                 -TestWorkDirectory "${CMAKE_BINARY_DIR}/selected-dependency-package-tests")
         set_tests_properties(windows_package_selected_dependencies_tests PROPERTIES
-            LABELS "packaging;dependencies" TIMEOUT 30)
+            LABELS "packaging;dependencies" TIMEOUT 90)
+        add_test(NAME windows_package_tinyusdz_tests
+            COMMAND "${CONTAINER_PACKAGE_PWSH}" -NoProfile -File
+                "${TEST_CMAKE_DIR}/windows_package_tinyusdz_tests.ps1"
+                -TestWorkDirectory "${CMAKE_BINARY_DIR}/tinyusdz-package-tests")
+        set_tests_properties(windows_package_tinyusdz_tests PROPERTIES
+            LABELS "packaging;dependencies" TIMEOUT 90)
         add_test(NAME windows_package_ffmpeg_redistribution_tests
             COMMAND "${CONTAINER_PACKAGE_PWSH}" -NoProfile -File
                 "${TEST_CMAKE_DIR}/windows_package_ffmpeg_redistribution_tests.ps1"
