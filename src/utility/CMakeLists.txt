@@ -222,6 +222,7 @@ add_library(VulkanSceneRenderer_ui
     GuiManagerBimRevisionCompare.cpp
     GuiManagerExplosion.cpp
     GuiManagerInspection.cpp
+    GuiManagerReviewHandoff.cpp
     GuiManagerModelBrowser.cpp
     GuiManagerRendererDiagnosticsLogs.cpp
     GltfXmpInspector.cpp

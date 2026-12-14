@@ -346,11 +346,13 @@ private:
   struct IfcFederationSession;
   std::shared_ptr<IfcFederationSession> ifcFederation_;
   struct ReviewProjectSession;
+  struct ReviewHandoffSession;
   struct ReviewInspectionSession;
   struct PreparedReviewProjectSource;
   struct CapturedReviewProject;
   struct ReviewRecoveryState;
   std::shared_ptr<ReviewProjectSession> reviewProject_;
+  std::shared_ptr<ReviewHandoffSession> reviewHandoff_;
   struct AuthoredScene;
   std::shared_ptr<AuthoredScene> authoredScene_;
   struct AuthoredBimInstance {

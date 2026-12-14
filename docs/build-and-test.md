@@ -71,7 +71,7 @@ assets, sample models or desktop runtime libraries are staged.
 | `VulkanSceneRenderer_robotics_scene`, `VulkanSceneRenderer_robotics_collision_geometry`, `VulkanSceneRenderer_robotics_usd` | Semantic entities and manifests from in-memory models, collision recipes, walkability and USD export |
 | `VulkanSceneRenderer_robotics_sensors`, `VulkanSceneRenderer_robotics_dataset`, `VulkanSceneRenderer_robotics_twin` | Sensor calculations, dataset I/O, telemetry ingestion and replay |
 | `BimRoboticsDataset` | Dataset command-line operations |
-| [`ReviewProjectValidator`](review-project-format.md#read-only-validator) | Read-only native project validation and optional local file inspection |
+| [`ReviewProjectValidator`](review-project-format.md#read-only-validator) | Native project validation, local file inspection and [handoff collection and verification](collect-project.md) |
 
 The test build compiles public headers separately, links a consumer that
 round-trips an in-memory scene and checks the transitive CMake target graph.
@@ -628,8 +628,8 @@ packages and the installed SDK consumer.
 | Physics only | Robotics and optional preview packaging | The preview configuration remains independent of the test-only FFmpeg SDK. |
 
 The [product runner](../tests/validation/run_product_validation.ps1) lists
-the required targets and CTests. The baseline uses 36 registrations,
-including tests for native IFC quantity extraction, authored takeoffs,
+the required targets and CTests. The baseline uses 38 registrations,
+including tests for native IFC quantity extraction, authored takeoffs, portable project collection,
 the selected dependency inventory and Windows package preflight. Three [compiled shader interface checks](shader-interfaces.md) compare
 raster modules with the host layout, compile incompatible variants and reject
 stale evidence. The [launch contract](renderer-launch-options.md) checks cover the CPU parser,

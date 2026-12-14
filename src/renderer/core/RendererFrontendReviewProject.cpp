@@ -13,15 +13,19 @@
 #include "Container/utility/BcfViewpoint.h"
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/Platform.h"
+#include "Container/utility/ReviewHandoff.h"
 #include "Container/utility/ReviewProject.h"
 #include "Container/utility/ReviewProjectRecovery.h"
 #include "Container/utility/SceneManager.h"
 #include "Container/utility/SwapChainManager.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <ranges>
@@ -310,6 +314,9 @@ struct RendererFrontend::PreparedReviewProjectSource {
 
 struct RendererFrontend::ReviewProjectSession {
   std::filesystem::path path;
+  // Relinks and edits may change project in memory. Only manual Open and Save
+  // establish which exact file the user can collect, never a recovery snapshot.
+  std::optional<util::ContentFingerprint> savedRevision;
   util::ReviewProject project;
   std::vector<ui::ReviewProjectSourceRow> rows;
   std::optional<ui::ReviewProjectRelinkUiState> relink;
@@ -333,6 +340,121 @@ struct RendererFrontend::ReviewProjectSession {
       std::error_code error;
       if (!std::filesystem::is_regular_file(annotation, error))
         unavailableAnnotations.push_back("Annotation file · " + util::pathToUtf8(annotation));
+    }
+  }
+};
+
+struct RendererFrontend::ReviewHandoffSession {
+  using Request = ui::ReviewHandoffRequest;
+  using Action = Request::Action;
+  struct Result {
+    std::shared_ptr<const util::ReviewHandoffPlan> preview;
+    std::shared_ptr<const util::ReviewHandoffVerification> verification;
+    std::string publishedProject;
+  };
+  std::filesystem::path project;
+  std::optional<util::ContentFingerprint> revision;
+  ui::ReviewHandoffUiState view;
+  std::stop_source stop;
+  std::shared_ptr<std::atomic<uint64_t>> copied;
+  std::future<Result> job;
+
+  ~ReviewHandoffSession() { stop.request_stop(); }
+
+  void poll() {
+    if (!job.valid()) return;
+    view.copiedBytes = copied->load(std::memory_order_relaxed);
+    if (job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    const auto action = std::exchange(view.running, std::nullopt);
+    view.stopping = false;
+    ++view.generation;
+    try {
+      auto result = job.get();
+      // Publication is final. A late cancellation must never tell the user
+      // that an already published directory was removed or left uncommitted.
+      if (!result.publishedProject.empty())
+        view.publishedProject = std::move(result.publishedProject);
+      else if (stop.stop_requested())
+        view.diagnostic = "Operation cancelled.";
+      else if (result.preview)
+        view.preview = std::move(result.preview);
+      else
+        view.verification = std::move(result.verification);
+    } catch (const std::exception& error) {
+      view.diagnostic = stop.stop_requested() ? "Operation cancelled." : error.what();
+      if (action == Action::Collect && !stop.stop_requested()) view.preview.reset();
+    }
+  }
+
+  void start(const Request& request) {
+    if (request.generation != view.generation || job.valid())
+      throw std::runtime_error("The project changed. Preview the saved project again.");
+    if (request.action != Action::Verify && !view.canPreview)
+      throw std::runtime_error("Open or save a review project first.");
+    if (request.action == Action::Collect &&
+        (!view.preview || !view.preview->ready || request.includeMedia != view.preview->includeMedia ||
+         view.preview->projectFingerprint != revision))
+      throw std::runtime_error("Preview the saved project and resolve any required files before collecting.");
+    if (request.action != Action::Preview && !request.directory.is_absolute())
+      throw std::runtime_error("Enter an absolute folder path.");
+
+    view.diagnostic.clear();
+    view.copiedBytes = 0;
+    if (request.action == Action::Verify) {
+      view.verification.reset();
+      view.verifiedDirectory = util::pathToUtf8(request.directory);
+    } else {
+      view.publishedProject.clear();
+      if (request.action == Action::Preview) view.preview.reset();
+    }
+    copied = std::make_shared<std::atomic<uint64_t>>(0);
+    stop = std::stop_source{};
+    job = std::async(std::launch::async,
+        [request, path = project, expected = revision, preview = view.preview,
+         token = stop.get_token(), progress = copied]() -> Result {
+          if (request.action == Action::Verify)
+            return {.verification = std::make_shared<util::ReviewHandoffVerification>(
+                util::VerifyReviewHandoff(request.directory, token))};
+          if (request.action == Action::Preview) {
+            auto plan = std::make_shared<util::ReviewHandoffPlan>(
+                util::PreviewReviewHandoff(path, request.includeMedia, token, expected));
+            if (plan->projectFingerprint != expected)
+              throw std::runtime_error("The project file changed during preview. Reopen it before collecting.");
+            return {.preview = std::move(plan)};
+          }
+          auto published = util::CollectReviewHandoff(*preview, request.directory, token,
+              [&](uint64_t bytes, uint64_t) { progress->store(bytes, std::memory_order_relaxed); });
+          return {.publishedProject = util::pathToUtf8(published)};
+        });
+    view.running = request.action;
+  }
+
+  void process(const ReviewProjectSession* document, const std::optional<Request>& request) {
+    const auto* saved = document && !document->recoveryFailed && document->savedRevision ? document : nullptr;
+    if (saved ? project != saved->path || revision != saved->savedRevision : revision.has_value()) {
+      project = saved ? saved->path : std::filesystem::path{};
+      revision = saved ? saved->savedRevision : std::nullopt;
+      view.canPreview = saved != nullptr;
+      view.preview.reset();
+      view.publishedProject.clear();
+      ++view.generation;
+      if (job.valid() && view.running != Action::Verify) {
+        stop.request_stop();
+        view.stopping = true;
+      }
+    }
+    if (request && request->action == Action::Cancel) {
+      if (job.valid()) {
+        stop.request_stop();
+        view.stopping = true;
+      } else {
+        view = {.generation = view.generation + 1, .canPreview = view.canPreview};
+      }
+    }
+    poll();
+    if (request && request->action != Action::Cancel) {
+      try { start(*request); }
+      catch (const std::exception& error) { view.diagnostic = error.what(); }
     }
   }
 };
@@ -1161,6 +1283,7 @@ void RendererFrontend::openReviewProject(const std::filesystem::path& path) {
   util::ContentFingerprint fingerprint;
   auto project = util::LoadReviewProject(manualPath, &fingerprint);
   installReviewProjectSnapshot(std::move(project), manualPath);
+  reviewProject_->savedRevision = fingerprint;
   beginReviewRecoveryContext({manualPath, std::move(fingerprint)});
 }
 
@@ -1412,6 +1535,7 @@ void RendererFrontend::saveReviewProject(const std::filesystem::path& path) {
   reviewProject_->project = std::move(captured.project);
   reviewProject_->rows = std::move(captured.rows);
   reviewProject_->path = output;
+  reviewProject_->savedRevision = fingerprint;
   reviewProject_->unresolvedSelection = captured.unresolvedSelection;
   reviewProject_->refreshAnnotations();
   reviewProject_->diagnostic = "Saved review project.";
@@ -1432,6 +1556,14 @@ void RendererFrontend::publishReviewProjectUi() {
        !subs_.sceneManager->isDefaultTestSceneActive()) || !activeAuxiliaryModelPath_.empty() ||
        hasReviewInspectionChecks() || hasReviewSceneObjects() || hasReviewCameraLayout();
   if (ifcFederationOwnsBimSlot()) state.canSave = false;
+  const auto handoff = subs_.guiManager->consumeReviewHandoffRequest();
+  if (!reviewHandoff_ && (reviewProject_ || handoff))
+    reviewHandoff_ = std::make_shared<ReviewHandoffSession>();
+  if (reviewHandoff_) {
+    reviewHandoff_->process(state.canSave && !state.busy ? reviewProject_.get() : nullptr, handoff);
+    state.handoff = reviewHandoff_->view;
+    state.busy |= state.handoff.running.has_value();
+  }
   if (reviewProject_) {
     state.path = util::pathToUtf8(reviewProject_->path);
     state.diagnostic = reviewProject_->diagnostic;
@@ -1538,6 +1670,8 @@ void RendererFrontend::processReviewProjectUi() {
   using Command = ui::ReviewProjectCommand;
   using Match = ui::ReviewProjectRelinkMatch;
   try {
+    if (reviewHandoff_ && reviewHandoff_->view.running)
+      throw std::runtime_error("Finish or cancel the handoff operation first.");
     if (modelLoadPending()) throw std::runtime_error("Finish the current model operation first.");
     if (ifcFederationOwnsBimSlot()) throw std::runtime_error("Use IFC Sources to manage the active IFC workspace.");
     const auto path = util::pathFromUtf8(request->path);

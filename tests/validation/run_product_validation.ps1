@@ -40,7 +40,7 @@ if ($Profile -eq 'baseline') {
     $googleTests = @(
         'launch_request_tests', 'render_technique_registry_tests',
         'edit_history_tests', 'review_project_tests', 'review_project_recovery_tests',
-        'ifc_quantity_tests', 'bim_takeoff_tests',
+        'ifc_quantity_tests', 'bim_takeoff_tests', 'review_handoff_tests',
         'scene_graph_edit_tests', 'scene_edit_history_tests', 'transform_gesture_lifecycle_tests',
         'gltf_scene_instancing_tests', 'gltf_scene_selection_tests', 'gltf_material_mapping_tests',
         'material_binding_authoring_tests', 'texture_resource_lifecycle_tests',
@@ -48,8 +48,8 @@ if ($Profile -eq 'baseline') {
         'screenshot_capture_recorder_tests', 'resource_pipeline_registry_tests'
     )
     $targets = @('VulkanSceneRenderer', 'RendererLaunchOptions', 'ContainerCapture', 'container_version_consumer',
-        'shader_interfaces') + $googleTests
-    $tests = $googleTests + @('shader_interfaces', 'shader_interface_mutations', 'shader_interface_evidence',
+        'shader_interfaces', 'ReviewProjectValidator') + $googleTests
+    $tests = $googleTests + @('review_handoff_cli_tests', 'shader_interfaces', 'shader_interface_mutations', 'shader_interface_evidence',
         'renderer_launch_description', 'renderer_launch_cli_tests',
         'renderer_lighting_cli_tests', 'render_queue_tests', 'container_version_consumer', 'sensor_capture_recipe_tests',
         'sensor_capture_batch_tests', 'installed_capture_api_cpu_regression', 'vulkan_diagnostics_tests',
