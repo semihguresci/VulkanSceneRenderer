@@ -105,6 +105,65 @@ TEST(TemporalCapture, ReviewMeasurementsRelinkAndRecoveryRequireExplicitInputs) 
   }
 }
 
+TEST(TemporalCapture, BimTakeoffRetainsExactDefinitionsAndSourceQualifiedProducts) {
+  using Action = container::temporal::CaptureBimTakeoff::Action;
+  using Kind = container::util::BimQuantityKind;
+  using Group = container::util::BimTakeoffGrouping;
+  const CaptureSequence sequence(json::parse(R"({"schemaVersion":1,"frames":8,"events":[
+    {"frame":2,"bimTakeoff":{"action":"show"}},
+    {"frame":3,"bimTakeoff":{"action":"compute","set":"Qto_WallBaseQuantities","name":"NetVolume",
+                             "kind":"volume","grouping":"source","filter":"Level 01"}},
+    {"frame":4,"bimTakeoff":{"action":"locate","sourceKey":"building-a","sourceId":"#40"}},
+    {"frame":5,"bimTakeoff":{"action":"compute","set":"Qto","name":"Length","kind":"length","grouping":"class"}},
+    {"frame":6,"bimTakeoff":{"action":"compute","set":"Qto","name":"NetArea","kind":"area","grouping":"type"}},
+    {"frame":7,"bimTakeoff":{"action":"compute","set":"Qto","name":"Parts","kind":"count","grouping":"storey"}}
+  ]})"));
+  EXPECT_FALSE(sequence.sample(1).event.bimTakeoff);
+  const auto show = sequence.sample(2).event.bimTakeoff;
+  ASSERT_TRUE(show);
+  EXPECT_EQ(show->action, Action::Show);
+  const auto net = sequence.sample(3).event.bimTakeoff;
+  ASSERT_TRUE(net);
+  EXPECT_EQ(net->action, Action::Compute);
+  EXPECT_EQ(net->definition, (container::util::BimTakeoffDefinition{
+      "Qto_WallBaseQuantities", "NetVolume", Kind::Volume, Group::Source, "Level 01"}));
+  const auto locate = sequence.sample(4).event.bimTakeoff;
+  ASSERT_TRUE(locate);
+  EXPECT_EQ(locate->action, Action::Locate);
+  EXPECT_EQ(locate->sourceKey, "building-a");
+  EXPECT_EQ(locate->sourceId, "#40");
+  const auto length = sequence.sample(5).event.bimTakeoff;
+  const auto area = sequence.sample(6).event.bimTakeoff;
+  const auto count = sequence.sample(7).event.bimTakeoff;
+  ASSERT_TRUE(length && area && count);
+  EXPECT_EQ(length->definition, (container::util::BimTakeoffDefinition{"Qto", "Length", Kind::Length, Group::Class}));
+  EXPECT_EQ(area->definition, (container::util::BimTakeoffDefinition{"Qto", "NetArea", Kind::Area, Group::Type}));
+  EXPECT_EQ(count->definition, (container::util::BimTakeoffDefinition{"Qto", "Parts", Kind::Count, Group::Storey}));
+  EXPECT_FALSE(sequence.sample(8).event.bimTakeoff);
+}
+
+TEST(TemporalCapture, BimTakeoffRejectsInvalidDefinitionsAndCombinedCommands) {
+  auto input = json::parse(R"({"schemaVersion":1,"frames":3,"events":[{"frame":2}]})");
+  const auto badCommands = json::parse(R"([
+    null, {}, {"action":"export"}, {"action":"show","filter":"wall"},
+    {"action":"locate","sourceId":"#40"}, {"action":"locate","sourceKey":"bim","sourceId":40},
+    {"action":"locate","sourceKey":"bim","sourceId":""},
+    {"action":"compute","name":"Net","kind":"volume","grouping":"class"},
+    {"action":"compute","set":"Qto","name":"","kind":"volume","grouping":"source"},
+    {"action":"compute","set":"Qto","name":"Net","kind":"weight","grouping":"source"},
+    {"action":"compute","set":"Qto","name":"Net","kind":"area","grouping":"material"},
+    {"action":"compute","set":"Qto","name":"Net","kind":"area","grouping":"type","filter":"a\u0000b"},
+    {"action":"compute","set":"Qto","name":"Net","kind":"area","grouping":"type","total":2}
+  ])");
+  for (const auto& command : badCommands) {
+    input["events"][0]["bimTakeoff"] = command;
+    EXPECT_THROW((void)CaptureSequence(input), std::invalid_argument) << command;
+  }
+  input["events"][0]["bimTakeoff"] = {{"action", "show"}};
+  input["events"][0]["reviewObject"] = {{"action", "saveProject"}};
+  EXPECT_THROW((void)CaptureSequence(input), std::invalid_argument);
+}
+
 TEST(TemporalCapture, GeometryUploadCheckpointRequiresAnUnpublishedModel) {
   const auto input = json::parse(R"({"schemaVersion":1,"frames":4,"events":[
     {"frame":2,"guiReload":"incoming.gltf","guiWaitForUploadChunks":2},

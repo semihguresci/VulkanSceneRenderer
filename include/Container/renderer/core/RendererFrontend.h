@@ -11,6 +11,7 @@
 
 #include "Container/renderer/core/AssetStreamingDiagnostics.h"
 #include "Container/utility/BimConstructionSchedule.h"
+#include "Container/utility/BimTakeoff.h"
 
 #include <chrono>
 
@@ -83,6 +84,7 @@ namespace container::util::ids { struct BimIdsAnalysis; }
 
 namespace container::temporal {
 struct CaptureReviewObject;
+struct CaptureBimTakeoff;
 enum class CaptureFsrFailure : uint8_t;
 struct CaptureViewportPointer;
 struct CaptureSample;
@@ -1795,6 +1797,16 @@ private:
   void resolveConstructionScheduleTasks();
   void composeConstructionScheduleVisibility();
   void publishConstructionScheduleUi();
+  struct BimTakeoffSession;
+  std::shared_ptr<BimTakeoffSession> bimTakeoff_;
+  std::shared_ptr<const util::BimTakeoffRecord> bimTakeoffRecord_;
+  std::shared_ptr<const util::BimTakeoffRecord> savedBimTakeoff_;
+  bool bimTakeoffDirty_{};
+  using TakeoffInputs = std::vector<std::pair<util::BimTakeoffRevision, std::filesystem::path>>;
+  [[nodiscard]] bool collectFederatedTakeoffInputs(TakeoffInputs& inputs, std::string& unavailable) const;
+  void restoreBimTakeoff(const std::optional<util::BimTakeoffRecord>& record);
+  void processBimTakeoff(const temporal::CaptureBimTakeoff* replay = nullptr);
+  void appendBimTakeoffTelemetry(nlohmann::json&) const;
   struct BimRevisionComparison;
   std::shared_ptr<BimRevisionComparison> bimRevisionComparison_;
   uint64_t bimRevisionVisibilityGeneration_{};

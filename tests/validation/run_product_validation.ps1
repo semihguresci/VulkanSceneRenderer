@@ -40,6 +40,7 @@ if ($Profile -eq 'baseline') {
     $googleTests = @(
         'launch_request_tests', 'render_technique_registry_tests',
         'edit_history_tests', 'review_project_tests', 'review_project_recovery_tests',
+        'ifc_quantity_tests', 'bim_takeoff_tests',
         'scene_graph_edit_tests', 'scene_edit_history_tests', 'transform_gesture_lifecycle_tests',
         'gltf_scene_instancing_tests', 'gltf_scene_selection_tests', 'gltf_material_mapping_tests',
         'material_binding_authoring_tests', 'texture_resource_lifecycle_tests',

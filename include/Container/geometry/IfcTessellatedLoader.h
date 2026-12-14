@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Container/geometry/DotBimLoader.h"
+#include "Container/utility/BimTakeoff.h"
 
 #include <filesystem>
 #include <optional>
@@ -49,5 +50,10 @@ struct RevisionSourceEvidence {
 [[nodiscard]] Model LoadRevisionFromStep(std::string_view stepText,
                                          RevisionSourceEvidence& evidence,
                                          std::stop_token stop = {});
+
+// Reads authored scalar quantities once per STEP product, including products
+// without a mesh. Source identity and revision belong to the caller.
+[[nodiscard]] std::vector<util::IfcQuantityProduct> LoadQuantityProductsFromStep(
+    std::string_view stepText, std::stop_token stop = {});
 
 }  // namespace container::geometry::ifc

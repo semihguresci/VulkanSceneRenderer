@@ -628,9 +628,9 @@ packages and the installed SDK consumer.
 | Physics only | Robotics and optional preview packaging | The preview configuration remains independent of the test-only FFmpeg SDK. |
 
 The [product runner](../tests/validation/run_product_validation.ps1) lists
-the required targets and CTests. The baseline uses 34 registrations,
-including the selected dependency inventory and Windows package preflight
-tests. Three [compiled shader interface checks](shader-interfaces.md) compare
+the required targets and CTests. The baseline uses 36 registrations,
+including tests for native IFC quantity extraction, authored takeoffs,
+the selected dependency inventory and Windows package preflight. Three [compiled shader interface checks](shader-interfaces.md) compare
 raster modules with the host layout, compile incompatible variants and reject
 stale evidence. The [launch contract](renderer-launch-options.md) checks cover the CPU parser,
 the packaged option description, render technique registry, renderer and

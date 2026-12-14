@@ -165,6 +165,13 @@ std::vector<ReviewProjectLocalCheck> InspectLocalReviewFiles(const ReviewProject
     checks.push_back(InspectRevision("/inspectionEvidence/" + std::to_string(i), assets, row.sessionAsset,
                                      row.revision, "Session revision matches. Playback was not checked."));
   }
+  if (project.takeoff) {
+    for (size_t i = 0; i < project.takeoff->revisions.size(); ++i) {
+      const auto &input = project.takeoff->revisions[i];
+      checks.push_back(InspectRevision("/takeoff/revisions/" + std::to_string(i), sources, input.sourceKey,
+                                       input.fingerprint, "Source revision matches. Quantities were not recomputed."));
+    }
+  }
   return checks;
 }
 

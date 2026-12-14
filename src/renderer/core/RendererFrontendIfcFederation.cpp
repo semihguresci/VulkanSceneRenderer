@@ -1898,6 +1898,22 @@ bool RendererFrontend::ifcFederationOwnsBimSlot() const noexcept {
   return ifcFederation_ && (!ifcFederationWorkspaceKey().empty() || ifcFederation_->pending.valid());
 }
 
+bool RendererFrontend::collectFederatedTakeoffInputs(TakeoffInputs& inputs, std::string& unavailable) const {
+  if (!ifcFederation_ || ifcFederation_->pending.valid()) return false;
+  const auto& document = ifcFederation_->active;
+  for (size_t i = 0; i < document.workspace.sources.size(); ++i) {
+    const auto& source = document.workspace.sources[i];
+    // Hidden and unplaced products still have authored quantities.
+    if (document.states[i].retained)
+      inputs.emplace_back(util::BimTakeoffRevision{source.key, source.fingerprint}, source.path);
+    else {
+      if (!unavailable.empty()) unavailable += ", ";
+      unavailable += source.key;
+    }
+  }
+  return true;
+}
+
 std::filesystem::path RendererFrontend::photoRegistrationModelPath() const {
   if (ifcFederationWorkspaceKey().empty())
     return subs_.bimManager ? subs_.bimManager->loadedSourcePath() : fs::path{};
@@ -2718,6 +2734,7 @@ void RendererFrontend::processIfcFederationUi() {
         }
         if (session.active.earthworks != candidate.document.earthworks) ++session.earthworksRevision;
         session.active = std::move(candidate.document);
+        if (opening) restoreBimTakeoff(session.active.workspace.takeoff);
         session.siteSplatAssets = std::move(splatAssets);
         session.neuralExclusions = std::move(exclusions);
         session.siteSplatDraws = std::move(splatDraws);
@@ -2809,6 +2826,7 @@ void RendererFrontend::processIfcFederationUi() {
           install(empty, false);
           if (session.active.earthworks) ++session.earthworksRevision;
           session.active = {};
+          restoreBimTakeoff(std::nullopt);
           session.siteSplatAssets.clear();
           session.neuralExclusions.clear();
           session.siteSplatDraws.clear();
@@ -2871,9 +2889,13 @@ void RendererFrontend::processIfcFederationUi() {
         auto proposed = session.active.workspace;
         proposed.selection = CaptureSelection(session.active, subs_.bimManager.get(), selectedBimObjectIndex_);
         proposed.captureView = currentCaptureView();
+        if (bimTakeoffRecord_) proposed.takeoff = *bimTakeoffRecord_;
+        else proposed.takeoff.reset();
         auto path = request->path.empty() ? session.active.path :
             fs::absolute(util::pathFromUtf8(request->path)).lexically_normal();
         util::SaveIfcFederationWorkspace(path, proposed);
+        savedBimTakeoff_ = bimTakeoffRecord_;
+        bimTakeoffDirty_ = false;
         proposed.captureView.reset();
         session.active.workspace = std::move(proposed);
         session.active.path = std::move(path);

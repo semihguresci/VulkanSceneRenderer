@@ -1,7 +1,8 @@
 # Capability and release map
 
-This map covers [source at 04857132](https://github.com/semihguresci/VulkanSceneRenderer/tree/048571322646f9c9cd2278e414f77f63f66217d9)
-and evidence reviewed on 13 December 2026. Start with the [architecture](architecture.md)
+Release evidence covers [source at 04857132](https://github.com/semihguresci/VulkanSceneRenderer/tree/048571322646f9c9cd2278e414f77f63f66217d9)
+and was reviewed on 13 December 2026. The API and file format entries describe
+the current checkout. Start with the [architecture](architecture.md)
 for component ownership. [Consolidation evidence](consolidation-evidence.md)
 links the backlog, design history and remaining qualification work.
 
@@ -40,5 +41,5 @@ recipe alone does not qualify a new host.
 | --- | --- |
 | [SDK 1.0.0](../cmake/SdkPackage.cmake) | Select the required C++ components and a compatible package version. Same-major CMake selection does not guarantee binary interchangeability. Match architecture, compiler, runtime and configuration across the C++ boundary. |
 | [Capture API v1](../include/Container/capture/LocalCapture.h) | Check `ContainerCapture version` and request `--api-version 1`. Recipe, batch and sample schema versions are checked independently. |
-| [Review project](review-project-format.md) | `VulkanSceneRendererReviewProject` reads versions 1–14. The writer selects v3–14 from document content. Holding a recording's last frame requires v14. Use `ReviewProjectValidator` for a read-only check. |
+| [Review project](review-project-format.md) | `VulkanSceneRendererReviewProject` reads versions 1–15. The writer selects v3–15 from document content. Holding a recording's last frame requires at least v14. An IFC quantity takeoff requires v15. Use `ReviewProjectValidator` for a read-only check. |
 | [Build evidence](candidate-qualification.md#read-the-evidence) | Identify the source commit, package, executables, shaders and fixtures by their recorded hashes. Match build options, compiler, device and driver before reusing a result. A product tag alone cannot identify those inputs. |

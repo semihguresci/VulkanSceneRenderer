@@ -124,7 +124,7 @@ class ValidatorTests(unittest.TestCase):
                 if pointer is not None:
                     self.assertTrue(location == pointer or location.startswith(pointer + "/"), diagnostic)
         for row in report["checks"]:
-            if not row["pointer"].endswith("/attachment"):
+            if not row["pointer"].endswith("/attachment") and not row["pointer"].startswith("/takeoff/revisions/"):
                 self.assertTrue(row["path"], row)
         checks = {row["pointer"]: row["status"] for row in report["checks"]}
         self.assertEqual(len(checks), len(report["checks"]))
@@ -159,9 +159,42 @@ class ValidatorTests(unittest.TestCase):
         self.file.write_text(duplicate, encoding="utf-8")
         self.check(2, phase="structure")
         self.check(2, phase="structure", trusted_env=True)
-        self.project["version"] = 15
+        self.project["version"] = 16
         self.save()
         self.check(2, phase="structure", pointer="/version")
+
+    def test_takeoff_retains_removed_and_revised_inputs(self):
+        add_camera_and_attachment(self.project, self.file.parent)
+        product = {"sourceKey": "east", "sourceId": "#40", "guid": GUID}
+        record = {"definition": {"set": "Qto_WallBaseQuantities", "name": "NetVolume", "kind": "volume",
+                                 "grouping": "storey", "filter": "wall", "selected": [product]},
+                  "revisions": [{"sourceKey": "east", "fingerprint": self.project["sources"][1]["fingerprint"]}],
+                  "occurrences": [product], "unresolved": []}
+        self.project["takeoff"] = record
+        self.save()
+        self.check(2, phase="structure")  # v14 cannot contain a takeoff
+        self.project["version"] = 15
+        self.save()
+        self.assertEqual(self.check(0, inspect=True)["/takeoff/revisions/0"], "identical")
+        # A recorded revision can differ from the current input without corrupting the manifest.
+        self.project["sources"][1]["fingerprint"] = self.project["sources"][2]["fingerprint"]
+        self.project["sources"][1]["path"] = self.project["sources"][2]["path"]
+        self.save()
+        self.assertEqual(self.check(1, inspect=True)["/takeoff/revisions/0"], "changed")
+        self.project["selection"] = None
+        del self.project["sources"][1]
+        self.save()
+        self.check(0)
+        self.assertEqual(self.check(1, inspect=True)["/takeoff/revisions/0"], "unresolved")
+        record["occurrences"].append(product)
+        self.save()
+        self.check(2, phase="semantic", pointer="/takeoff")
+        record["occurrences"] = None
+        self.save()
+        self.check(2, phase="structure", pointer="/takeoff")
+        del self.project["takeoff"]
+        self.save()
+        self.check(2, phase="structure")
 
     def test_oversized_manifest_requires_explicit_trust(self):
         manifest = json.dumps(self.project).encode("utf-8")

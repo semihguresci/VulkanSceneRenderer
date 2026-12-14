@@ -1,6 +1,6 @@
 # JSON input limits for native tools
 
-The native project, capture recipe, batch and camera index readers share a
+The native project, IFC workspace, capture recipe, batch and camera index readers share a
 [private CPU reader](../src/utility/BoundedJson.h). Each format owns its
 schema, versions, file checks, references and error categories.
 
@@ -49,6 +49,7 @@ resource requirements.
 | Document | Bytes per file | Maximum depth | Events per file | Other limits |
 | --- | ---: | ---: | ---: | --- |
 | [Review project](review-project-format.md) | 32 MiB | 10 | 33,554,432 | 64 UTF-8 bytes per decoded key and 17 keys per object |
+| [IFC federation workspace with a takeoff](ifc-import.md#review-several-ifc-disciplines-together) | 32 MiB | 16 | 33,554,432 | Version 13 only. Legacy version and neural metadata limits still apply. |
 | Capture recipe, class map or label map | 16 MiB | 1,023 | 16,777,216 | Recipe schema limits |
 | glTF JSON or the JSON chunk of a GLB used by a capture recipe | 128 MiB | 1,023 | 134,217,728 | GLB framing still applies |
 | [Capture manifest](local-capture-api.md) `batch.json` | 128 MiB | 64 | 8,388,608 | One manifest per batch |

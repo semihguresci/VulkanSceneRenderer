@@ -1961,35 +1961,39 @@ void DrawBimScheduleRows(std::string_view tableId,
     ImGui::TextDisabled("No rows");
     return;
   }
+  const float line = ImGui::GetTextLineHeightWithSpacing();
+  const float height = line * static_cast<float>(std::min<size_t>(rows.size(), 8) + 2);
   if (ImGui::BeginTable(std::string(tableId).c_str(), 5,
-                        ImGuiTableFlags_BordersInnerV |
-                            ImGuiTableFlags_RowBg |
-                            ImGuiTableFlags_SizingStretchProp)) {
-    ImGui::TableSetupColumn("Key");
-    ImGui::TableSetupColumn("Storey");
-    ImGui::TableSetupColumn("Count");
-    ImGui::TableSetupColumn("Area");
-    ImGui::TableSetupColumn("Volume");
+                        ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg |
+                            ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
+                            ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingFixedFit,
+                        {0, height})) {
+    ImGui::TableSetupColumn("Key", 0, 155);
+    ImGui::TableSetupColumn("Storey", 0, 115);
+    ImGui::TableSetupColumn("Rows", 0, 60);
+    ImGui::TableSetupColumn("Est. box area (u²)", 0, 145);
+    ImGui::TableSetupColumn("Est. box vol. (u³)", 0, 145);
+    ImGui::TableSetupScrollFreeze(1, 1);
     ImGui::TableHeadersRow();
-    const size_t visibleRows = std::min<size_t>(rows.size(), 24u);
-    for (size_t i = 0; i < visibleRows; ++i) {
-      const auto &row = rows[i];
-      ImGui::TableNextRow();
-      ImGui::TableNextColumn();
-      ImGui::TextWrapped("%s", row.key.c_str());
-      ImGui::TableNextColumn();
-      ImGui::TextWrapped("%s", row.storey.empty() ? "-" : row.storey.c_str());
-      ImGui::TableNextColumn();
-      ImGui::Text("%u", row.count);
-      ImGui::TableNextColumn();
-      ImGui::Text("%.2f", row.estimatedArea);
-      ImGui::TableNextColumn();
-      ImGui::Text("%.2f", row.estimatedVolume);
+    ImGuiListClipper clipper;
+    clipper.Begin(static_cast<int>(rows.size()));
+    while (clipper.Step()) {
+      for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+        const auto &row = rows[i];
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(row.key.c_str());
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(row.storey.empty() ? "-" : row.storey.c_str());
+        ImGui::TableNextColumn();
+        ImGui::Text("%u", row.count);
+        ImGui::TableNextColumn();
+        ImGui::Text("%.2f", row.estimatedArea);
+        ImGui::TableNextColumn();
+        ImGui::Text("%.2f", row.estimatedVolume);
+      }
     }
     ImGui::EndTable();
-    if (visibleRows < rows.size()) {
-      ImGui::TextDisabled("%zu more rows", rows.size() - visibleRows);
-    }
   }
 }
 
@@ -10250,6 +10254,7 @@ GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay
     ImGui::DockBuilderDockWindow("Align components", tools);
     ImGui::DockBuilderDockWindow("Exploded assembly", tools);
     ImGui::DockBuilderDockWindow("Assembly parts", tools);
+    ImGui::DockBuilderDockWindow("IFC quantity takeoff", tools);
     ImGui::DockBuilderDockWindow(kCameraPlacementWindow, tools);
     ImGui::DockBuilderDockWindow(kDatasetRecipeWindow, tools);
     ImGui::DockBuilderDockWindow(kCaptureJobsWindow, tools);
@@ -10906,6 +10911,7 @@ void GuiManager::drawSceneControls(
         openExplodedAssembly();
       if (ImGui::MenuItem("Assembly parts"))
         openAssemblyParts();
+      if (ImGui::MenuItem("IFC quantity takeoff", nullptr, bimTakeoffVisible_)) openBimTakeoff();
       if (ImGui::MenuItem(kCameraPlacementWindow, nullptr, cameraPlacementVisible_)) {
         cameraPlacementVisible_ = !cameraPlacementVisible_;
         cameraPlacementFocus_ = cameraPlacementVisible_;
@@ -11048,6 +11054,7 @@ void GuiManager::drawSceneControls(
   drawComponentAlignment(workArea);
   drawExplodedAssembly(workArea);
   drawAssemblyParts(workArea);
+  drawBimTakeoff();
   drawIfcSources(workArea);
   drawIfcSiteMap(workArea);
   drawSurveyRegistration(workArea);
@@ -12018,6 +12025,8 @@ void GuiManager::drawSceneControls(
       }
 
       if (ImGui::TreeNode("Schedules and Quantities")) {
+        if (ImGui::Button("Open IFC quantity takeoff")) openBimTakeoff();
+        ImGui::TextWrapped("Schedules below count drawable rows and estimate area and volume from bounding boxes in renderer units (u).");
         ImGui::Text("By IFC class and storey");
         DrawBimScheduleRows("BimScheduleClassStoreyRows",
                             bimInspection.scheduleByClassAndStoreyRows);

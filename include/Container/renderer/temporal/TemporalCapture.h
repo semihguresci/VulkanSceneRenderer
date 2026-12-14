@@ -285,6 +285,13 @@ struct CaptureEditorDiagnostics {
 
 enum class CaptureFsrFailure : uint8_t { Resources, Jitter, Dispatch };
 
+struct CaptureBimTakeoff {
+  enum class Action { Show, Compute, Locate };
+  Action action{};
+  util::BimTakeoffDefinition definition;
+  std::string sourceKey, sourceId;
+};
+
 struct CaptureEvent {
   uint32_t frame{0};
   bool reset{false}, skip{false};
@@ -336,6 +343,7 @@ struct CaptureEvent {
   std::optional<glm::uvec2> depthProbe;
   std::optional<CaptureViewportPointer> viewportPointer;
   std::optional<CaptureReviewObject> reviewObject;
+  std::optional<CaptureBimTakeoff> bimTakeoff;
   std::string technique{}, reload{}, guiReload{}, guiSampleModel{};
   std::string environment{};
   bool environmentAsync{};
@@ -462,6 +470,10 @@ public:
       event.skip = value.value("skip", false);
       event.acquireOutOfDate = value.value("acquireOutOfDate", false);
       event.presentSuboptimal = value.value("presentSuboptimal", false);
+      if (value.contains("bimTakeoff")) {
+        nodeFields(value, {"frame", "bimTakeoff"}, "BIM takeoff event");
+        event.bimTakeoff = takeoffRequest(value.at("bimTakeoff"));
+      }
       if (value.contains("reviewObject")) {
         nodeFields(value, {"frame", "reviewObject"}, "review object event");
         event.reviewObject = reviewObjectRequest(value.at("reviewObject"));
@@ -1219,6 +1231,47 @@ private:
       else if (action == "discard") request.action = Action::Discard;
       else throw std::invalid_argument("Unknown capture ddgiRoomPlan action");
     }
+    return request;
+  }
+
+  static CaptureBimTakeoff takeoffRequest(const nlohmann::json& value) {
+    using Action = CaptureBimTakeoff::Action;
+    CaptureBimTakeoff request;
+    const auto text = [&](const char* key) {
+      if (!value.contains(key) || !value[key].is_string())
+        throw std::invalid_argument(std::string("Missing takeoff string ") + key);
+      auto s = value[key].get<std::string>();
+      if (s.empty() || s.find('\0') != std::string::npos)
+        throw std::invalid_argument("Invalid takeoff string");
+      return s;
+    };
+    const auto action = text("action");
+    if (action == "show") {
+      nodeFields(value, {"action"}, "show takeoff");
+    } else if (action == "locate") {
+      nodeFields(value, {"action", "sourceKey", "sourceId"}, "locate takeoff product");
+      request.action = Action::Locate;
+      request.sourceKey = text("sourceKey");
+      request.sourceId = text("sourceId");
+    } else if (action == "compute") {
+      nodeFields(value, {"action", "set", "name", "kind", "grouping", "filter"}, "compute takeoff");
+      request.action = Action::Compute;
+      auto& definition = request.definition;
+      definition.set = text("set");
+      definition.name = text("name");
+      if (value.contains("filter")) definition.filter = text("filter");
+      const auto kind = text("kind"), grouping = text("grouping");
+      if (kind == "length") definition.kind = util::BimQuantityKind::Length;
+      else if (kind == "area") definition.kind = util::BimQuantityKind::Area;
+      else if (kind == "volume") definition.kind = util::BimQuantityKind::Volume;
+      else if (kind == "count") definition.kind = util::BimQuantityKind::Count;
+      else throw std::invalid_argument("Unknown takeoff dimension");
+      if (grouping == "source") definition.grouping = util::BimTakeoffGrouping::Source;
+      else if (grouping == "class") definition.grouping = util::BimTakeoffGrouping::Class;
+      else if (grouping == "type") definition.grouping = util::BimTakeoffGrouping::Type;
+      else if (grouping == "storey") definition.grouping = util::BimTakeoffGrouping::Storey;
+      else throw std::invalid_argument("Unknown takeoff grouping");
+    } else throw std::invalid_argument("Unknown BIM takeoff action");
     return request;
   }
 

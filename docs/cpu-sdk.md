@@ -56,7 +56,7 @@ target_link_libraries(app PRIVATE
 | Component | Public headers under `Container/` | Additional requirements |
 | --- | --- | --- |
 | `Foundation` | `ContainerCore.h`, `utility/ContentFingerprint.h`, `utility/ModelImportCancellation.h` | None |
-| `ReviewProject` | `utility/ReviewProject.h`, `utility/ReviewObjectSession.h`, `utility/BimConstructionSchedule.h`, `utility/InspectionCharacteristics.h` | Foundation and nlohmann_json 3.12.0 |
+| `ReviewProject` | `utility/ReviewProject.h`, `utility/ReviewObjectSession.h`, `utility/BimConstructionSchedule.h`, `utility/BimTakeoff.h`, `utility/InspectionCharacteristics.h` | Foundation and nlohmann_json 3.12.0 |
 | `Clock` | `robotics/SimClock.h` | None |
 | `Drive` | `robotics/DifferentialDrive.h` | GLM 1.0.3 with `glm::glm-header-only` |
 
@@ -83,7 +83,8 @@ digest and byte count. The `FingerprintFileWhileReading` callback borrows a
 binary stream and must read it to EOF. An unreadable file or incomplete read
 can throw `std::invalid_argument`. Callback exceptions propagate.
 
-Fingerprinting and `InspectReviewProjectSource` accept a `std::stop_token`.
+Fingerprinting, `InspectReviewProjectSource` and `ComputeBimTakeoff` accept
+a `std::stop_token`.
 Requesting a stop is cooperative. A check that observes the request throws
 `container::util::ModelImportCancelled`. A stream read can instead set
 `badbit` and surface as a read error. A stop request cannot interrupt blocked
@@ -112,6 +113,17 @@ revision. Copy `document()` into the project before saving, then call
 [history contract](editor-history.md#authored-objects) describes recording
 preservation, stale targets and undo. The installed example exercises this
 API without a graphics device or editor.
+
+For [IFC quantity takeoff](https://github.com/semihguresci/VulkanSceneRenderer/blob/main/docs/ifc-quantity-takeoff.md),
+include `<Container/utility/BimTakeoff.h>`. The caller supplies
+`BimTakeoffSource` records with source keys, fingerprints and parsed product
+quantities. STEP parsing lives in the desktop geometry library.
+Call `ComputeBimTakeoff` with the
+definition, sources and optional prior record. Check `coverage.included`
+before using `total`. Store the returned `record` in `ReviewProject::takeoff`.
+Use `BimTakeoffStale` with freshly verified input revisions before reusing a
+result. `ExportBimTakeoffCsv` and `ExportBimTakeoffJson` return strings.
+`SaveBimTakeoff` writes a new file and refuses to replace an existing one.
 
 ### Clock
 

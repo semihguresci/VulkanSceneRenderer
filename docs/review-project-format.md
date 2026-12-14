@@ -38,7 +38,7 @@ before opening a review project.
 
 ## Versions and compatibility
 
-`LoadReviewProject` accepts integer **versions 1 through 14**. The project
+`LoadReviewProject` accepts integer **versions 1 through 15**. The project
 version is independent of the engine, package, capture API and recording
 formats. The reader rejects unknown versions, duplicate keys, unexpected
 fields and unsupported field combinations. Opening a document leaves its
@@ -77,8 +77,9 @@ scene. Use the workflow above to generate one.
 | 10 | Adds `sceneObjects` with `assets` and `nodes`. At least one array must be nonempty. Required in v10 and v11, optional from v12. |
 | 11 | Allows node `attachment`. At least one attachment is required in v11. |
 | 12 | Adds `cameraLayout`, recording assets and video nodes. Requires a layout or recorded media in v12. |
-| 13 | Requires a nonempty `inspectionEvidence` table in v13. Optional in v14. |
-| 14 | Requires a camera layout with at least one archive tile holding its last frame. |
+| 13 | Requires a nonempty `inspectionEvidence` table in v13. Optional from v14. |
+| 14 | Requires a camera layout with at least one archive tile holding its last frame in v14. Optional from v15. |
+| 15 | Requires one [IFC quantity takeoff](#ifc-quantity-takeoff) in `takeoff`. |
 
 The required arrays introduced in v2, v6, v7 and v8 remain required at all
 higher versions, even when empty. On explicit save, `EncodeReviewProject`
@@ -158,7 +159,7 @@ a future version produces the following result with exit 2.
 {
   "schema": "container.review-project-validation",
   "version": 1,
-  "projectVersion": 15,
+  "projectVersion": 16,
   "manifestValid": false,
   "inspected": false,
   "checks": [],
@@ -166,7 +167,7 @@ a future version produces the following result with exit 2.
     {
       "phase": "structure",
       "pointer": "/version",
-      "message": "Review project: unsupported project version, expected 1 through 14"
+      "message": "Review project: unsupported project version, expected 1 through 15"
     }
   ]
 }
@@ -179,7 +180,8 @@ a JSON Pointer to a field or enclosing record. The empty pointer denotes
 the root, including syntax errors. Messages are intended for people.
 
 With `--inspect-local`, `checks` has one result per source, authored asset,
-attachment, annotation path and inspection evidence row. Each includes its pointer, status, message
+attachment, annotation path, inspection evidence row and recorded takeoff input
+revision. Each includes its pointer, status, message
 and the affected file path when known. A source or asset reports the first
 failed file in its recorded dependency list after checking its own bytes.
 `identical` means the saved revision matches. `available` means a readable
@@ -213,6 +215,7 @@ and the separate limits on referenced camera archives.
 | Exploded views | 128 views, 4,096 rules per view, 16,384 rules in total |
 | Assembly parts | 128 scopes, 16,384 mappings, 65,536 item numbers |
 | Construction | 16,384 tasks, 4,096 bindings per task, 65,536 bindings in total |
+| Takeoff | 4,096 bytes each per set, name and filter, 128 per source key, 1,024 each per STEP ID and GlobalId |
 | Authored nodes | 8,192 nodes, depth 256, 4,096 vertices per node, 65,536 vertices in total |
 | Authored text | 512 bytes per node name, 16,384 bytes of text per node, 4 MiB of text in total, 4,096 bytes per occurrence identifier |
 | Images | Positive width and height up to 8,192 each and at most 16,777,216 pixels |
@@ -261,6 +264,35 @@ A construction schedule binds tasks to a BIM source key and revision, with
 planned or actual dates, IFC bindings and install, remove or temporary actions.
 Historical revisions remain meaningful after a model changes. Reapplying
 these records requires matching geometry and revision.
+
+## IFC quantity takeoff
+
+The v15 `takeoff` object records the calculation inputs. The editor can
+rebuild the table from matching source files. Keep the CSV or JSON export
+for an independent snapshot of values and totals. A
+[federation workspace](ifc-import.md#review-several-ifc-disciplines-together)
+uses the same object starting at workspace v13.
+
+| Required field | Contents |
+| --- | --- |
+| `definition` | Exact quantity `set` and `name`, `kind` (`length`, `area`, `volume`, `count`), `grouping` (`source`, `class`, `type`, `storey`), search text `filter` and `selected` product array. An empty selection includes all products matching the filter. |
+| `revisions` | One `sourceKey` and `fingerprint` per input at the last computation. Each fingerprint includes a lowercase SHA-256 digest and positive byte count. |
+| `occurrences` | In-scope products from those inputs, including products with missing or invalid quantities. |
+| `unresolved` | Earlier products without a unique match. These can survive removal of every source. |
+
+Each product has a `sourceKey`, STEP `sourceId` such as `#40` and `guid`
+(empty if unavailable). Each triple occurs at most once per array. Current
+products also require a unique STEP ID within their source. The same
+GlobalId in two sources represents two products. An unresolved reference
+can coincide with a current row when the available identifiers cannot
+establish continuity across revisions.
+
+Replacing or removing a source preserves the saved record. A different input
+set or revision makes the table stale until recomputation. The read-only
+validator checks the record and can compare recorded revisions with local
+inputs. Verifying the quantities and resolving occurrences requires loading
+the IFC in the editor. Removing the takeoff restores the lowest project
+version that supports the remaining content.
 
 ## Measurements and inspections
 

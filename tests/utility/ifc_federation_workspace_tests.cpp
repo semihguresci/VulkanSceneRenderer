@@ -121,6 +121,58 @@ TEST_F(IfcFederationWorkspaceTests, RelocatesRelativeFilesWithDurableIdentityAnd
   EXPECT_DOUBLE_EQ(easting, 500003.000031);
 }
 
+TEST_F(IfcFederationWorkspaceTests, TakeoffKeepsSameGuidProductsAndUnresolvedEvidenceAcrossRelinks) {
+  auto document = workspace();
+  const BimTakeoffRecord saved{
+      .definition = {.set = "Qto_WallBaseQuantities", .name = "NetVolume", .kind = BimQuantityKind::Volume,
+                     .grouping = BimTakeoffGrouping::Class, .filter = "wall"},
+      .revisions = {{"architecture", document.sources[0].fingerprint}, {"services", document.sources[1].fingerprint}},
+      .occurrences = {{"architecture", "#40", std::string(kGuid)}, {"services", "#40", std::string(kGuid)}},
+      .unresolved = {{"old-discipline", "#60", ""}, {"services", "#40", std::string(kGuid)}}};
+  document.takeoff = saved;
+  SaveIfcFederationWorkspace(manifest_, document);
+  const auto bytes = ReadText(manifest_);
+  EXPECT_NE(bytes.find("\"version\":13"), std::string::npos);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), document);
+  // Large takeoffs use the project budget, even in a workspace without site layers.
+  constexpr auto beyondLegacyLimit = 2 * 1024 * 1024 + 1;
+  auto padded = bytes;
+  padded.resize(beyondLegacyLimit, ' ');
+  writeFileAtomically(manifest_, padded);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), document);
+  document.takeoff->revisions.push_back(saved.revisions[0]);
+  EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, document), std::invalid_argument);
+  EXPECT_EQ(ReadText(manifest_), padded);
+  const auto reject = [&](std::string_view token, std::string_view replacement) {
+    auto invalid = bytes;
+    const auto offset = invalid.find(token);
+    ASSERT_NE(offset, std::string::npos);
+    invalid.replace(offset, token.size(), replacement);
+    writeFileAtomically(manifest_, invalid);
+    EXPECT_THROW((void)LoadIfcFederationWorkspace(manifest_), std::invalid_argument);
+  };
+  reject("\"version\":13", "\"version\":12");
+  reject("\"version\":13", "\"version\":14");
+  reject("\"takeoff\":", "\"unknown\":");
+  reject("\"kind\":\"volume\"", "\"kind\":\"weight\"");
+  reject("\"definition\":", "\"extra\":true,\"definition\":");
+  reject("\"sourceId\":\"#40\"", "\"sourceId\":\"#40\",\"sourceId\":\"#41\"");
+
+  document.takeoff = saved;
+  document.sources.erase(document.sources.begin());
+  writeFileAtomically(services_, kRevisedServices);
+  document.sources.front().fingerprint = FingerprintFileContent(services_);
+  SaveIfcFederationWorkspace(manifest_, document);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_).takeoff, saved);
+  document.takeoff.reset();
+  SaveIfcFederationWorkspace(manifest_, document);
+  EXPECT_FALSE(LoadIfcFederationWorkspace(manifest_).takeoff);
+  padded = ReadText(manifest_);
+  padded.resize(beyondLegacyLimit, ' ');
+  writeFileAtomically(manifest_, padded);
+  EXPECT_THROW((void)LoadIfcFederationWorkspace(manifest_), std::invalid_argument);
+}
+
 TEST_F(IfcFederationWorkspaceTests, ReopensSiteRegistrationAndExactResidualsAfterRelocation) {
   auto captured = workspace();
   captured.sources[0].horizontalReference = "EPSG:25832";
@@ -706,6 +758,15 @@ TEST_F(IfcFederationWorkspaceTests, ReopensTerrainCropWithIndependentElevationUn
   captured.site->mapSelection->terrainLayerKey.clear();
   SaveIfcFederationWorkspace(manifest_, captured);
   EXPECT_NE(ReadText(manifest_).find("\"version\": 5"), std::string::npos);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+
+  // V13 can combine a takeoff with either form of map selection.
+  captured.takeoff = BimTakeoffRecord{.definition = {.set = "BaseQuantities", .name = "Height"},
+      .revisions = {{"architecture", captured.sources[0].fingerprint}}};
+  SaveIfcFederationWorkspace(manifest_, captured);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+  captured.site->mapSelection->terrainLayerKey = "ground";
+  SaveIfcFederationWorkspace(manifest_, captured);
   EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
 }
 
