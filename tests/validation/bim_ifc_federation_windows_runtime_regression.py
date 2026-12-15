@@ -22,6 +22,7 @@ from pathlib import Path
 from shutil import copyfile
 from struct import pack
 from tempfile import mkdtemp
+from zipfile import ZipFile
 
 from keyboard_review_windows_runtime_regression import compile_copy, replace_once
 from review_project_windows_runtime_regression import REPO, ReviewEditor, digest, link_probe, release_ninja
@@ -107,6 +108,10 @@ REQUEST = r'''
         viewpoints.insert_or_assign(data.at("name").get<std::string>(), std::move(view));
       } else if (action == "restore-viewpoint") {
         viewpointRestored = restoreViewpointSnapshot(viewpoints.at(data.at("name").get<std::string>()));
+      } else if (action == "coordination-capture") {
+        const auto events = nlohmann::json::array({{{"frame", 1}, {"bimClash", data.at("event")}}});
+        const temporal::CaptureSequence captureSequence({{"schemaVersion", 1}, {"frames", 1}, {"events", events}});
+        applyCaptureBimClash(captureSequence.sample(1).event.bimClash.value());
       } else if (action == "coordination-check") {
         const auto group = [](const nlohmann::json& member) -> ui::BimHardClashGroup {
           return {std::vector<ui::BimHardClashElementRef>{{
@@ -1070,6 +1075,184 @@ def exercise_coordination_review(probe, work, expected_revision):
         'viewpointSha256': digest(viewpoint), 'screenshotSha256': digest(screenshot),
     }, indent=2) + '\n', encoding='utf-8')
     print(f'Verified cross-discipline clash, qualified BCF selection, and {hit["volume"]:.5f} cubic metres of overlap.',
+          flush=True)
+
+
+def write_coordination_beams(path, revised):
+    # Four separate beam crossings of the 4 m x 0.25 m wall. Renumber and
+    # reverse all the STEP products in revision two, and keep the GlobalIds.
+    template = (FIXTURES / 'federation-structure-metres.ifc').read_text(encoding='ascii')
+    lines = [template[:template.index('#20=IFCCARTESIANPOINT')]]
+    ids = []
+    for slot, beam in enumerate(reversed(range(4)) if revised else range(4)):
+        base = 20 + 10 * slot
+        x = beam - 1.5
+        y = 3.0 if beam == (1 if revised else 2) else 0.0
+        height = 0.75 if revised and beam == 0 else 1.0
+        guid = f'3{27 + beam:021d}'  # Beam 0 shares the architectural wall's GUID and initial STEP number.
+        lines.extend([
+            f'#{base}=IFCCARTESIANPOINT(({x},{y},0.5));',
+            f'#{base + 1}=IFCAXIS2PLACEMENT3D(#{base},#5,#6);',
+            f'#{base + 2}=IFCLOCALPLACEMENT(#13,#{base + 1});',
+        ])
+        if revised and beam == 3:
+            # The replacement has a displayable surface but no closed solid.
+            lines.extend([
+                f'#{base + 3}=IFCCARTESIANPOINTLIST3D(((0.,-1.,0.),(0.,1.,0.),(0.,1.,1.),(0.,-1.,1.)));',
+                f'#{base + 4}=IFCTRIANGULATEDFACESET(#{base + 3},$,.F.,((1,2,3),(1,3,4)),$);',
+            ])
+            representation = 'Tessellation'
+        else:
+            lines.extend([
+                f'#{base + 3}=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.25,2.);',
+                f'#{base + 4}=IFCEXTRUDEDAREASOLID(#{base + 3},#7,#5,{height});',
+            ])
+            representation = 'SweptSolid'
+        lines.extend([
+            f"#{base + 5}=IFCSHAPEREPRESENTATION(#9,'Body','{representation}',(#{base + 4}));",
+            f'#{base + 6}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{base + 5}));',
+            f"#{base + 7}=IFCBEAM('{guid}',$,'Beam {beam}',$,$,#{base + 2},#{base + 6},$,.BEAM.);",
+        ])
+        ids.append(f'#{base + 7}')
+    lines.extend([
+        f"#88=IFCRELCONTAINEDINSPATIALSTRUCTURE('3000000000000000000089',$,$,$,({','.join(ids)}),#14);",
+        template[template.index('#60=IFCSIUNIT'):].replace('450012.,5409998.,25.,0.,1.,1.',
+                                                           '450000.,5410000.,25.,1.,0.,1.'),
+    ])
+    path.write_text('\n'.join(lines), encoding='ascii')
+
+
+def exercise_coordination_history(probe, work, expected_revision, validation_layer):
+    work.mkdir(parents=True)
+    architecture, structure = work / 'wall.ifc', work / 'beams.ifc'
+    copyfile(FIXTURES / 'federation-architecture-millimetres.ifc', architecture)
+    write_coordination_beams(structure, revised=False)
+    baseline = fingerprint(structure)
+    workspace, revised = work / 'before.vsrfederation', work / 'after.vsrfederation'
+    archive = work / 'wall-penetration.bcfzip'
+    settings = editor_settings(work)
+    if validation_layer:
+        settings[0]['VK_LAYER_PATH'] = str(validation_layer.resolve(strict=True))
+
+    def event(editor, action, **fields):
+        return editor.command('coordination-capture', event={'action': action, **fields})
+
+    def report(editor, label):
+        target = work / f'{label}.json'
+        response = event(editor, 'report', check=check_id, path=str(target))
+        data = json.loads(target.read_bytes())
+        assert data['format'] == 'VulkanSceneRendererCoordinationReport', data
+        assert data['check']['id'] == check_id, data
+        summary, = response['coordinationChecks']
+        assert summary['revision'] == data['check']['latest']['revision'], summary
+        assert summary['findings'] == len(data['check']['findings']), summary
+        assert summary['complete'] == data['complete'], summary
+        return data, summary
+
+    def rows_by_beam(data):
+        rows = {}
+        for index, row in enumerate(data['check']['findings']):
+            pair = (row['current'] or row['before'])['hit']['pair']
+            ids = {ref['sourceKey']: ref for ref in pair.values()}
+            assert ids[arch_key]['guid'] == WALL_GUID and ids[arch_key]['sourceId'] == WALL_SOURCE_ID, ids
+            beam = int(ids[beam_key]['guid'][-2:]) - 27
+            assert beam not in rows and beam in range(4), ids
+            rows[beam] = index, row
+        return rows
+
+    def inspect_topic(guid, steps):
+        with ZipFile(archive) as topic:
+            markup, = [name for name in topic.namelist() if name.endswith('/markup.bcf')]
+            xml = ET.fromstring(topic.read(markup))
+            assert xml.find('./Topic').attrib['Guid'] == guid, markup
+            assert 'Sleeve verified' in ''.join(xml.itertext()), markup
+            views = [ET.fromstring(topic.read(name)) for name in topic.namelist() if name.endswith('.bcfv')]
+            pairs = set()
+            for view in views:
+                components = view.findall('./Components/Selection/Component')
+                assert [c.attrib['IfcGuid'] for c in components] == [WALL_GUID, WALL_GUID], components
+                pairs.add(frozenset(c.findtext('AuthoringToolId') for c in components))
+            wall_id = f'ifc:{len(arch_key)}:{arch_key}#27'
+            assert pairs == {frozenset((wall_id, f'ifc:{len(beam_key)}:{beam_key}#{step}')) for step in steps}, pairs
+            if len(steps) > 1:
+                assert topic.read(f'{guid}/evidence.txt') == b'Field review'
+
+    with running_editor(probe, work / 'editor-create', settings, expected_revision) as editor:
+        wait_operation(editor, 'add', path=str(architecture), name='Architecture')
+        loaded = wait_operation(editor, 'add', path=str(structure), name='Structure')
+        arch_key, beam_key = (source(loaded, name)['key'] for name in ('Architecture', 'Structure'))
+        original = occurrence(loaded, beam_key, '#27')
+        assert original['guid'] == occurrence(loaded, arch_key, '#27')['guid'] == WALL_GUID
+        created = event(editor, 'create', categoryA='IFCWALL', categoryB='IFCBEAM', name='Wall penetrations')
+        check_id = created['coordinationChecks'][0]['id']
+        outcome = event(editor, 'run', check=check_id, wait=True)
+        first, summary = report(editor, 'baseline')
+        assert first['complete'] and summary['live'] and first['counts']['new'] == 3, first
+        assert set(rows_by_beam(first)) == {0, 1, 3}, first
+        index, row = rows_by_beam(first)[0]
+        assert math.isclose(row['current']['hit']['volumeCubicMeters'], 0.0625, abs_tol=1e-6), row
+        framed = event(editor, 'frame', check=check_id, result=index)
+        assert framed['coordinationCamera'] != outcome['coordinationCamera'], framed
+        assert framed['selected']['guid'] == WALL_GUID and framed['bimClash']['selected'] is not None, framed
+        event(editor, 'review', check=check_id, result=index, disposition='accepted', note='Sleeve verified')
+        event(editor, 'topic', check=check_id, result=index, path=str(archive))
+        reviewed, _ = report(editor, 'reviewed')
+        topic_id = rows_by_beam(reviewed)[0][1]['topicGuid']
+        inspect_topic(topic_id, {27})
+        wait_operation(editor, 'save', path=str(workspace))
+        saved = json.loads(workspace.read_bytes())
+        assert saved['version'] == 14 and saved['coordinationChecks'] == [reviewed['check']], saved
+
+    with ZipFile(archive, 'a') as returned:
+        returned.writestr(f'{topic_id}/evidence.txt', b'Field review')
+    with running_editor(probe, work / 'editor-reload', settings, expected_revision) as editor:
+        wait_operation(editor, 'open', path=str(workspace))
+        restored, summary = report(editor, 'reopened')
+        assert restored == reviewed and not summary['live'], summary
+        write_coordination_beams(structure, revised=True)
+        changed = wait_operation(editor, 'reload', sourceKey=beam_key)
+        moved = occurrence(changed, beam_key, '#57')
+        assert moved['guid'] == WALL_GUID and moved['index'] != original['index'], moved
+        current = event(editor, 'run', check=check_id, wait=True)
+        assert current['bimClash']['skippedElements'] == 1, current['bimClash']
+        comparison, summary = report(editor, 'comparison')
+        assert not comparison['complete'] and summary['live'], comparison
+        assert comparison['counts'] == {'persistent': 1, 'resolved': 1, 'new': 1,
+                                        'notRechecked': 1, 'needsReview': 1}, comparison
+        assert comparison['check']['lastComplete'] == reviewed['check']['latest'], comparison
+        rows = rows_by_beam(comparison)
+        assert [rows[i][1]['lifecycle'] for i in range(4)] == ['persistent', 'resolved', 'new', 'notRechecked']
+        index, row = rows[0]
+        assert row['topicGuid'] == topic_id and row['needsReview'], row
+        review, = row['reviews']
+        assert review['disposition'] == 'accepted' and review['note'] == 'Sleeve verified', review
+        assert review['evidence'] == row['before'], review
+        for stage, expected in (('before', baseline), ('current', fingerprint(structure))):
+            inputs = {item['sourceKey']: item for item in row[stage]['sources']}
+            assert inputs[beam_key]['fingerprint'] == expected, inputs
+            assert inputs[arch_key]['fingerprint'] == fingerprint(architecture), inputs
+        assert math.isclose(row['current']['hit']['volumeCubicMeters'], 0.046875, abs_tol=1e-6), row
+        event(editor, 'topic', check=check_id, result=index, path=str(archive))
+        inspect_topic(topic_id, {27, 57})
+        event(editor, 'run', check=check_id, wait=True, cancel=True)
+        cancelled, summary = report(editor, 'cancelled')
+        assert cancelled['check']['latest']['cancelled'] and not summary['live'], cancelled
+        assert cancelled['counts']['notRechecked'] == 4 and cancelled['counts']['resolved'] == 0, cancelled
+        assert cancelled['check']['lastComplete'] == reviewed['check']['latest'], cancelled
+        wait_operation(editor, 'save', path=str(revised))
+
+    structure.rename(structure.with_suffix('.offline'))
+    with running_editor(probe, work / 'editor-missing', settings, expected_revision) as editor:
+        opened = wait_operation(editor, 'open', path=str(revised))
+        assert source(opened, 'Structure')['status'] == 'Unavailable', opened
+        restored, _ = report(editor, 'restored-incomplete')
+        assert restored == cancelled, restored
+        event(editor, 'run', check=check_id, wait=True)
+        missing, _ = report(editor, 'missing')
+        assert missing['counts']['notRechecked'] == 4 and missing['counts']['resolved'] == 0, missing
+        assert any(beam_key in message for message in missing['check']['latest']['diagnostics']), missing
+        assert rows_by_beam(missing)[0][1]['reviews'] == [review], missing
+    print('Verified two IFC revisions, all four clash states, BCF update, cancellation and missing-source reopen.',
           flush=True)
 
 
@@ -3961,6 +4144,8 @@ def main():
     workflow.add_argument('--site-review-only', action='store_true', help='Run the combined offline site review and relocation')
     workflow.add_argument('--coordination-survey-only', action='store_true',
                           help='Run the mixed-unit clash review and the registered surface comparison')
+    workflow.add_argument('--coordination-history-only', action='store_true',
+                          help='Run named coordination checks across two real IFC revisions and reopen')
     workflow.add_argument('--terrain-only', action='store_true', help='Run only the terrain crop replay')
     workflow.add_argument('--terrain-clip-only', action='store_true', help='Run only the Belval clipped terrain picking replay')
     workflow.add_argument('--earthworks-only', action='store_true', help='Run only the terrain cut and fill replay')
@@ -3996,6 +4181,9 @@ def main():
     if args.coordination_survey_only:
         exercise_coordination_review(executable, work / 'coordination', args.expected_revision)
         exercise_survey_deviation(executable, work / 'survey-deviation', args.expected_revision)
+        return
+    if args.coordination_history_only:
+        exercise_coordination_history(executable, work / 'history', args.expected_revision, args.validation_layer_dir)
         return
     if args.site_review_only:
         exercise_site_review(executable, work / 'site-review', args.expected_revision)

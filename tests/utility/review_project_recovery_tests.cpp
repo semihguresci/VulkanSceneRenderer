@@ -188,11 +188,17 @@ TEST_F(ReviewProjectRecoveryTest, FallsBackAcrossPartialCorruptAndSameSizeDamage
 TEST_F(ReviewProjectRecoveryTest, InspectDiagnosesManualAndSourceChangesWithoutWritingEither) {
   const BimTakeoffRecord takeoff{.definition = {.set = "BaseQuantities", .name = "Height"},
       .revisions = {{"bim", modelFingerprint}}, .occurrences = {{"bim", "#40", ""}}};
+  std::vector<BimCoordinationCheck> checks;
+  auto& check = CreateBimCoordinationCheck(checks, "Service gaps",
+      {.first = {.category = "Wall", .sourceKeys = {"bim"}},
+       .second = {.category = "Pipe", .sourceKeys = {"bim"}}, .minimumClearanceMeters = 0.1});
+  RecordBimCoordinationRun(check, {.cancelled = true});
   {
     ReviewProjectRecoveryWriter writer(root);
     auto draft = project(3.0);
     draft.sources.front().path = "models/wall.ifc";
     draft.takeoff = takeoff;
+    draft.coordinationChecks = checks;
     writer.checkpoint(draft, base());
   }
   const auto choices = FindReviewProjectRecovery(root);
@@ -201,6 +207,7 @@ TEST_F(ReviewProjectRecoveryTest, InspectDiagnosesManualAndSourceChangesWithoutW
   ASSERT_EQ(recovered.project.sources.size(), 1u);
   EXPECT_EQ(recovered.project.sources.front().path, model);
   EXPECT_EQ(recovered.project.takeoff, takeoff);
+  EXPECT_EQ(recovered.project.coordinationChecks, checks);
   ASSERT_EQ(recovered.sources.size(), 1u);
   EXPECT_EQ(recovered.sources.front().status, ReviewProjectSourceStatus::Identical);
   EXPECT_EQ(recovered.manualStatus, ReviewProjectRecoveryManualStatus::Unchanged);

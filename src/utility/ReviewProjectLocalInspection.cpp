@@ -172,6 +172,18 @@ std::vector<ReviewProjectLocalCheck> InspectLocalReviewFiles(const ReviewProject
                                        input.fingerprint, "Source revision matches. Quantities were not recomputed."));
     }
   }
+  // Only the most recent attempt represents the input to a rerun. Older
+  // evidence and review comments intentionally refer to previous revisions.
+  for (size_t i = 0; i < project.coordinationChecks.size(); ++i) {
+    const auto &run = project.coordinationChecks[i].latest;
+    if (!run) continue;
+    for (size_t j = 0; j < run->sources.size(); ++j) {
+      const auto &input = run->sources[j];
+      checks.push_back(InspectRevision("/coordinationChecks/" + std::to_string(i) + "/latest/sources/" +
+                                         std::to_string(j), sources, input.sourceKey, input.fingerprint,
+                                       "Source revision matches. Placement and geometry were not rechecked."));
+    }
+  }
   return checks;
 }
 

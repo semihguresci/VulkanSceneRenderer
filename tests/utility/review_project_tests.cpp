@@ -1,6 +1,7 @@
 #include "Container/utility/ReviewProject.h"
 
 #include "Container/utility/AtomicFile.h"
+#include "Container/utility/BimCoordinationReport.h"
 #include "Container/utility/Platform.h"
 
 #include <gtest/gtest.h>
@@ -342,11 +343,11 @@ TEST_F(ReviewProjectTest, RejectsDuplicateFieldsAndUnsupportedVersion) {
   auto future = bytes;
   const auto version = future.find("\"version\": 3");
   ASSERT_NE(version, std::string::npos);
-  future.replace(version + std::string_view("\"version\": ").size(), 1, "16");
+  future.replace(version + std::string_view("\"version\": ").size(), 1, "17");
   writeFileAtomically(manifest, future);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
   const auto report = ValidateReviewProjectFile(manifest, true);
-  EXPECT_EQ(report.projectVersion, 16u);
+  EXPECT_EQ(report.projectVersion, 17u);
   EXPECT_EQ(report.stage, ReviewProjectValidationStage::Structure);
   EXPECT_EQ(report.pointer, "/version");
   EXPECT_FALSE(report.inspected);
@@ -1100,6 +1101,107 @@ TEST_F(ReviewProjectTest, RejectsInvalidConstructionSchedulesBeforePublishingAnd
   rejectJson("\"action\": \"install\"", "\"action\": \"other\"");
   rejectJson("\"enabled\": true", "\"enabled\": 1");
   rejectJson("\"version\": 9", "\"version\": 8");
+}
+
+TEST_F(ReviewProjectTest, CoordinationHistoryKeepsWitnessesReviewAndInputRevisions) {
+  auto project = Project();
+  const auto original = FingerprintReviewProject(project);
+  const auto revision = ReviewProjectSourceRevision(project.sources[1]);
+  const BimCoordinationOccurrence wall{"bim", "#40", "wall"}, pipe{"bim", "#60", "pipe"};
+  auto &check = CreateBimCoordinationCheck(project.coordinationChecks, "Pipe clearance",
+      {.first = {.category = "Wall", .sourceKeys = {"bim"}}, .second = {.members = {pipe}},
+       .minimumClearanceMeters = 0.1, .toleranceMeters = 1e-6});
+  EXPECT_NE(FingerprintReviewProject(project), original);
+  EXPECT_THROW((void)ExportBimCoordinationJson(check), std::invalid_argument);
+  BimCoordinationRun run{.sources = {{"bim", revision, std::string(64, 'b')}},
+      .first = {wall}, .second = {pipe},
+      .hits = {{.pair = {wall, pipe}, .clearanceMeters = .05, .relation = "Gap",
+                .position = {2, 3, 4.025}, .firstPoint = {2, 3, 4}, .secondPoint = {2, 3, 4.05}}},
+      .checkedPairs = 1};
+  RecordBimCoordinationRun(check, run);
+  ASSERT_EQ(check.findings.size(), 1u);
+  auto &finding = check.findings.front();
+  const auto beforeReview = FingerprintReviewProject(project);
+  ReviewBimCoordinationFinding(finding, BimCoordinationDisposition::InReview, "Check access");
+  ReviewBimCoordinationFinding(finding, BimCoordinationDisposition::Accepted, "Étage 2\nAccess verified.");
+  finding.topicGuid = "3b04d873-f4a6-42ea-8058-6ab5cab7dbc3";
+  EXPECT_NE(FingerprintReviewProject(project), beforeReview);
+  SaveReviewProject(manifest, project);
+  const auto saved = FingerprintReviewProject(project);
+  auto reopened = LoadReviewProject(manifest);
+  EXPECT_EQ(FingerprintReviewProject(reopened), saved);
+  ASSERT_EQ(reopened.coordinationChecks, project.coordinationChecks);
+  const auto inspect = [&](ReviewProjectLocalStatus expected) {
+    const auto report = ValidateReviewProjectFile(manifest, true);
+    ASSERT_TRUE(report.manifestValid()) << report.message;
+    EXPECT_EQ(report.projectVersion, 16u);
+    const auto input = std::ranges::find(report.checks, "/coordinationChecks/0/latest/sources/0",
+                                         &ReviewProjectLocalCheck::pointer);
+    ASSERT_NE(input, report.checks.end());
+    EXPECT_EQ(input->status, expected);
+  };
+  inspect(ReviewProjectLocalStatus::Identical);
+  writeFileAtomically(bim, "updated input");
+  reopened.sources[1].fingerprint = FingerprintFileContent(bim);
+  SaveReviewProject(manifest, reopened);
+  inspect(ReviewProjectLocalStatus::Changed);
+  run.sources[0].fingerprint = ReviewProjectSourceRevision(reopened.sources[1]);
+  auto &rerun = reopened.coordinationChecks.front();
+  RecordBimCoordinationRun(rerun, run);
+  ASSERT_EQ(rerun.findings.size(), 1u);
+  EXPECT_TRUE(rerun.findings.front().needsReview);
+  EXPECT_EQ(rerun.findings.front().lifecycle, BimCoordinationLifecycle::Persistent);
+  EXPECT_EQ(rerun.findings.front().reviews, finding.reviews);
+  EXPECT_EQ(rerun.findings.front().topicGuid, finding.topicGuid);
+  const auto path = fixture / "coordination.json";
+  const auto report = ExportBimCoordinationJson(rerun);
+  SaveBimCoordinationReport(path, rerun);
+  EXPECT_THROW(SaveBimCoordinationReport(path, check), std::runtime_error);
+  EXPECT_THROW(SaveBimCoordinationReport(manifest, check), std::invalid_argument);
+  EXPECT_EQ(ReadText(path), report);
+  EXPECT_NE(report.find("\"persistent\": 1"), std::string::npos);
+  EXPECT_NE(report.find("\"needsReview\": 1"), std::string::npos);
+  EXPECT_NE(report.find(revision.digest), std::string::npos);
+  EXPECT_NE(report.find(run.sources[0].fingerprint.digest), std::string::npos);
+  EXPECT_NE(report.find(finding.topicGuid), std::string::npos);
+  reopened.selection.reset();
+  reopened.sources.pop_back();
+  SaveReviewProject(manifest, reopened);
+  inspect(ReviewProjectLocalStatus::Unresolved);
+  EXPECT_EQ(LoadReviewProject(manifest).coordinationChecks, reopened.coordinationChecks);
+  reopened.coordinationChecks.clear();
+  SaveReviewProject(manifest, reopened);
+  EXPECT_EQ(ValidateReviewProjectFile(manifest).projectVersion, 3u);
+}
+
+TEST_F(ReviewProjectTest, CoordinationSchemaRejectsAmbiguousDefinitionsAndInvalidRunFields) {
+  auto project = Project();
+  auto &check = CreateBimCoordinationCheck(project.coordinationChecks, "Clashes",
+      {.first = {.category = "Wall", .sourceKeys = {"bim"}},
+       .second = {.category = "Pipe", .sourceKeys = {"bim"}}});
+  RecordBimCoordinationRun(check, {.cancelled = true});
+  SaveReviewProject(manifest, project);
+  const auto bytes = ReadText(manifest);
+  project.coordinationChecks.push_back(check);
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  EXPECT_EQ(ReadText(manifest), bytes);
+  const auto reject = [&](std::string_view token, std::string_view replacement) {
+    auto invalid = bytes;
+    const auto offset = invalid.find(token);
+    ASSERT_NE(offset, std::string::npos);
+    invalid.replace(offset, token.size(), replacement);
+    writeFileAtomically(manifest, invalid);
+    const auto report = ValidateReviewProjectFile(manifest);
+    EXPECT_FALSE(report.manifestValid());
+    EXPECT_EQ(report.pointer, "/coordinationChecks");
+  };
+  reject("\"algorithm\": \"hardClash\"", "\"algorithm\": \"minimumClearance\"");
+  reject("\"toleranceMeters\": 0.0", "\"toleranceMeters\": true");
+  reject("\"checkedPairs\": 0", "\"checkedPairs\": -1");
+  reject("\"cancelled\": true", "\"cancelled\": 1");
+  reject("\"revision\": 1", "\"revision\": 1.5");
+  reject("\"findings\": []", "\"findings\": null");
+  reject("\"latest\":", "\"unknown\":");
 }
 
 TEST_F(ReviewProjectTest, TakeoffReopensDefinitionAndFlagsChangedOrRemovedIfcInputs) {

@@ -202,6 +202,7 @@ add_library(VulkanSceneRenderer_ui
     LightEditControls.cpp
     BcfArchiveMerge.cpp
     BcfViewpoint.cpp
+    BcfCoordination.cpp
     BimElementSearchCache.cpp
     DisplayGradePreset.cpp
     GuiManager.cpp
@@ -209,6 +210,7 @@ add_library(VulkanSceneRenderer_ui
     GuiManagerAssemblyParts.cpp
     GuiManagerBimConstructionSchedule.cpp
     GuiManagerBimTakeoff.cpp
+    GuiManagerBimCoordination.cpp
     GuiManagerBimIdsValidation.cpp
     GuiManagerCameraPlacement.cpp
     GuiManagerDatasetRecipe.cpp

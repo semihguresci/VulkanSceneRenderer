@@ -1898,6 +1898,24 @@ bool RendererFrontend::ifcFederationOwnsBimSlot() const noexcept {
   return ifcFederation_ && (!ifcFederationWorkspaceKey().empty() || ifcFederation_->pending.valid());
 }
 
+void RendererFrontend::collectFederatedCoordinationInputs(
+    std::vector<util::BimCoordinationSource>& inputs, std::vector<std::string>& keys) const {
+  if (!ifcFederation_ || ifcFederation_->pending.valid())
+    throw std::runtime_error("Wait for the IFC workspace to finish loading.");
+  const auto& document = ifcFederation_->active;
+  for (size_t i = 0; i < document.workspace.sources.size(); ++i) {
+    const auto& source = document.workspace.sources[i];
+    keys.push_back(source.key);
+    // Hidden and unplaced disciplines do not contribute triangles to the composed scene.
+    // Keep their keys in the definition so absence cannot count as a successful check.
+    if (!document.states[i].retained || !document.states[i].placed || !source.visible ||
+        !source.projectFromSourceMeters || !source.metresPerSourceUnit) continue;
+    const auto pose = nlohmann::json::array({*source.projectFromSourceMeters, *source.metresPerSourceUnit}).dump();
+    inputs.push_back({source.key, source.fingerprint, util::FingerprintContent(
+        {reinterpret_cast<const unsigned char*>(pose.data()), pose.size()}).digest});
+  }
+}
+
 bool RendererFrontend::collectFederatedTakeoffInputs(TakeoffInputs& inputs, std::string& unavailable) const {
   if (!ifcFederation_ || ifcFederation_->pending.valid()) return false;
   const auto& document = ifcFederation_->active;
@@ -2734,7 +2752,10 @@ void RendererFrontend::processIfcFederationUi() {
         }
         if (session.active.earthworks != candidate.document.earthworks) ++session.earthworksRevision;
         session.active = std::move(candidate.document);
-        if (opening) restoreBimTakeoff(session.active.workspace.takeoff);
+        if (opening) {
+          restoreBimTakeoff(session.active.workspace.takeoff);
+          restoreBimCoordination(session.active.workspace.coordinationChecks);
+        }
         session.siteSplatAssets = std::move(splatAssets);
         session.neuralExclusions = std::move(exclusions);
         session.siteSplatDraws = std::move(splatDraws);
@@ -2827,6 +2848,7 @@ void RendererFrontend::processIfcFederationUi() {
           if (session.active.earthworks) ++session.earthworksRevision;
           session.active = {};
           restoreBimTakeoff(std::nullopt);
+          restoreBimCoordination({});
           session.siteSplatAssets.clear();
           session.neuralExclusions.clear();
           session.siteSplatDraws.clear();
@@ -2891,11 +2913,13 @@ void RendererFrontend::processIfcFederationUi() {
         proposed.captureView = currentCaptureView();
         if (bimTakeoffRecord_) proposed.takeoff = *bimTakeoffRecord_;
         else proposed.takeoff.reset();
+        proposed.coordinationChecks = *coordinationChecks_;
         auto path = request->path.empty() ? session.active.path :
             fs::absolute(util::pathFromUtf8(request->path)).lexically_normal();
         util::SaveIfcFederationWorkspace(path, proposed);
         savedBimTakeoff_ = bimTakeoffRecord_;
         bimTakeoffDirty_ = false;
+        coordinationDirty_ = false;
         proposed.captureView.reset();
         session.active.workspace = std::move(proposed);
         session.active.path = std::move(path);

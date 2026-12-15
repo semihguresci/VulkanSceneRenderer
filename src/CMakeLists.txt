@@ -32,6 +32,7 @@ if(NOT CONTAINER_RUNTIME_ONLY)
     set_target_properties(RendererLaunchOptions PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
     add_library(VulkanSceneRenderer_review_project
+        utility/BimCoordination.cpp utility/BimCoordinationJson.cpp
         utility/BimConstructionSchedule.cpp
         utility/BimTakeoff.cpp
         utility/InspectionCharacteristics.cpp
@@ -79,6 +80,12 @@ add_library(VulkanSceneRenderer_ifc_federation
 target_compile_features(VulkanSceneRenderer_ifc_federation PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_ifc_federation PUBLIC VulkanSceneRenderer_fingerprint
     PRIVATE Dep_Math Dep_VulkanCore nlohmann_json::nlohmann_json)
+if(CONTAINER_RUNTIME_ONLY)
+    target_sources(VulkanSceneRenderer_ifc_federation PRIVATE
+        utility/BimCoordination.cpp utility/BimCoordinationJson.cpp)
+else()
+    target_link_libraries(VulkanSceneRenderer_ifc_federation PRIVATE VulkanSceneRenderer_review_project)
+endif()
 
 if(NOT CONTAINER_RUNTIME_ONLY)
 add_library(VulkanSceneRenderer_photo_registration_document utility/PhotoRegistrationDocument.cpp)
@@ -378,6 +385,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontendCameraPoses.cpp
     renderer/core/RendererFrontendCameraMotion.cpp
     renderer/core/RendererFrontendBimClash.cpp
+    renderer/core/RendererFrontendBimCoordination.cpp
     renderer/core/RendererFrontendBimTwin.cpp
     renderer/core/RendererFrontendLiveRobotSensors.cpp
     renderer/core/RendererFrontendVideoReview.cpp

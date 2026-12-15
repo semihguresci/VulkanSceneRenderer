@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Container/utility/BimCoordination.h"
 #include "Container/utility/BimTakeoff.h"
 #include "Container/utility/ContentFingerprint.h"
 #include "Container/utility/SiteReferenceFrame.h"
@@ -65,6 +66,7 @@ struct IfcFederationWorkspace {
   std::optional<SiteWorkspace> site;
   std::optional<IfcFederationCaptureView> captureView;
   std::optional<BimTakeoffRecord> takeoff;
+  std::vector<BimCoordinationCheck> coordinationChecks;
   bool operator==(const IfcFederationWorkspace&) const = default;
 };
 
