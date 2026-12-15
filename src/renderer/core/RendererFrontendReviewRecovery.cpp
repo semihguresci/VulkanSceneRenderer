@@ -77,7 +77,8 @@ bool SamePath(const fs::path& a, const fs::path& b) {
 }
 
 bool HasUntitledReviewContent(const util::ReviewProject& project) {
-  return project.takeoff || !project.sceneObjects.nodes.empty() || !project.measurements.empty() || !project.inspectionChecks.empty() ||
+  return project.takeoff || !project.coordinationChecks.empty() || !project.sceneObjects.nodes.empty() ||
+      !project.measurements.empty() || !project.inspectionChecks.empty() ||
       (project.cameraLayout && (!project.cameraLayout->tiles.empty() || project.cameraLayout->sessionAsset));
 }
 
@@ -329,7 +330,8 @@ void RendererFrontend::processReviewRecoveryUi() {
   if (!subs_.guiManager) return;
   ui::ReviewRecoveryUiState display;
   display.nativeSceneDirty = nativeSceneDirty();
-  display.dirty = reviewObjectsDirty() || (ifcFederationWorkspaceKey().empty() && bimTakeoffDirty_);
+  display.dirty = reviewObjectsDirty() || (ifcFederationWorkspaceKey().empty() &&
+                                          (bimTakeoffDirty_ || coordinationDirty_));
   if (!reviewRecovery_) {
     subs_.guiManager->setReviewRecoveryUiState(std::move(display));
     return;

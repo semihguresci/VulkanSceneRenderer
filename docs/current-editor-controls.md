@@ -910,6 +910,12 @@ Choose **Clearance** and enter a minimum gap in millimetres to check spacing
 between the two groups. Select a finding to see the closest surface points and
 share the witness line through BCF. [BIM clearance review](bim-clearance.md)
 
+For repeated comparisons, enter a name and choose **Save named check**.
+Open **View → Coordination checks** to rerun it, filter findings, inspect
+changes in clearance or volume and save a review note. A partial run
+identifies skipped members. Save the project or IFC workspace to retain
+the history and any linked BCF topics. [Review a worked example](bim-coordination.md)
+
 Use **BIM inspection → Model Compare** to capture an IFC baseline, load a
 revision, and inspect placement, shape, and property findings. Review them
 with before and after overlays and export a report that identifies both IFC

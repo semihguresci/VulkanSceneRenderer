@@ -136,6 +136,8 @@
 #include "Container/scene/SceneProvider.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/AsyncModelPreparation.h"
+#include "Container/utility/BcfCoordination.h"
+#include "Container/utility/ReviewProject.h"
 #include "Container/utility/BcfViewpoint.h"
 #include "Container/utility/Camera.h"
 #include "Container/utility/CaptureOutputBundle.h"
@@ -8185,12 +8187,14 @@ bool RendererFrontend::reloadSceneModel(const std::string &path,
     reviewProject_.reset();
     if (previousBimPath.empty() || activeAuxiliaryModelPath_ != previousBimPath) {
       restoreBimTakeoff(std::nullopt);
+      restoreBimCoordination({});
     } else if (bimTakeoffRecord_) {
       // Reopening the same IFC starts a new unsaved document. Keep the
       // references so a changed revision can be reconciled by the reviewer.
       savedBimTakeoff_.reset();
       bimTakeoffDirty_ = true;
     }
+    if (!coordinationChecks_->empty()) coordinationDirty_ = true;
     beginReviewRecoveryContext({});
   }
   return loaded;
@@ -11062,6 +11066,23 @@ bool RendererFrontend::restoreViewpointSnapshot(
           break;
         }
       }
+    } else if (bim) {
+      const auto owner = currentConstructionScheduleSource();
+      const auto pair = owner ? ui::bcf::StandaloneCoordinationPair(
+          source, owner->sourceKey, bim->modelSourceFingerprints()) : std::nullopt;
+      if (pair) {
+        for (const auto& member : *pair) {
+          std::optional<uint32_t> selected;
+          for (const auto object : bim->objectIndicesForGuid(member.guid)) {
+            const auto row = bim->metadataForObject(object);
+            if (!row || row->sourceId != member.sourceId)
+              return fail("The coordination occurrence is ambiguous or has changed.");
+            if (!selected) selected = object;
+          }
+          if (!selected) return fail("A coordination occurrence is missing from the BIM source.");
+          if (!scopedBimObject) scopedBimObject = selected;
+        }
+      }
     }
     if (!scopedBimObject) return fail("The selected IFC source occurrence is unavailable in this workspace.");
   } else if (federated && (!source.selectedBimGuid.empty() || !source.selectedBimSourceId.empty())) {
@@ -11164,7 +11185,7 @@ bool RendererFrontend::restoreViewpointSnapshot(
 
   const uint32_t invalidObjectIndex = std::numeric_limits<uint32_t>::max();
   uint32_t restoredBimObjectIndex = scopedBimObject.value_or(invalidObjectIndex);
-  if (!federated && subs_.bimManager && subs_.bimManager->hasScene()) {
+  if (!scopedBimObject && !federated && subs_.bimManager && subs_.bimManager->hasScene()) {
     const bool allowObjectIndex = !snapshot.standardMetricCoordinates &&
         (!snapshot.bimModelPath.empty() || !snapshot.bimModelSourceFingerprints.empty());
     auto chooseIndexedObject =

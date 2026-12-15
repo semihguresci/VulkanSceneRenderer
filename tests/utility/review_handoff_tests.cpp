@@ -1,6 +1,7 @@
 #include "Container/utility/ReviewHandoff.h"
 
 #include "Container/utility/AtomicFile.h"
+#include "Container/utility/BimCoordinationReport.h"
 #include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/ReviewProject.h"
@@ -87,6 +88,35 @@ TEST_F(ReviewHandoff, StablePathsPreserveParentLinksAndRelocatedSelection) {
   EXPECT_EQ(loaded.sources[0].path.filename(), model.filename());
   EXPECT_EQ(FingerprintFileContent(loaded.sources[0].path.parent_path() / "../payload.bin"),
             document.sources[0].dependencies[0].fingerprint);
+}
+
+TEST_F(ReviewHandoff, CoordinationEvidenceAndLinkedTopicTravelWithTheReview) {
+  const auto ifc = source / "models" / "site.ifc";
+  writeFileAtomically(ifc, "site model");
+  document.sources.push_back({.key = "site", .kind = ReviewProjectSourceKind::BimModel, .path = ifc,
+                              .fingerprint = FingerprintFileContent(ifc)});
+  const auto revision = ReviewProjectSourceRevision(document.sources.back());
+  const BimCoordinationOccurrence wall{"site", "#40", "wall"}, pipe{"site", "#60", "pipe"};
+  auto& check = CreateBimCoordinationCheck(document.coordinationChecks, "Walls versus pipes",
+      {.first = {.members = {wall}}, .second = {.members = {pipe}}});
+  RecordBimCoordinationRun(check, {.sources = {{"site", revision, std::string(64, 'b')}},
+      .first = {wall}, .second = {pipe}, .hits = {{{wall, pipe}, .001}}, .checkedPairs = 1});
+  auto& row = check.findings.at(0);
+  ReviewBimCoordinationFinding(row, BimCoordinationDisposition::InReview, "Check sleeve clearance");
+  row.topicGuid = "4fa7020b-9aac-4382-93e1-ae8a3766d167";
+  SaveReviewProject(project, document);
+  const auto plan = PreviewReviewHandoff(project, true);
+  ASSERT_TRUE(plan.ready);
+  ASSERT_EQ(plan.projectVersion, 16u);
+  const auto collected = CollectReviewHandoff(plan, destination);
+  fs::rename(source, root / "unavailable");
+  EXPECT_TRUE(VerifyReviewHandoff(destination).valid);
+  const auto loaded = LoadReviewProject(collected);
+  ASSERT_EQ(loaded.coordinationChecks, document.coordinationChecks);
+  const auto report = Json::parse(ExportBimCoordinationJson(loaded.coordinationChecks.front()));
+  EXPECT_EQ(report.at("check"), Json::parse(std::ifstream(collected)).at("coordinationChecks").at(0));
+  EXPECT_EQ(report.at("counts").at("new"), 1);
+  EXPECT_TRUE(report.at("complete").get<bool>());
 }
 
 TEST_F(ReviewHandoff, CancellationBeforeDuringAndAfterPayloadCopyLeavesNoDestination) {

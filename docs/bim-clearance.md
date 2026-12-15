@@ -39,7 +39,14 @@ passes.
 Missing or invalid surface geometry appears in the skipped results. A failed
 pair or a work limit leaves the run incomplete and is reported in the panel.
 Cancelling clears the pending results. Changing the model or its placement
-invalidates earlier results.
+invalidates the live results. To keep the measurement and review decision,
+[save a named check](bim-coordination.md) before running it.
+
+![A 75 mm gap recorded on a second pass of a saved 100 mm clearance check](images/coordination/service-gap.png)
+
+In the example, the cyan segment connects the closest surface points.
+The gap is 25 mm short of the requirement. The orange outline marks the
+selected element. The review remains open for a decision.
 
 ## Verification
 

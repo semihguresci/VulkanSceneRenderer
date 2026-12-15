@@ -12,6 +12,7 @@
 #include "Container/renderer/core/AssetStreamingDiagnostics.h"
 #include "Container/utility/BimConstructionSchedule.h"
 #include "Container/utility/BimTakeoff.h"
+#include "Container/utility/BimCoordination.h"
 
 #include <chrono>
 
@@ -103,6 +104,7 @@ struct CaptureCameraMotion;
 namespace container::ui {
 struct BimFloorPlanOverlayState;
 struct BimHardClashRunRequest;
+struct BimCoordinationCommand;
 struct RenderSetupRequest;
 struct GltfAnimationControls;
 struct CameraMotionRequest;
@@ -1002,6 +1004,11 @@ private:
   std::shared_ptr<DatasetCaptureSession> datasetCapture_;
   std::optional<geometry::gltf::AnimatedCameraState> photoRegistrationCamera_;
   BimClashAnalysis bimClash_;
+  using CoordinationChecks = std::vector<util::BimCoordinationCheck>;
+  std::shared_ptr<const CoordinationChecks> coordinationChecks_ = std::make_shared<CoordinationChecks>();
+  std::optional<util::BimCoordinationRun> pendingCoordination_;
+  std::string coordinationRunId_;
+  bool coordinationDirty_{};
   struct BimSunHoursState {
     BimSunHoursAnalysis analysis;
     std::shared_ptr<const BimSunHoursResult> overlayResult;
@@ -1475,11 +1482,18 @@ private:
   [[nodiscard]] size_t sceneObjectCapacity(uint32_t imageIndex) const;
   [[nodiscard]] size_t maxSceneObjectCapacity() const;
   void applyBimSemanticColorMode();
-  void startBimClash(const container::ui::BimHardClashRunRequest&);
+  void startBimClash(const container::ui::BimHardClashRunRequest&,
+                     std::optional<double> toleranceMeters = std::nullopt);
   void pollBimClash(bool wait = false);
   void cancelBimClash();
   void publishBimClashUi();
   void processBimClashUi();
+  void restoreBimCoordination(const CoordinationChecks&);
+  void publishBimCoordination(std::string focusId = {});
+  void executeBimCoordination(const ui::BimCoordinationCommand&);
+  void finishBimCoordination();
+  void collectFederatedCoordinationInputs(std::vector<util::BimCoordinationSource>&,
+                                          std::vector<std::string>& keys) const;
   void initializeBimTwinReplay();
   void refreshBimTwinBinding();
   void updateBimTwinFollow();
@@ -1547,7 +1561,9 @@ private:
   [[nodiscard]] std::optional<glm::dvec3> bimTwinAssetPosition(std::string_view entity) const;
   [[nodiscard]] nlohmann::json bimTwinCaptureTelemetry() const;
   void selectBimClash(size_t row);
-  void saveBimClashViewpoint(size_t row, const std::filesystem::path& path);
+  void saveBimClashViewpoint(size_t row, const std::filesystem::path& path,
+                             util::BimCoordinationCheck* check = nullptr,
+                             util::BimCoordinationFinding* finding = nullptr);
   void applyCaptureBimClash(const container::temporal::CaptureBimClash&);
   [[nodiscard]] bool bimClashMatchesScene() const;
   void drawBimClearanceReview(const ui::GuiPanelBounds& viewport, const glm::mat4& viewProjection) const;

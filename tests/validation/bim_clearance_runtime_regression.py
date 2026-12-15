@@ -71,11 +71,11 @@ def write_sequence(path, viewpoint, layers):
     ], 'sampleFrames': [3], 'telemetryFrames': list(CHECKS)})
 
 
-def write_layer_view(path, model, source_hash):
+def write_layer_view(path, model, source_hash, metres_per_unit=0.5):
     # Selecting a row in the editor also enables its clash layer. Exercise the
     # same visible view through the capture sequence's viewpoint input.
     path.write_text(f'''<VisualizationInfo>
-  <ContainerSnapshot MetresPerRendererUnit="0.5">
+  <ContainerSnapshot MetresPerRendererUnit="{metres_per_unit}">
     <Camera PositionX="3" PositionY="4" PositionZ="9" RotationX="-16.62" RotationY="95.71"/>
     <Projection VerticalFieldOfView="40" AspectRatio="1.4705882352941178"/>
     <BimModelSource Sha256="{source_hash}" ByteSize="{model.stat().st_size}"/>

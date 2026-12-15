@@ -3,6 +3,7 @@
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/Platform.h"
+#include "BimCoordinationJson.h"
 #include "BimTakeoffJson.h"
 #include "BoundedJson.h"
 #include "NeuralCaptureSiteLayerJson.h"
@@ -39,6 +40,7 @@ constexpr uint32_t kCaptureExclusionRegionsVersion = 10;
 constexpr uint32_t kCaptureViewVersion = 11;
 constexpr uint32_t kTerrainMapSelectionVersion = 12;
 constexpr uint32_t kTakeoffVersion = 13;
+constexpr uint32_t kCoordinationVersion = 14;
 constexpr size_t kMaxLegacyWorkspaceBytes = 2 * 1024 * 1024;
 constexpr size_t kMaxNeuralWorkspaceBytes = 16 * 1024 * 1024;
 constexpr size_t kMaxNeuralMetadataBytes = 8 * 1024 * 1024;
@@ -499,6 +501,7 @@ void ValidateIfcFederationWorkspace(const IfcFederationWorkspace& workspace) {
   if (!SafeText(workspace.key, kMaxKeyBytes)) Invalid("invalid workspace key");
   if (workspace.sources.size() > kMaxIfcFederationSources) Invalid("too many IFC sources");
   if (workspace.takeoff) takeoff_json::validate(*workspace.takeoff);
+  ValidateBimCoordinationChecks(workspace.coordinationChecks);
 
   std::unordered_set<std::string_view> sourceKeys;
   for (const auto& source : workspace.sources) {
@@ -581,17 +584,18 @@ IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
         !version.is_number_unsigned())
       Invalid("unsupported format or version");
     const auto edition = version.get<uint64_t>();
-    if (edition < kFederationVersion || edition > kTakeoffVersion)
+    if (edition < kFederationVersion || edition > kCoordinationVersion)
       Invalid("unsupported format or version");
-    const bool hasTakeoff = edition >= kTakeoffVersion;
-    if (!hasTakeoff && byteSize > kMaxNeuralWorkspaceBytes)
+    const bool hasCoordination = edition >= kCoordinationVersion;
+    const bool hasTakeoff = edition == kTakeoffVersion || (hasCoordination && root.contains("takeoff"));
+    if (edition < kTakeoffVersion && byteSize > kMaxNeuralWorkspaceBytes)
       Invalid("the workspace file exceeds the 16 MiB limit");
     if (edition < kNeuralCaptureVersion && byteSize > kMaxLegacyWorkspaceBytes)
       Invalid("the workspace file exceeds the 2 MiB limit");
     const bool hasSiteReferences = edition >= kSiteVersion;
     const bool hasCaptureView = edition == kCaptureViewVersion ||
         (edition >= kTerrainMapSelectionVersion && root.contains("captureView"));
-    Fields(root, 5 + hasSiteReferences + hasCaptureView + hasTakeoff);
+    Fields(root, 5 + hasSiteReferences + hasCaptureView + hasTakeoff + hasCoordination);
     const auto& sources = root.at("sources");
     if (!sources.is_array() || sources.size() > kMaxIfcFederationSources)
       Invalid("invalid source list or too many IFC sources");
@@ -603,12 +607,13 @@ IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
     if (!selection.is_null()) workspace.selection = ReadSelection(selection);
     if (hasSiteReferences && !root.at("site").is_null())
       workspace.site = ReadSite(root.at("site"), file.parent_path(), edition);
-    if (edition >= kSectionVersion && !hasTakeoff && !workspace.site)
+    if (edition >= kSectionVersion && edition < kTakeoffVersion && !workspace.site)
       Invalid("the workspace version requires a site frame");
     if (edition == kTerrainMapSelectionVersion && byteSize > kMaxLegacyWorkspaceBytes &&
         std::ranges::none_of(workspace.site->layers, [](const auto& layer) { return layer.neuralCapture.has_value(); }))
       Invalid("the workspace file exceeds the 2 MiB limit");
     if (hasTakeoff) workspace.takeoff = takeoff_json::read(root.at("takeoff"));
+    if (hasCoordination) workspace.coordinationChecks = coordination_json::read(root.at("coordinationChecks"));
     if (hasCaptureView) {
       const auto& view = root.at("captureView");
       Fields(view, 2);
@@ -626,7 +631,9 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
   const auto file = WorkspaceFile(path);
   ValidateIfcFederationWorkspace(workspace);
   GuardSaveDestination(file, workspace);
-  const bool includeSiteReferences = workspace.takeoff || workspace.site || std::ranges::any_of(workspace.sources, [](const auto& source) {
+  const bool includeCoordination = !workspace.coordinationChecks.empty();
+  const bool includeSiteReferences = includeCoordination || workspace.takeoff || workspace.site ||
+      std::ranges::any_of(workspace.sources, [](const auto& source) {
     return !source.horizontalReference.empty() || !source.verticalReference.empty() || source.mapMetresPerUnit.has_value();
   });
   const bool includeTerrain = workspace.site && std::ranges::any_of(workspace.site->layers,
@@ -655,7 +662,8 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
       [](const auto& layer) {
         return layer.neuralCapture && layer.neuralCapture->representation == NeuralCaptureRepresentation::GaussianTiles;
       });
-  const auto version = workspace.takeoff ? kTakeoffVersion : includeTerrainMapSelection ? kTerrainMapSelectionVersion :
+  const auto version = includeCoordination ? kCoordinationVersion : workspace.takeoff ? kTakeoffVersion :
+      includeTerrainMapSelection ? kTerrainMapSelectionVersion :
       workspace.captureView ? kCaptureViewVersion :
       includeExclusionRegions ? kCaptureExclusionRegionsVersion : includeGaussianTiles ? kGaussianTilesVersion :
       includeRadiancePlacement ? kRadianceFieldPlacementVersion :
@@ -671,8 +679,9 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
   if (const auto& view = workspace.captureView)
     root["captureView"] = {{"layerKey", view->layerKey}, {"cameraId", view->cameraId}};
   if (workspace.takeoff) root["takeoff"] = takeoff_json::write(*workspace.takeoff);
-  const auto bytes = root.dump(includeNeuralCapture || workspace.takeoff ? -1 : 2) + '\n';
-  if (workspace.takeoff) {
+  if (includeCoordination) root["coordinationChecks"] = coordination_json::write(workspace.coordinationChecks);
+  const auto bytes = root.dump(includeNeuralCapture || version >= kTakeoffVersion ? -1 : 2) + '\n';
+  if (version >= kTakeoffVersion) {
     if (!trustedMetadata() && bytes.size() > kDefaultReviewProjectBytes)
       Invalid(std::string("the workspace exceeds the default 32 MiB size limit") + metadataHint);
   } else {

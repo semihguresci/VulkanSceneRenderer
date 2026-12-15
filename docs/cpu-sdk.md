@@ -56,7 +56,7 @@ target_link_libraries(app PRIVATE
 | Component | Public headers under `Container/` | Additional requirements |
 | --- | --- | --- |
 | `Foundation` | `ContainerCore.h`, `utility/ContentFingerprint.h`, `utility/ModelImportCancellation.h` | None |
-| `ReviewProject` | `utility/ReviewProject.h`, `utility/ReviewObjectSession.h`, `utility/ReviewHandoff.h`, `utility/BimConstructionSchedule.h`, `utility/BimTakeoff.h`, `utility/InspectionCharacteristics.h` | Foundation and nlohmann_json 3.12.0 |
+| `ReviewProject` | `utility/ReviewProject.h`, `utility/ReviewObjectSession.h`, `utility/ReviewHandoff.h`, `utility/BimConstructionSchedule.h`, `utility/BimTakeoff.h`, `utility/BimCoordination.h`, `utility/BimCoordinationReport.h`, `utility/InspectionCharacteristics.h` | Foundation and nlohmann_json 3.12.0 |
 | `Clock` | `robotics/SimClock.h` | None |
 | `Drive` | `robotics/DifferentialDrive.h` | GLM 1.0.3 with `glm::glm-header-only` |
 
@@ -134,6 +134,25 @@ before using `total`. Store the returned `record` in `ReviewProject::takeoff`.
 Use `BimTakeoffStale` with freshly verified input revisions before reusing a
 result. `ExportBimTakeoffCsv` and `ExportBimTakeoffJson` return strings.
 `SaveBimTakeoff` writes a new file and refuses to replace an existing one.
+
+For named clash and clearance checks, include `<Container/utility/BimCoordination.h>`.
+Use `CreateBimCoordinationCheck` on `ReviewProject::coordinationChecks`. Each
+run needs the available source keys, content fingerprints and placement
+revision digests. Call `ResolveBimCoordinationGroups` with one record per
+product, including products outside the requested categories. The SDK
+matches occurrences and compares findings. The caller supplies detector
+results, including skipped products, failed pairs and interruption flags.
+Use metres for clearance and tolerance, cubic metres for overlap volume
+and renderer coordinates for the witness points.
+
+Call `RecordBimCoordinationRun` for each attempt, including incomplete ones.
+Check `BimCoordinationRunComplete` before relying on coverage. Use
+`ReviewBimCoordinationFinding` to append a disposition and note against
+current evidence. Save the project to preserve this history. A project with
+named checks uses version 16. Include `<Container/utility/BimCoordinationReport.h>`
+to export the recorded comparison with `ExportBimCoordinationJson` or write
+a new JSON file with `SaveBimCoordinationReport`. Exporting a saved check
+does not rerun detection or verify the current scene.
 
 ### Clock
 

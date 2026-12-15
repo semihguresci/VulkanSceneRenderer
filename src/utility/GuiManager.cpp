@@ -4297,7 +4297,7 @@ void GuiManager::drawBimHardClashPanel(const BimInspectionState &inspection) {
                        !usable(bimHardClashSecondGroup_) ||
                        (bimHardClashClearanceMode_ && !validClearance));
   const float runRowWidth = ImGui::GetContentRegionAvail().x;
-  if (ImGui::Button(bimHardClashClearanceMode_ ? "Run clearance check" : "Run clash check")) {
+  const auto currentRequest = [&] {
     const auto snapshot = [&](const BimHardClashGroupChoice &choice)
         -> BimHardClashGroup {
       if (const auto *type = std::get_if<std::string>(&choice)) {
@@ -4313,12 +4313,23 @@ void GuiManager::drawBimHardClashPanel(const BimInspectionState &inspection) {
       }
       return {std::move(refs)};
     };
-    bimHardClashRunRequest_ = BimHardClashRunRequest{
+    return BimHardClashRunRequest{
         snapshot(bimHardClashFirstGroup_), snapshot(bimHardClashSecondGroup_),
         bimHardClashClearanceMode_ ? std::optional{clearanceMeters} : std::nullopt};
+  };
+  if (ImGui::Button(bimHardClashClearanceMode_ ? "Run clearance check" : "Run clash check"))
+    bimHardClashRunRequest_ = currentRequest();
+  ImGui::SetNextItemWidth(-1);
+  ImGui::InputTextWithHint("##newCoordinationName", "Name for a repeatable check", &coordinationNewName_);
+  ImGui::BeginDisabled(coordinationNewName_.empty());
+  if (ImGui::Button("Save named check")) {
+    coordinationCommand_ = BimCoordinationCommand{.action = BimCoordinationCommand::Action::Create,
+        .expected = coordinationChecks_, .name = coordinationNewName_, .groups = currentRequest()};
   }
   ImGui::EndDisabled();
   ImGui::EndDisabled();
+  ImGui::EndDisabled();
+  if (ImGui::Button("Coordination checks")) openBimCoordination();
   if (running) {
     const auto &style = ImGui::GetStyle();
     if (ImGui::GetItemRectSize().x + style.ItemSpacing.x + ImGui::CalcTextSize("Cancel").x +
@@ -10255,6 +10266,7 @@ GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay
     ImGui::DockBuilderDockWindow("Exploded assembly", tools);
     ImGui::DockBuilderDockWindow("Assembly parts", tools);
     ImGui::DockBuilderDockWindow("IFC quantity takeoff", tools);
+    ImGui::DockBuilderDockWindow("Coordination checks", tools);
     ImGui::DockBuilderDockWindow(kCameraPlacementWindow, tools);
     ImGui::DockBuilderDockWindow(kDatasetRecipeWindow, tools);
     ImGui::DockBuilderDockWindow(kCaptureJobsWindow, tools);
@@ -10915,6 +10927,7 @@ void GuiManager::drawSceneControls(
       if (ImGui::MenuItem("Assembly parts"))
         openAssemblyParts();
       if (ImGui::MenuItem("IFC quantity takeoff", nullptr, bimTakeoffVisible_)) openBimTakeoff();
+      if (ImGui::MenuItem("Coordination checks", nullptr, coordinationVisible_)) openBimCoordination();
       if (ImGui::MenuItem(kCameraPlacementWindow, nullptr, cameraPlacementVisible_)) {
         cameraPlacementVisible_ = !cameraPlacementVisible_;
         cameraPlacementFocus_ = cameraPlacementVisible_;
@@ -11058,6 +11071,7 @@ void GuiManager::drawSceneControls(
   drawExplodedAssembly(workArea);
   drawAssemblyParts(workArea);
   drawBimTakeoff();
+  drawBimCoordination();
   drawIfcSources(workArea);
   drawIfcSiteMap(workArea);
   drawSurveyRegistration(workArea);

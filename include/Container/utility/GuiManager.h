@@ -60,6 +60,7 @@
 #include "Container/renderer/temporal/UpscaleMode.h"
 #include "Container/utility/BimConstructionSchedule.h"
 #include "Container/utility/BimTakeoffUi.h"
+#include "Container/utility/BimCoordination.h"
 #include "Container/utility/BimElementSearchCache.h"
 #include "Container/utility/BimRelationshipBrowserCache.h"
 #include "Container/utility/CameraPlacementUi.h"
@@ -1210,6 +1211,17 @@ struct BimHardClashRunRequest {
   std::optional<double> minimumClearanceMeters;
 };
 
+using CoordinationChecks = std::vector<util::BimCoordinationCheck>;
+struct BimCoordinationCommand {
+  enum class Action { Create, Rename, Duplicate, Delete, Run, Frame, Review, Topic, Report };
+  Action action{};
+  std::shared_ptr<const CoordinationChecks> expected;
+  std::string id, name, note, path;
+  std::optional<BimHardClashRunRequest> groups;
+  size_t finding{};
+  util::BimCoordinationDisposition disposition{};
+};
+
 struct BimHardClashResultRow {
   uint32_t firstObjectIndex{}, secondObjectIndex{};
   std::string firstId, secondId;
@@ -2202,6 +2214,11 @@ public:
     return std::exchange(bimHardClashSaveViewpointRequest_, std::nullopt);
   }
   void setBimHardClashState(BimHardClashUiState state);
+  void setBimCoordinationState(std::shared_ptr<const CoordinationChecks> checks,
+                               std::string liveId, bool dirty, std::string focusId = {});
+  [[nodiscard]] std::optional<BimCoordinationCommand> consumeBimCoordinationCommand() {
+    return std::exchange(coordinationCommand_, std::nullopt);
+  }
   void drawBimClearanceOverlay(const GuiPanelBounds &clipBounds, const glm::mat4 &viewProjection,
                                const glm::vec3 &first, const glm::vec3 &second,
                                double clearanceMeters, const char *relation) const;
@@ -2657,6 +2674,8 @@ private:
   void drawDdgiControls();
   void drawDdgiRoomPlanControls();
   void drawBimHardClashPanel(const BimInspectionState &inspection);
+  void drawBimCoordination();
+  void openBimCoordination();
   void clearStandaloneBcfIssuePins();
   [[nodiscard]] int sampleModelIndexForPath(const std::string &path) const;
 
@@ -3015,6 +3034,13 @@ private:
   bool bimHardClashClearanceMode_{};
   double bimHardClashMinimumClearanceMm_{50.0};
   BimHardClashUiState bimHardClashState_{};
+  std::shared_ptr<const CoordinationChecks> coordinationChecks_;
+  std::optional<BimCoordinationCommand> coordinationCommand_;
+  bool coordinationVisible_{}, coordinationFocus_{}, coordinationDirty_{};
+  std::string coordinationId_, coordinationLiveId_, coordinationName_, coordinationNewName_;
+  std::string coordinationNote_, coordinationReportPath_, coordinationTopicPath_;
+  std::optional<size_t> coordinationSelection_;
+  int coordinationLifecycleFilter_{}, coordinationReviewFilter_{}, coordinationDisposition_{};
   std::optional<size_t> bimHardClashSelectedRow_{};
   std::optional<BimHardClashRunRequest> bimHardClashRunRequest_{};
   bool bimHardClashCancelRequest_{};

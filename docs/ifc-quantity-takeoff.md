@@ -61,8 +61,10 @@ Resolve that source before exporting a report.
 ## Save and reopen
 
 Save a standalone review with **File → Save Project As** (`.vsrproject`
-v15). For several sources use **View → IFC Sources → Federation workspace →
-Save workspace** (`.vsrfederation` v13). Each document stores one
+v15 or later). For several sources use **View → IFC Sources → Federation workspace →
+Save workspace** (`.vsrfederation` v13 or later). Adding
+[named coordination checks](bim-coordination.md) alongside the takeoff
+selects project v16 or workspace v14. Each document stores one takeoff
 [definition, input revisions and occurrence history](review-project-format.md#ifc-quantity-takeoff).
 Keep the IFC files with the document so the editor can rebuild the table.
 

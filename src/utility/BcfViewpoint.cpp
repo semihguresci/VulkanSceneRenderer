@@ -1,5 +1,5 @@
 #include "Container/utility/BcfViewpoint.h"
-#include "Container/utility/BcfArchiveFiles.h"
+#include "BcfArchiveInternal.h"
 
 #include "Container/renderer/bim/BimCoordinationOverlay.h"
 #include "Container/renderer/bim/BimManager.h"
@@ -2543,7 +2543,8 @@ namespace {
 bool publishBcfZip(
     std::unique_ptr<mz_zip_archive, decltype(&mz_zip_writer_end)>& writer,
     const std::filesystem::path& path,
-    container::util::AtomicFilePublication publication, std::string* error) {
+    container::util::AtomicFilePublication publication, std::string* error,
+    const container::util::ContentFingerprint* expected = nullptr) {
   void* buffer = nullptr;
   size_t size = 0;
   if (!mz_zip_writer_finalize_heap_archive(writer.get(), &buffer, &size)) {
@@ -2559,9 +2560,11 @@ bool publishBcfZip(
     if (path.has_parent_path()) {
       std::filesystem::create_directories(path.parent_path());
     }
-    container::util::writeFileAtomically(
-        path, std::string_view(static_cast<const char*>(contents.get()), size),
-        publication);
+    container::util::streamFileAtomically(path, [&](const auto& append) {
+      append(std::string_view(static_cast<const char*>(contents.get()), size));
+      if (expected && container::util::FingerprintFileContent(path) != *expected)
+        throw std::runtime_error("BCF archive changed during update. Reload before retrying.");
+    }, publication);
   } catch (const std::runtime_error& failure) {
     archiveError(error, std::string("Cannot publish BCF archive. ") +
                             failure.what());
@@ -2796,13 +2799,20 @@ std::optional<std::vector<BcfArchiveFile>> LoadBcfArchiveEntries(
 bool SaveMergedBcfArchive(std::span<const BcfArchiveFile> files,
                           const std::filesystem::path& path,
                           std::string* error) {
+  return detail::PublishArchiveEntries(files, path, nullptr, error);
+}
+
+bool detail::PublishArchiveEntries(std::span<const BcfArchiveFile> files,
+                                   const std::filesystem::path& path,
+                                   const util::ContentFingerprint* expected,
+                                   std::string* error) {
   if (error) error->clear();
   if (path.empty() || !path.has_filename()) {
     archiveError(error, "Choose a filename for the merged BCF archive.");
     return false;
   }
   std::error_code fileError;
-  if (std::filesystem::exists(path, fileError)) {
+  if (!expected && std::filesystem::exists(path, fileError)) {
     archiveError(error, "Choose a new filename for the merged BCF archive.");
     return false;
   }
@@ -2848,8 +2858,33 @@ bool SaveMergedBcfArchive(std::span<const BcfArchiveFile> files,
     archiveError(error, "The merged archive needs bcf.version and BCF topic markup.");
     return false;
   }
-  return publishBcfZip(
-      writer, path, container::util::AtomicFilePublication::CreateNew, error);
+  return publishBcfZip(writer, path, expected ? util::AtomicFilePublication::ReplaceExisting
+                                             : util::AtomicFilePublication::CreateNew,
+                       error, expected);
+}
+
+std::string detail::StableUuid(std::string_view identity) {
+  return bcfUuid({}, identity);
+}
+
+std::optional<BcfVisualizationInfo> detail::ReadViewpoint(
+    std::string_view xml, std::string_view sidecar) {
+  return importViewpointFiles(xml, sidecar);
+}
+
+std::vector<BcfArchiveFile> detail::TopicWithViewpoint(
+    const BcfMarkup& markup, const ViewpointSnapshotState& snapshot) {
+  const auto& view = markup.viewpoints.at(0);
+  const auto standard = exportStandardMarkup(markup);
+  const auto files = exportViewpointFiles(snapshot, view, standard.viewpointGuids.at(0));
+  if (files.visualization.empty())
+    throw std::runtime_error("The current camera or clipping cannot be represented in BCF.");
+  const auto folder = archiveTopicFolderName(markup.topic.guid);
+  return {{"bcf.version", std::string(kVersionXml)},
+          {archiveJoin(folder, "markup.bcf"), standard.xml},
+          {archiveJoin(folder, kTopicSidecarName), exportTopicSidecar(standard.xml, markup)},
+          {archiveJoin(folder, view.viewpointFile), files.visualization},
+          {archiveJoin(folder, view.viewpointFile + std::string(kViewpointSidecarSuffix)), files.sidecar}};
 }
 
 bool SaveBcfArchive(const BcfTopicFolder& topic,

@@ -124,7 +124,8 @@ class ValidatorTests(unittest.TestCase):
                 if pointer is not None:
                     self.assertTrue(location == pointer or location.startswith(pointer + "/"), diagnostic)
         for row in report["checks"]:
-            if not row["pointer"].endswith("/attachment") and not row["pointer"].startswith("/takeoff/revisions/"):
+            if not row["pointer"].endswith("/attachment") and not row["pointer"].startswith(
+                    ("/takeoff/revisions/", "/coordinationChecks/")):
                 self.assertTrue(row["path"], row)
         checks = {row["pointer"]: row["status"] for row in report["checks"]}
         self.assertEqual(len(checks), len(report["checks"]))
@@ -159,7 +160,7 @@ class ValidatorTests(unittest.TestCase):
         self.file.write_text(duplicate, encoding="utf-8")
         self.check(2, phase="structure")
         self.check(2, phase="structure", trusted_env=True)
-        self.project["version"] = 16
+        self.project["version"] = 17
         self.save()
         self.check(2, phase="structure", pointer="/version")
 
@@ -195,6 +196,40 @@ class ValidatorTests(unittest.TestCase):
         del self.project["takeoff"]
         self.save()
         self.check(2, phase="structure")
+
+    def test_coordination_retains_recorded_inputs_across_relinks(self):
+        add_camera_and_attachment(self.project, self.file.parent)
+        east, west = self.project["sources"][1:]
+        first = {"sourceKey": "east", "sourceId": "#40", "guid": GUID}
+        second = dict(first, sourceKey="west")
+        definition = {"algorithm": "hardClash", "minimumClearanceMeters": None, "toleranceMeters": 0,
+                      "first": {"category": "", "members": [first], "sourceKeys": []},
+                      "second": {"category": "Wall", "members": [], "sourceKeys": ["west"]}}
+        inputs = [{"sourceKey": s["key"], "fingerprint": s["fingerprint"], "placementRevision": "b" * 64}
+                  for s in (east, west)]
+        run = {"revision": 1, "definition": definition, "sources": inputs, "first": [first], "second": [second],
+               "hits": [], "skipped": [], "failedPairs": [{"first": first, "second": second}],
+               "diagnostics": ["Unsupported geometry"], "checkedPairs": 1, "cancelled": False,
+               "limited": False, "failed": False}
+        check = {"id": "test", "name": "East and west walls", "definition": definition,
+                 "latest": run, "lastComplete": None, "findings": []}
+        self.project.update(version=16, coordinationChecks=[check])
+        self.save()
+        pointer = "/coordinationChecks/0/latest/sources/0"
+        self.assertEqual(self.check(0, inspect=True)[pointer], "identical")
+        east["fingerprint"], east["path"] = west["fingerprint"], west["path"]
+        self.save()
+        self.assertEqual(self.check(1, inspect=True)[pointer], "changed")
+        self.project["selection"] = None
+        del self.project["sources"][1]
+        self.save()
+        self.assertEqual(self.check(1, inspect=True)[pointer], "unresolved")
+        inputs[0]["placementRevision"] = "invalid"
+        self.save()
+        self.check(2, phase="semantic", pointer="/coordinationChecks")
+        self.project["coordinationChecks"] = []
+        self.save()
+        self.check(2, phase="structure", pointer="/coordinationChecks")
 
     def test_oversized_manifest_requires_explicit_trust(self):
         manifest = json.dumps(self.project).encode("utf-8")

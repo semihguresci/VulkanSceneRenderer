@@ -7,6 +7,11 @@ analysis. Hard clashes and clearance share a slot. Sun hours and IDS each have
 their own. A request number increases within that slot for every accepted
 start. The number and its captured source revision travel with the completion.
 
+[Named coordination checks](bim-coordination.md) keep a separate comparison
+history. Invalidating a viewport result removes the live marker. If this
+interrupts a named run, earlier findings without a verified comparison are
+marked **Not rechecked**.
+
 ## Publication rules
 
 The owner thread prepares the inputs, starts the worker and polls for completion.

@@ -249,13 +249,17 @@ struct CaptureBimBoxClip {
   glm::vec3 max{};
 };
 struct CaptureBimClash {
-  enum class Action { Start, Cancel, Wait, Select, Export };
+  enum class Action { Start, Cancel, Wait, Select, Export, Create, Run, Frame, Review, Topic, Report,
+                      Rename, Duplicate, Delete };
   Action action{};
   std::string categoryA, categoryB, path;
   std::vector<std::string> guidsA, guidsB;
   size_t result{};
   bool wait{};
   std::optional<double> minimumClearanceMeters;
+  std::string check, name, note;
+  util::BimCoordinationDisposition disposition{};
+  bool cancel{};
 };
 struct CaptureBimSunHours {
   enum class Action { Start, Cancel, Wait, Select, Export, Overlay };
@@ -1487,13 +1491,20 @@ private:
   static CaptureBimClash bimClash(const nlohmann::json& value) {
     using Action = CaptureBimClash::Action;
     nodeFields(value, {"action", "categoryA", "categoryB", "guidsA", "guidsB", "wait", "result", "path",
-                       "minimumClearanceMeters"}, "bimClash");
+                       "minimumClearanceMeters", "check", "name", "disposition", "note", "cancel"}, "bimClash");
     CaptureBimClash request;
     const auto action = value.at("action").get<std::string>();
-    if (action == "start") {
-      nodeFields(value, {"action", "categoryA", "categoryB", "guidsA", "guidsB", "wait", "minimumClearanceMeters"},
-                 "bimClash start");
-      request.action = Action::Start;
+    if (action == "start" || action == "create") {
+      if (action == "create") {
+        nodeFields(value, {"action", "categoryA", "categoryB", "guidsA", "guidsB", "name", "minimumClearanceMeters"},
+                   "bimClash create");
+        request.action = Action::Create;
+        request.name = value.at("name").get<std::string>();
+      } else {
+        nodeFields(value, {"action", "categoryA", "categoryB", "guidsA", "guidsB", "wait", "minimumClearanceMeters"},
+                   "bimClash start");
+        request.action = Action::Start;
+      }
       const auto group = [&](const char* categoryKey, const char* guidsKey, std::string& category,
                              std::vector<std::string>& guids) {
         if (value.contains(categoryKey) == value.contains(guidsKey))
@@ -1514,6 +1525,52 @@ private:
         if (!threshold->is_number() || !std::isfinite(threshold->get<double>()) || threshold->get<double>() <= 0.0)
           throw std::invalid_argument("Capture BIM clearance requires a positive finite minimumClearanceMeters");
         request.minimumClearanceMeters = threshold->get<double>();
+      }
+    } else if (value.contains("check")) {
+      request.check = value.at("check").get<std::string>();
+      if (request.check.empty()) throw std::invalid_argument("Provide a saved check name or ID.");
+      if (action == "run") {
+        nodeFields(value, {"action", "check", "wait", "cancel"}, "bimClash run");
+        request.action = Action::Run;
+        request.wait = value.value("wait", false);
+        request.cancel = value.value("cancel", false);
+      } else if (action == "report") {
+        nodeFields(value, {"action", "check", "path"}, "bimClash report");
+        request.action = Action::Report;
+      } else if (action == "rename" || action == "duplicate") {
+        nodeFields(value, {"action", "check", "name"}, "bimClash name");
+        request.action = action == "rename" ? Action::Rename : Action::Duplicate;
+        request.name = value.at("name").get<std::string>();
+      } else if (action == "delete") {
+        nodeFields(value, {"action", "check"}, "bimClash delete");
+        request.action = Action::Delete;
+      } else {
+        if (action == "review") {
+          nodeFields(value, {"action", "check", "result", "note", "disposition"}, "bimClash review");
+          request.action = Action::Review;
+          request.note = value.value("note", std::string{});
+          const auto disposition = value.at("disposition").get<std::string>();
+          using D = util::BimCoordinationDisposition;
+          if (disposition == "open") request.disposition = D::Open;
+          else if (disposition == "inReview") request.disposition = D::InReview;
+          else if (disposition == "accepted") request.disposition = D::Accepted;
+          else if (disposition == "rejected") request.disposition = D::Rejected;
+          else throw std::invalid_argument("Invalid coordination disposition.");
+        } else if (action == "topic") {
+          nodeFields(value, {"action", "check", "result", "path"}, "bimClash topic");
+          request.action = Action::Topic;
+        } else if (action == "frame") {
+          nodeFields(value, {"action", "check", "result"}, "bimClash frame");
+          request.action = Action::Frame;
+        } else throw std::invalid_argument("Unknown saved check action.");
+        const auto& index = value.at("result");
+        if (!index.is_number_integer() || (!index.is_number_unsigned() && index.get<int64_t>() < 0))
+          throw std::invalid_argument("Invalid coordination finding index.");
+        request.result = index.get<size_t>();
+      }
+      if (request.action == Action::Report || request.action == Action::Topic) {
+        request.path = value.at("path").get<std::string>();
+        if (request.path.empty()) throw std::invalid_argument("Provide a coordination export path.");
       }
     } else if (action == "select") {
       nodeFields(value, {"action", "result"}, "bimClash select");

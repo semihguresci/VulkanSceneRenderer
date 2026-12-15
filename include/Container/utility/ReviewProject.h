@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Container/utility/BimConstructionSchedule.h"
+#include "Container/utility/BimCoordination.h"
 #include "Container/utility/BimTakeoff.h"
 #include "Container/utility/ContentFingerprint.h"
 #include "Container/utility/InspectionCharacteristics.h"
@@ -331,6 +332,7 @@ struct ReviewProject {
   std::optional<ReviewCameraLayout> cameraLayout;
   std::vector<ReviewInspectionEvidence> inspectionEvidence;
   std::optional<BimTakeoffRecord> takeoff;
+  std::vector<BimCoordinationCheck> coordinationChecks;
 };
 
 enum class ReviewProjectSourceStatus { Identical, Missing, Changed, Unreadable };

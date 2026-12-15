@@ -4,6 +4,7 @@
 #include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/ReviewScenePlacement.h"
+#include "BimCoordinationJson.h"
 #include "BimTakeoffJson.h"
 #include "BoundedJson.h"
 #include "ReviewProjectLocalInspection.h"
@@ -46,6 +47,7 @@ constexpr uint32_t kCameraProjectsVersion = 12;
 constexpr uint32_t kInspectionEvidenceVersion = 13;
 constexpr uint32_t kArchiveEndVersion = 14;
 constexpr uint32_t kTakeoffVersion = 15;
+constexpr uint32_t kCoordinationVersion = 16;
 constexpr size_t kMaxProjectBytes = kDefaultReviewProjectBytes;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxSources = 1024;
@@ -1572,6 +1574,8 @@ void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes 
   if (project.constructionSchedule) ValidateConstructionSchedule(*project.constructionSchedule, sourceKinds);
   location.at("/takeoff");
   if (project.takeoff) takeoff_json::validate(*project.takeoff);
+  location.at("/coordinationChecks");
+  ValidateBimCoordinationChecks(project.coordinationChecks);
   if (!project.selection) return;
   location.at("/selection");
   const auto &selection = *project.selection;
@@ -1620,9 +1624,9 @@ ContentFingerprint FingerprintBytes(std::string_view bytes) {
 }
 
 Json ReadDocument(const fs::path &path, ContentFingerprint *fingerprint, ProjectLocation location) {
-  // JSON events cannot outnumber bytes. Preserve the existing byte, callback
-  // depth, decoded key length and per-object field limits.
-  const auto limits = bounded_json::forLaunch({kMaxProjectBytes, 10, kMaxProjectBytes, 64, 17});
+  // A v16 document can contain all 18 root fields. Its deepest path is a
+  // reviewed finding's evidence, including the pair and source fingerprints.
+  const auto limits = bounded_json::forLaunch({kMaxProjectBytes, 11, kMaxProjectBytes, 64, 18});
   try {
     const auto bytes = bounded_json::readFile(path, limits);
     location.start(ReviewProjectValidationStage::Structure);
@@ -1659,6 +1663,7 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
   if (!project.inspectionEvidence.empty()) version = kInspectionEvidenceVersion;
   if (project.cameraLayout && HasHeldArchiveEnd(*project.cameraLayout)) version = kArchiveEndVersion;
   if (project.takeoff) version = kTakeoffVersion;
+  if (!project.coordinationChecks.empty()) version = kCoordinationVersion;
   if (encodedVersion) *encodedVersion = version;
   Json root{{"format", kFormat}, {"version", version}, {"sources", std::move(sources)},
                   {"viewpointXml", project.viewpointXml}, {"viewpointStateXml", project.viewpointStateXml},
@@ -1689,6 +1694,8 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
     root["inspectionEvidence"] = WriteInspectionEvidence(project.inspectionEvidence);
   if (project.takeoff)
     root["takeoff"] = takeoff_json::write(*project.takeoff);
+  if (!project.coordinationChecks.empty())
+    root["coordinationChecks"] = coordination_json::write(project.coordinationChecks);
   auto bytes = root.dump(indent) + '\n';
   if (bytes.size() > kMaxProjectBytes && !trustedMetadata())
     Invalid(std::string("the file exceeds the default 32 MiB size limit") + metadataHint);
@@ -1812,8 +1819,8 @@ ReviewProject ReadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     location.at("/version");
     const auto version = ReadUnsigned<uint32_t>(root.at("version"));
     if (location.report) location.report->projectVersion = version;
-    if (version < 1 || version > kTakeoffVersion)
-      Invalid("unsupported project version, expected 1 through " + std::to_string(kTakeoffVersion));
+    if (version < 1 || version > kCoordinationVersion)
+      Invalid("unsupported project version, expected 1 through " + std::to_string(kCoordinationVersion));
     location.at("/format");
     if (root.at("format").get_ref<const std::string &>() != kFormat)
       Invalid("expected the VulkanSceneRendererReviewProject format marker");
@@ -1824,10 +1831,12 @@ ReviewProject ReadReviewProject(const fs::path &path, ContentFingerprint *fileFi
         (version > kInspectionEvidenceVersion && root.contains("inspectionEvidence"));
     const bool hasSchedule = version == kConstructionScheduleVersion ||
         (version >= kSceneObjectsVersion && root.contains("constructionSchedule"));
-    const bool hasTakeoff = version >= kTakeoffVersion;
+    const bool hasCoordination = version >= kCoordinationVersion;
+    const bool hasTakeoff = version == kTakeoffVersion || (hasCoordination && root.contains("takeoff"));
     Fields(root, 7 + (version >= 2) + (version >= kInspectionVersion) +
            (version >= kExplosionVersion) + (version >= kAssemblyPartsVersion) +
-           hasSchedule + hasSceneObjects + hasCameraLayout + hasInspectionEvidence + hasTakeoff, "manifest");
+           hasSchedule + hasSceneObjects + hasCameraLayout + hasInspectionEvidence + hasTakeoff +
+           hasCoordination, "manifest");
     ReviewProject project;
     location.at("/viewpointXml");
     project.viewpointXml = root.at("viewpointXml").get<std::string>();
@@ -1908,6 +1917,9 @@ ReviewProject ReadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     location.at("/takeoff");
     if (hasTakeoff)
       project.takeoff = takeoff_json::read(root.at("takeoff"));
+    location.at("/coordinationChecks");
+    if (hasCoordination)
+      project.coordinationChecks = coordination_json::read(root.at("coordinationChecks"));
     location.start(ReviewProjectValidationStage::Semantic);
     ValidateProject(project, version == 2, location);
     if (fileFingerprint) *fileFingerprint = std::move(observed);

@@ -2058,6 +2058,13 @@ if(WIN32 AND Python3_Interpreter_FOUND)
     set_tests_properties(bim_takeoff_gpu_regression PROPERTIES
         LABELS "editor;bim;project;requires-vulkan;requires-display"
         TIMEOUT 420 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+    add_test(NAME bim_coordination_gpu_regression
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/tests/validation/bim_coordination_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>" --output "${TEST_RESULTS_DIR}/bim-coordination")
+    set_tests_properties(bim_coordination_gpu_regression PROPERTIES
+        LABELS "editor;bim;project;requires-vulkan;requires-display"
+        TIMEOUT 420 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
     add_test(NAME review_handoff_gpu_regression
         COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_SOURCE_DIR}/tests/validation/review_handoff_runtime_regression.py"
@@ -2886,6 +2893,10 @@ target_compile_definitions(texture_upload_gpu_tests PRIVATE
 
 add_custom_test(bcf_viewpoint_tests
     ${TEST_UI_DIR}/bcf_viewpoint_tests.cpp  ""  ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_renderer
+)
+add_custom_test(bcf_coordination_tests
+    ${TEST_UI_DIR}/bcf_coordination_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_renderer
 )
 

@@ -5,6 +5,8 @@
 #include "Container/renderer/scene/CameraController.h"
 #include "Container/renderer/temporal/TemporalCapture.h"
 #include "Container/utility/BcfViewpoint.h"
+#include "Container/utility/BcfCoordination.h"
+#include "Container/geometry/IfcFederation.h"
 #include "Container/utility/Platform.h"
 
 #include <nlohmann/json.hpp>
@@ -176,7 +178,10 @@ bool RendererFrontend::bimClashMatchesScene() const {
   return bimClash_.matches(bimAnalysisRevision(subs_.bimManager.get()));
 }
 
-void RendererFrontend::startBimClash(const container::ui::BimHardClashRunRequest& request) {
+void RendererFrontend::startBimClash(const container::ui::BimHardClashRunRequest& request,
+                                     std::optional<double> toleranceMeters) {
+  pollBimClash();
+  if (!bimClash_.busy()) coordinationRunId_.clear();
   const auto revision = bimAnalysisRevision(subs_.bimManager.get());
   if (!revision) {
     pollBimClash();
@@ -195,7 +200,7 @@ void RendererFrontend::startBimClash(const container::ui::BimHardClashRunRequest
             throw std::runtime_error("Clearance requires a BIM source with verified length units.");
           check.clearanceMetresPerWorldUnit = *scale;
           thresholdWorld = *threshold / *scale;
-          toleranceWorld = std::min(1e-6, *threshold * 1e-3) / *scale;
+          toleranceWorld = toleranceMeters.value_or(std::min(1e-6, *threshold * 1e-3)) / *scale;
           if (!std::isfinite(*thresholdWorld) || *thresholdWorld <= 0.0)
             throw std::runtime_error("The clearance is outside the range supported at this BIM scale.");
         }
@@ -214,9 +219,12 @@ void RendererFrontend::cancelBimClash() {
 
 void RendererFrontend::pollBimClash(bool wait) {
   bimClash_.poll(bimAnalysisRevision(subs_.bimManager.get()), wait);
+  if (pendingCoordination_ && !bimClash_.busy()) finishBimCoordination();
+  if (!pendingCoordination_ && !bimClashMatchesScene()) coordinationRunId_.clear();
 }
 
 void RendererFrontend::publishBimClashUi() {
+  publishBimCoordination();
   if (!subs_.guiManager || !bimClash_.consumeChange()) return;
   container::ui::BimHardClashUiState state;
   state.running = bimClash_.busy();
@@ -252,6 +260,7 @@ void RendererFrontend::processBimClashUi() {
   auto& gui = *subs_.guiManager;
   try {
     if (gui.consumeBimHardClashCancelRequest()) cancelBimClash();
+    if (const auto command = gui.consumeBimCoordinationCommand()) executeBimCoordination(*command);
     if (const auto request = gui.consumeBimHardClashRunRequest()) startBimClash(*request);
     if (const auto row = gui.consumeBimHardClashSelectRequest()) selectBimClash(*row);
     if (const auto request = gui.consumeBimHardClashSaveViewpointRequest()) {
@@ -304,7 +313,9 @@ void RendererFrontend::drawBimClearanceReview(const ui::GuiPanelBounds& viewport
   }
 }
 
-void RendererFrontend::saveBimClashViewpoint(size_t row, const std::filesystem::path& path) {
+void RendererFrontend::saveBimClashViewpoint(size_t row, const std::filesystem::path& path,
+                                             util::BimCoordinationCheck* check,
+                                             util::BimCoordinationFinding* finding) {
   if (!bimClashMatchesScene() || bimClash_.selected != row || path.empty())
     throw std::runtime_error("Select a clash and provide a BCF viewpoint path");
   const auto& hit = bimClash_.result()->hits[row];
@@ -316,6 +327,7 @@ void RendererFrontend::saveBimClashViewpoint(size_t row, const std::filesystem::
   snapshot.selectedBimGuid = first.guid;
   snapshot.selectedBimSourceId = first.sourceId;
   snapshot.selectedBimType = first.type;
+  snapshot.additionalBimSelections.clear();
   snapshot.additionalBimSelections.push_back({std::string(second.guid), std::string(second.sourceId)});
   container::ui::bcf::BcfViewpointMarkup markup;
   if (hit.clearance) {
@@ -330,13 +342,55 @@ void RendererFrontend::saveBimClashViewpoint(size_t row, const std::filesystem::
   markup.pins.push_back({.guid = container::ui::bcf::StablePinGuid(first.guid, first.sourceId, snapshot.label),
                          .label = snapshot.label, .hasLocation = true, .location = glm::vec3(hit.position),
                          .ifcGuid = std::string(first.guid), .sourceId = std::string(first.sourceId)});
+  if (check && finding) {
+    if (snapshot.presentation) snapshot.presentation->layers.clashLayerVisible = true;
+    if (ifcFederationWorkspaceKey().empty()) {
+      const auto& source = check->latest->sources.at(0).sourceKey;
+      snapshot.selectedBimSourceId = geometry::ifc::QualifyIfcFederationSourceId(source, first.sourceId);
+      snapshot.additionalBimSelections.front().sourceId =
+          geometry::ifc::QualifyIfcFederationSourceId(source, second.sourceId);
+      markup.pins.front().sourceId = snapshot.selectedBimSourceId;
+    }
+    snapshot.label = check->name + " / " + snapshot.label;
+    const auto comment = std::format("{} · run {} · {} · {}\n{}",
+        check->name, check->latest->revision, util::BimCoordinationLifecycleName(finding->lifecycle),
+        util::BimCoordinationDispositionName(finding->disposition()),
+        finding->reviews.empty() ? std::string{} : finding->reviews.back().note);
+    finding->topicGuid = ui::bcf::SaveCoordinationTopic(path, check->id, finding->topicGuid,
+                                                       snapshot, markup, comment);
+    return;
+  }
   if (!container::ui::bcf::SaveVisualizationInfo(snapshot, markup, path))
     throw std::runtime_error("Could not write the BCF clash viewpoint");
 }
 
 void RendererFrontend::applyCaptureBimClash(const container::temporal::CaptureBimClash& request) {
   using Action = container::temporal::CaptureBimClash::Action;
+  using Command = ui::BimCoordinationCommand;
+  const auto saved = [&](Command::Action action) {
+    auto it = std::ranges::find(*coordinationChecks_, request.check, &util::BimCoordinationCheck::id);
+    if (it == coordinationChecks_->end()) {
+      if (std::ranges::count(*coordinationChecks_, request.check, &util::BimCoordinationCheck::name) != 1)
+        throw std::invalid_argument("Provide a unique saved check name or ID.");
+      it = std::ranges::find(*coordinationChecks_, request.check, &util::BimCoordinationCheck::name);
+    }
+    executeBimCoordination({.action = action, .id = it->id, .name = request.name, .note = request.note,
+                            .path = request.path, .finding = request.result, .disposition = request.disposition});
+  };
   switch (request.action) {
+  case Action::Run:
+    saved(Command::Action::Run);
+    if (request.cancel && pendingCoordination_) cancelBimClash();
+    if (request.wait) pollBimClash(true);
+    break;
+  case Action::Rename: saved(Command::Action::Rename); break;
+  case Action::Duplicate: saved(Command::Action::Duplicate); break;
+  case Action::Delete: saved(Command::Action::Delete); break;
+  case Action::Review: saved(Command::Action::Review); break;
+  case Action::Frame: saved(Command::Action::Frame); break;
+  case Action::Topic: saved(Command::Action::Topic); break;
+  case Action::Report: saved(Command::Action::Report); break;
+  case Action::Create:
   case Action::Start: {
     const auto group = [](const std::string& category, const std::vector<std::string>& guids)
         -> container::ui::BimHardClashGroup {
@@ -346,8 +400,11 @@ void RendererFrontend::applyCaptureBimClash(const container::temporal::CaptureBi
       for (const auto& guid : guids) members.push_back({.guid = guid});
       return {std::move(members)};
     };
-    startBimClash({group(request.categoryA, request.guidsA), group(request.categoryB, request.guidsB),
-                   request.minimumClearanceMeters});
+    ui::BimHardClashRunRequest groups{group(request.categoryA, request.guidsA),
+                                     group(request.categoryB, request.guidsB), request.minimumClearanceMeters};
+    if (request.action == Action::Create)
+      executeBimCoordination({.action = Command::Action::Create, .name = request.name, .groups = std::move(groups)});
+    else startBimClash(groups);
     if (request.wait) pollBimClash(true);
     break;
   }
@@ -365,6 +422,16 @@ void RendererFrontend::applyCaptureBimClash(const container::temporal::CaptureBi
 }
 
 void RendererFrontend::appendBimClashTelemetry(nlohmann::json& json) const {
+  if (!coordinationChecks_->empty()) {
+    auto& history = json["coordinationChecks"] = nlohmann::json::array();
+    for (const auto& check : *coordinationChecks_) {
+      history.push_back({{"id", check.id}, {"name", check.name}, {"findings", check.findings.size()},
+          {"revision", check.latest ? check.latest->revision : 0},
+          {"complete", check.latest && util::BimCoordinationRunComplete(*check.latest)},
+          {"live", coordinationRunId_ == check.id && !pendingCoordination_ && bimClashMatchesScene() &&
+                   static_cast<bool>(bimClash_.result())}, {"dirty", coordinationDirty_}});
+    }
+  }
   if (!bimClash_.source() && bimClash_.message().empty() && (!subs_.bimManager || !subs_.bimManager->hasScene())) return;
   auto& state = json["bimClash"];
   state = {{"checkedPairs", 0}, {"failedPairs", 0}, {"skippedElements", 0},

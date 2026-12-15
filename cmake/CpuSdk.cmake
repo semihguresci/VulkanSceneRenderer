@@ -19,7 +19,8 @@ container_install_cpu_component(VulkanSceneRenderer_fingerprint Foundation
     ContainerCore.h utility/ContentFingerprint.h utility/ModelImportCancellation.h)
 container_install_cpu_component(VulkanSceneRenderer_review_project ReviewProject
     utility/ReviewProject.h utility/ReviewObjectSession.h utility/InspectionCharacteristics.h
-    utility/BimConstructionSchedule.h utility/BimTakeoff.h utility/ReviewHandoff.h)
+    utility/BimConstructionSchedule.h utility/BimTakeoff.h utility/ReviewHandoff.h
+    utility/BimCoordination.h utility/BimCoordinationReport.h)
 container_install_cpu_component(VulkanSceneRenderer_robotics_clock Clock robotics/SimClock.h)
 # Preserve the build's GLM flags while resolving the headers from the consumer's prefix.
 set_target_properties(Dep_Math PROPERTIES EXPORT_NAME _DriveMath)

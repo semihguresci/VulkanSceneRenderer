@@ -38,7 +38,7 @@ before opening a review project.
 
 ## Versions and compatibility
 
-`LoadReviewProject` accepts integer **versions 1 through 15**. The project
+`LoadReviewProject` accepts integer **versions 1 through 16**. The project
 version is independent of the engine, package, capture API and recording
 formats. The reader rejects unknown versions, duplicate keys, unexpected
 fields and unsupported field combinations. Opening a document leaves its
@@ -79,7 +79,8 @@ scene. Use the workflow above to generate one.
 | 12 | Adds `cameraLayout`, recording assets and video nodes. Requires a layout or recorded media in v12. |
 | 13 | Requires a nonempty `inspectionEvidence` table in v13. Optional from v14. |
 | 14 | Requires a camera layout with at least one archive tile holding its last frame in v14. Optional from v15. |
-| 15 | Requires one [IFC quantity takeoff](#ifc-quantity-takeoff) in `takeoff`. |
+| 15 | Requires the `takeoff` object for one [IFC quantity takeoff](#ifc-quantity-takeoff). Optional from v16. |
+| 16 | Requires a nonempty `coordinationChecks` array of [named coordination checks](#named-coordination-checks). |
 
 The required arrays introduced in v2, v6, v7 and v8 remain required at all
 higher versions, even when empty. On explicit save, `EncodeReviewProject`
@@ -114,7 +115,8 @@ Keep an original copy when working with an older reader.
    file and then its dependencies, reporting the first problem path. The
    [local checks](../src/utility/ReviewProjectLocalInspection.cpp) also cover
    authored assets, attachment targets and revisions, and the availability of
-   linked annotations. BCF links carry paths only. Matching files and revision
+   linked annotations. `annotationPaths` identifies external BCF files. A
+   coordination finding can also record a topic GUID. Matching files and revision
    references still require the editor to import the model, resolve a unique
    occurrence and verify geometry.
 
@@ -163,7 +165,7 @@ a future version produces the following result with exit 2.
 {
   "schema": "container.review-project-validation",
   "version": 1,
-  "projectVersion": 16,
+  "projectVersion": 17,
   "manifestValid": false,
   "inspected": false,
   "checks": [],
@@ -171,7 +173,7 @@ a future version produces the following result with exit 2.
     {
       "phase": "structure",
       "pointer": "/version",
-      "message": "Review project: unsupported project version, expected 1 through 15"
+      "message": "Review project: unsupported project version, expected 1 through 16"
     }
   ]
 }
@@ -184,8 +186,8 @@ a JSON Pointer to a field or enclosing record. The empty pointer denotes
 the root, including syntax errors. Messages are intended for people.
 
 With `--inspect-local`, `checks` has one result per source, authored asset,
-attachment, annotation path, inspection evidence row and recorded takeoff input
-revision. Each includes its pointer, status, message
+attachment, annotation path, inspection evidence row, recorded takeoff input
+and source in each coordination check's latest run. Each includes its pointer, status, message
 and the affected file path when known. A source or asset reports the first
 failed file in its recorded dependency list after checking its own bytes.
 `identical` means the saved revision matches. `available` means a readable
@@ -212,7 +214,7 @@ and the separate limits on referenced camera archives.
 
 | Data | Limit |
 | --- | --- |
-| JSON | Parser event depth at most 10, 17 keys per object, 64 bytes per key |
+| JSON | Parser event depth at most 11, 18 keys per object, 64 bytes per key |
 | Paths and files | 32,768 bytes per path, 1,024 sources, 1,024 authored assets, 65,536 dependencies across both, 4,096 annotation paths |
 | Measurements | 16,384 measurements, 65,536 anchors in total, 4,096 planar vertices or circle samples and 16,384 mesh faces per measurement |
 | Inspections | 16,384 checks, at most one camera evidence row per saved measurement |
@@ -271,7 +273,7 @@ these records requires matching geometry and revision.
 
 ## IFC quantity takeoff
 
-The v15 `takeoff` object records the calculation inputs. The editor can
+The `takeoff` object, introduced in v15, records the calculation inputs. The editor can
 rebuild the table from matching source files. Keep the CSV or JSON export
 for an independent snapshot of values and totals. A
 [federation workspace](ifc-import.md#review-several-ifc-disciplines-together)
@@ -297,6 +299,44 @@ validator checks the record and can compare recorded revisions with local
 inputs. Verifying the quantities and resolving occurrences requires loading
 the IFC in the editor. Removing the takeoff restores the lowest project
 version that supports the remaining content.
+
+## Named coordination checks
+
+Saving one or more [named coordination checks](bim-coordination.md) selects
+project v16 or IFC federation workspace v14. Both formats use the same
+`coordinationChecks` array. Deleting the last check restores the lowest
+version that supports the remaining content.
+
+| Field | Contents |
+| --- | --- |
+| `id`, `name` | Stable check identity and editable display name. Duplicating a check assigns a new ID and starts an empty history. |
+| `definition` | The `first` and `second` groups, `algorithm` (`hardClash` or `minimumClearance`), `minimumClearanceMeters` (null for hard clashes) and `toleranceMeters`. Each group stores a category and source keys or explicit occurrence members. |
+| `latest` | Most recent attempt, including cancellations and failures. Null until the first run. |
+| `lastComplete` | Previous complete run when the latest attempt is incomplete and a baseline exists. Otherwise null. |
+| `findings` | Per-pair evidence, comparison state, review history and any linked BCF topic GUID. |
+
+Each run records its revision, definition, source fingerprints, placement
+revision digests, resolved members and detector output. `checkedPairs`
+counts narrow-phase calls. Bounds can also rule out a clash. Inspect
+`skipped`, `failedPairs`, `diagnostics` and the `cancelled`, `limited` and
+`failed` flags before interpreting coverage. The validator can compare the
+latest input fingerprints with local files. Rechecking placement and
+geometry requires rerunning the check.
+
+Within a check, resolve each pair by its two source keys and GlobalIds in
+either order. STEP IDs can change across revisions. Findings retain
+`before` and `current` evidence where available, including the measured
+volume in cubic metres, clearance in metres and renderer-space witnesses.
+The `lifecycle` value is `new`, `persistent`, `resolved` or `notRechecked`.
+Only a covered pair can resolve. A review records its `disposition`, `note`
+and the evidence the reviewer saw. Check `needsReview` before relying on
+a prior decision. A nonempty `topicGuid` identifies a BCF topic. Keep the
+corresponding BCF archive with the review to retain its contents.
+
+The JSON report uses `format` equal to `VulkanSceneRendererCoordinationReport`
+and `version` 1. Its `check` object matches the saved record. `complete`
+describes coverage of the latest attempt. `counts` groups findings by
+lifecycle and separately counts those requiring review.
 
 ## Measurements and inspections
 

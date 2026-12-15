@@ -1,6 +1,7 @@
 #include "Container/utility/IfcFederationWorkspace.h"
 
 #include "Container/utility/AtomicFile.h"
+#include "Container/utility/BimCoordinationReport.h"
 #include "Container/utility/GaussianTileManifest.h"
 #include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/NeuralCaptureSiteLayer.h"
@@ -119,6 +120,89 @@ TEST_F(IfcFederationWorkspaceTests, RelocatesRelativeFilesWithDurableIdentityAnd
       (placement[0] * rawSourcePoint[0] + placement[4] * rawSourcePoint[1] +
        placement[8] * rawSourcePoint[2]);
   EXPECT_DOUBLE_EQ(easting, 500003.000031);
+}
+
+TEST_F(IfcFederationWorkspaceTests, ReopensTwoSourceCoordinationAndComparesOnlyCoveredPairs) {
+  auto document = workspace();
+  const BimCoordinationOccurrence wall{"architecture", "#42", std::string(kGuid)};
+  BimCoordinationOccurrence pipe{"services", "#42", std::string(kGuid)};
+  const BimCoordinationOccurrence fixed{"services", "#43", "fixed"}, unsupported{"services", "#44", "unsupported"},
+      added{"services", "#45", "added"};
+  auto &original = CreateBimCoordinationCheck(document.coordinationChecks, "Walls versus services",
+      {.first = {.members = {wall}}, .second = {.category = "Pipe", .sourceKeys = {"services"}}});
+  BimCoordinationRun run{.sources = {{"architecture", document.sources[0].fingerprint, std::string(64, 'a')},
+                                    {"services", document.sources[1].fingerprint, std::string(64, 'b')}},
+      .first = {wall}, .second = {pipe, fixed, unsupported},
+      .hits = {{{wall, pipe}, .001}, {{wall, fixed}, .002}, {{wall, unsupported}, .003}},
+      .checkedPairs = 3};
+  RecordBimCoordinationRun(original, run);
+  ASSERT_EQ(original.findings.size(), 3u);
+  for (auto& row : original.findings) {
+    if (row.pair().second == pipe) {
+      ReviewBimCoordinationFinding(row, BimCoordinationDisposition::Accepted, "Check sleeve on site");
+      row.topicGuid = "4fa7020b-9aac-4382-93e1-ae8a3766d167";
+    }
+  }
+  SaveIfcFederationWorkspace(manifest_, document);
+  EXPECT_NE(ReadText(manifest_).find("\"version\":14"), std::string::npos);
+  auto reopened = LoadIfcFederationWorkspace(manifest_);
+  ASSERT_EQ(reopened, document);
+  writeFileAtomically(services_, kRevisedServices);
+  reopened.sources[1].fingerprint = FingerprintFileContent(services_);
+  run.sources[1].fingerprint = reopened.sources[1].fingerprint;
+  run.sources[1].placementRevision = std::string(64, 'c');
+  pipe.sourceId = "#103";
+  run.second = {added, unsupported, fixed, pipe};
+  run.hits = {{{added, wall}, .004}, {{pipe, wall}, .005}};
+  run.skipped = {unsupported};
+  run.diagnostics = {"Unsupported mesh for #44"};
+  auto& next = reopened.coordinationChecks.front();
+  RecordBimCoordinationRun(next, run);
+  ASSERT_EQ(next.findings.size(), 4u);
+  const auto* persistent = FindBimCoordinationFinding(next, {pipe, wall});
+  ASSERT_NE(persistent, nullptr);
+  ASSERT_TRUE(persistent->before && persistent->current);
+  EXPECT_EQ(persistent->lifecycle, BimCoordinationLifecycle::Persistent);
+  EXPECT_EQ(persistent->before->hit.pair.second.sourceId, "#42");
+  EXPECT_EQ(persistent->current->hit.pair.second.sourceId, "#103");
+  EXPECT_TRUE(persistent->needsReview);
+  EXPECT_EQ(persistent->disposition(), BimCoordinationDisposition::Accepted);
+  EXPECT_EQ(persistent->topicGuid, "4fa7020b-9aac-4382-93e1-ae8a3766d167");
+  EXPECT_EQ(next.lastComplete, original.latest);
+  const auto report = ExportBimCoordinationJson(next);
+  for (auto token : {"\"complete\": false", "\"new\": 1", "\"persistent\": 1", "\"resolved\": 1",
+                     "\"notRechecked\": 1", "\"checkedPairs\": 3", "Unsupported mesh for #44", "Check sleeve on site"})
+    EXPECT_NE(report.find(token), std::string::npos) << token;
+  SaveIfcFederationWorkspace(manifest_, reopened);
+  auto partial = LoadIfcFederationWorkspace(manifest_);
+  ASSERT_EQ(partial, reopened);
+  EXPECT_EQ(ExportBimCoordinationJson(partial.coordinationChecks.front()), report);
+
+  partial.selection.reset();
+  partial.sources.pop_back();
+  auto& check = partial.coordinationChecks.front();
+  BimCoordinationRun missing{.sources = {run.sources.front()}};
+  ResolveBimCoordinationGroups(check.definition, std::array{BimCoordinationProduct{wall, "Wall"}}, missing);
+  ASSERT_FALSE(missing.diagnostics.empty());
+  RecordBimCoordinationRun(check, missing);
+  SaveIfcFederationWorkspace(manifest_, partial);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), partial);
+  for (const auto& attempt : {BimCoordinationRun{.cancelled = true}, BimCoordinationRun{.limited = true}}) {
+    RecordBimCoordinationRun(check, attempt);
+    SaveIfcFederationWorkspace(manifest_, partial);
+    const auto interrupted = LoadIfcFederationWorkspace(manifest_);
+    ASSERT_EQ(interrupted, partial);
+    const auto& saved = interrupted.coordinationChecks.front();
+    ASSERT_EQ(saved.lastComplete, original.latest);
+    EXPECT_NE(ExportBimCoordinationJson(saved).find("\"notRechecked\": 4"), std::string::npos);
+    const auto* finding = FindBimCoordinationFinding(saved, {wall, pipe});
+    ASSERT_NE(finding, nullptr);
+    EXPECT_EQ(finding->reviews, persistent->reviews);
+    EXPECT_EQ(finding->topicGuid, persistent->topicGuid);
+  }
+  partial.coordinationChecks.clear();
+  SaveIfcFederationWorkspace(manifest_, partial);
+  EXPECT_NE(ReadText(manifest_).find("\"version\": 1"), std::string::npos);
 }
 
 TEST_F(IfcFederationWorkspaceTests, TakeoffKeepsSameGuidProductsAndUnresolvedEvidenceAcrossRelinks) {
@@ -766,6 +850,15 @@ TEST_F(IfcFederationWorkspaceTests, ReopensTerrainCropWithIndependentElevationUn
   SaveIfcFederationWorkspace(manifest_, captured);
   EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
   captured.site->mapSelection->terrainLayerKey = "ground";
+  SaveIfcFederationWorkspace(manifest_, captured);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+  CreateBimCoordinationCheck(captured.coordinationChecks, "Structure versus services",
+      {.first = {.category = "Structure", .sourceKeys = {"architecture"}},
+       .second = {.category = "Pipe", .sourceKeys = {"services"}}});
+  SaveIfcFederationWorkspace(manifest_, captured);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+  captured.takeoff.reset();
+  captured.site->mapSelection->terrainLayerKey.clear();
   SaveIfcFederationWorkspace(manifest_, captured);
   EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
 }
