@@ -38,6 +38,53 @@ capture. The [two camera positions](images/readme/grades/tekla-capture.json)
 produce the full view at frame 40 and the detail at frame 80. For a view
 with plan lines, see the [docked editor](current-editor-controls.md#find-a-tool).
 
+## Read a floor plan in Rame Tower
+
+Open `Rame_Tower.ifc` at **1×**. In **Scene Controls → BIM → Spatial Browser**,
+choose **Plan** beside **Piano Primo**. Set the viewport camera to
+**Orthographic** and **Top**. To see the linework through the slabs, turn
+off **Floor plan depth test**. For this comparison the horizontal cut is
+at 5.4 m, 1.3 m above the storey.
+
+| Piano Primo before the import fixes | Same view with the fixes |
+| --- | --- |
+| ![Earlier first floor with interior partitions but missing stairs and side geometry](images/rame-tower/before.png) | ![First floor with stair flights, landings and recovered vault outlines](images/rame-tower/first-floor.png) |
+
+Look for the stair treads in the lower right. The IFC assigns five flights
+and four landings to this floor through their parent stairs. The importer
+follows unambiguous assembly relationships and keeps direct assignments.
+Both plans use the same camera, storey and teal 2.8 px lines in Deferred
+raster with 4× MSAA. The overlay derives outlines from imported geometry.
+
+| Exterior | Vertical section with plans |
+| --- | --- |
+| ![Rame Tower with arched entrance, balconies and roof parapet](images/rame-tower/exterior.png) | ![Cut through three vaults with teal lines at the floor levels](images/rame-tower/section.png) |
+
+For the section, clear the storey filter and set **Floor plan elevation**
+to **Source elevation**. The plans follow the IFC storey placements at
+0, 4.1, 8.3, 12.55 and 13.7 m. A survey surface assigned to Piano Primo
+extends below ground, so using the lowest vertex would place that plan
+more than four metres too low. The renderer falls back to mesh heights
+when it lacks a unique horizontal placement. The two perspective views
+use path tracing at 512 samples per pixel with the curve layer hidden.
+
+The native viewer now draws **1,113 of 1,113 represented products**, up
+from 1,025. The report still says **Partial**. Twenty-seven products include
+surfaces that could not be verified as closed solids. The viewer keeps
+readable faces and omits five self-crossing faces on three `Degrado` survey
+objects. Those recovered surfaces cannot cut openings or act as Boolean
+solids. The separate strict loader skips 25 products and flags two others.
+
+To repeat the model checks, set `CONTAINER_RAME_TOWER_IFC` to the IFC file
+and run the `ifc_tessellated_loader_tests` and `bim_relationship_graph_tests`
+CTest targets. The checks cover unique mesh owners, stair membership and
+the height of every vertex referenced by the five plan views.
+
+The screenshots are new renderer views of the unmodified IFC by Josefina
+Garcia-Leon, Patrizia Murrieri and Manuel Torres Picazo,
+[HBIM models in IFC and OBJ format](https://zenodo.org/records/10937432),
+licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
 ## Review several IFC disciplines together
 
 Open **View → IFC Sources**. Add the architectural or survey reference file
@@ -546,7 +593,7 @@ checks are free of validation and synchronization errors.
 | `IFCTRIANGULATEDFACESET` | Triangles, indexed colors and optional `PnIndex` remapping. Invalid coordinate/index rows reject the face set atomically. |
 | `IFCPOLYGONALFACESET` | Planar convex/concave faces, indexed polygonal faces with voids, indexed colors, optional `PnIndex`. Authored outer-face winding is retained. |
 | `IFCFACEBASEDSURFACEMODEL` | Planar `IFCFACE`/polyloop bounds in connected face sets, including open sets. Direct and mapped surfaces preserve holes, bound orientation and authored colors. Opening subtraction uses the solid representations alongside these surface meshes. The importer skips invalid faces with a source diagnostic and retains valid neighboring faces. |
-| `IFCFACETEDBREP` | Connected closed shells with planar `IFCFACE`/polyloop bounds, inner loops, bound orientation and per-face surface colors. Closed topology and outward shell orientation are checked before buffer mutation. |
+| `IFCFACETEDBREP` | Connected closed shells with planar `IFCFACE`/polyloop bounds, inner loops, bound orientation and per-face surface colors. The viewer can retain readable faces of an invalid shell as a flagged surface. |
 | `IFCFACETEDBREPWITHVOIDS` | Faceted outer shells with inward-facing cavity shells. Cavities must be strictly enclosed, disjoint and unnested. Repeated shells/faces, open shells and incorrect winding reject atomically. |
 | `IFCADVANCEDBREP`, `IFCADVANCEDBREPWITHVOIDS` | Planar and curved `IFCADVANCEDFACE` geometry on planes, cylinders, spheres, tori, explicit-knot polynomial/rational spline surfaces and supported extrusion/revolution surfaces. Shared `IFCEDGECURVE`/`IFCORIENTEDEDGE` topology, face holes, periodic bands with independent seams, seam curves and cavity validation are retained. Authored spline trims can use either periodic axis and primitive doubly periodic bands. Spherical pole vertex loops, pole-crossing edge loops and closed spherical faces with a single ordinary edge bound mesh through regular local charts. Edge vertices trim their native 3D curves. The importer checks SameSense, boundary orientation, surface membership and opposite edge reuse. |
 | `IFCEXTRUDEDAREASOLID` | Arbitrary supported closed 2D curves with voids, sharp/rounded/hollow rectangles, circles/hollow circles, ellipses, trapezia, capped straight and circular-arc centerlines, disjoint area composites and L/U/I/asymmetric I/C/T/Z sections. Caps and side walls face outward, including negative extrusion directions. |
@@ -574,6 +621,21 @@ Manifold validates topology. This does not repair arbitrary self-intersecting
 input solids. IFC vertices are still stored as floats; intersection faces that
 collapse to zero area at that precision have no drawable surface and are removed.
 Unsupported or nonfinite geometry is rejected before buffer mutation.
+
+A valid `Box` representation alongside a drawable `Body` supplies reference
+bounds. It creates no mesh or warning. The importer still reports a lone
+box, invalid dimensions or an unsupported body. It evaluates Boolean
+dependencies iteratively so a long chain of clipping planes can finish
+without exhausting the call stack. Cycles still fail.
+
+For plain faceted shells, the importer can join nearly coincident edges
+and split a long edge to match the opposite edge chain. Movement is
+limited to the tightest declared precision and at most 0.1 mm. The joined
+mesh must pass winding, closure, connectivity and volume checks. If it
+fails, the default `SurfaceRecovery::Strict` loader rejects the solid.
+The viewer and IFC federation use `SurfaceRecovery::Display` to retain
+readable surfaces with diagnostics. This fallback excludes advanced
+B-reps and shells with voids. It never supplies a solid Boolean operand.
 
 B-rep validation retains source face colors and authored shell winding. Shared
 advanced edges use a single cached sample sequence (at most 4,097 points per
@@ -809,9 +871,13 @@ offsets, and unsupported curve types produce a profile diagnostic.
 
 An AREA composite may contain 2–64 distinct nonrecursive region definitions
 and up to 16,384 boundary vertices. Each member retains its placement and
-voids. An island can sit inside another member's void. Touching, crossing or
-overlapping filled areas reject the complete extrusion before it publishes
-triangles. The importer keeps a valid sibling representation on the same
+voids. An island can sit inside another member's void. Two simple members
+may share one complete, oppositely directed edge if cancelling it leaves
+a valid outer boundary. Partial overlaps, isolated contact between members
+and crossings reject the extrusion. Within an individual arbitrary profile,
+isolated vertex contacts require matching cap area and directed boundary
+edges. A narrow retrace must lie on its adjacent edges within the declared
+precision and 0.1 mm. The importer keeps a valid sibling representation on the same
 product and reports the failed sweep and profile IDs.
 [Composite profile](https://standards.buildingsmart.org/IFC/RELEASE/IFC4_3/HTML/lexical/IfcCompositeProfileDef.htm)
 
@@ -830,12 +896,12 @@ between the ends.
 The archived 2014 buildingSMART `basin-faceted-brep.ifc` now reports its invalid
 closed shell (`#851`, B-rep `#852`). An independent inspection finds 120 repeated
 directed boundary edges and three unmatched edges in both the source loops and
-the resulting triangles. The importer retains that source winding and rejects
-the solid; its tessellated counterpart remains drawable. The optional regression
+the resulting triangles. The strict importer retains that source winding
+and rejects the solid. Its tessellated counterpart remains drawable. The optional regression
 fixture uses `CONTAINER_IFC_BREP_SAMPLE_ROOT` with both basin files from
 [the pinned community sample archive](https://github.com/buildingsmart-community/Community-Sample-Test-Files/tree/7ddf57a201f88a0c213d5322b02ed15e94a60a40).
-This stricter check can reject malformed B-reps that previously displayed as
-unvalidated surfaces, with the source product and shell identified in the report.
+The report identifies the source product and shell even when the viewer
+can display individual faces.
 
 Circular profiles and analytic sweep paths bound the sagitta by both 1 mm in
 source physical units and 0.5% of radius, with 16–4096 segments per full circle

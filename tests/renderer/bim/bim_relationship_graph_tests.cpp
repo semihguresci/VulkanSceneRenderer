@@ -2,6 +2,7 @@
 
 #include "Container/geometry/DotBimLoader.h"
 #include "Container/geometry/IfcFederation.h"
+#include "Container/geometry/IfcTessellatedLoader.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimDerivedCache.h"
 #include "Container/utility/ModelImportCancellation.h"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -1144,6 +1146,80 @@ TEST_F(BimPreparationTests, KeepsSourceElevationsSeparateForSameNamedStoreys) {
       glm::vec3{4, 8, 0}, glm::vec3{6, 8, 0}, glm::vec3{12, 8, 0}, glm::vec3{14, 8, 0}});
   EXPECT_TRUE(scene.floorPlanGround.commands("Level 1", "unknown").empty());
   EXPECT_TRUE(scene.floorPlanSourceElevation.commands("Level 1", "unknown").empty());
+}
+
+TEST_F(BimPreparationTests, UsesPlacedIfcStoreyForPartsExtendingBelowTheFloor) {
+  using namespace container::geometry::ifc;
+  using container::renderer::BimManager;
+  // The wall starts at -0.5 m, well below a storey at 1 m + 3.1 m.
+  const auto model = LoadFromStep(R"ifc(
+ISO-10303-21;DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#2=IFCCARTESIANPOINT((0.,0.,1000.));
+#3=IFCAXIS2PLACEMENT3D(#2,$,$);
+#4=IFCLOCALPLACEMENT($,#3);
+#5=IFCCARTESIANPOINT((0.,0.,3100.));
+#6=IFCAXIS2PLACEMENT3D(#5,$,$);
+#7=IFCLOCALPLACEMENT(#4,#6);
+#8=IFCBUILDINGSTOREY('first',$,'First',$,$,#7,$,$,.ELEMENT.,3100.);
+#10=IFCCARTESIANPOINTLIST3D(((0.,0.,-500.),(2000.,0.,-500.),(0.,0.,4200.)));
+#11=IFCTRIANGULATEDFACESET(#10,$,.F.,((1,2,3)),$);
+#12=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#11));
+#13=IFCPRODUCTDEFINITIONSHAPE($,$,(#12));
+#14=IFCWALL('wall',$,'Wall',$,$,$,#13,$);
+#15=IFCRELCONTAINEDINSPATIALSTRUCTURE('contained',$,$,$,(#14),#8);
+ENDSEC;END-ISO-10303-21;
+)ifc", 2.0f);
+  const auto check = [&](auto source, float expected) {
+    const auto scene = BimManager::prepareIfcFederation(std::move(source), fixturePath(), {}, false);
+    for (const auto *plan : {&scene.floorPlanGround, &scene.floorPlanSourceElevation}) {
+      const auto &commands = plan->commands("First");
+      ASSERT_EQ(commands.size(), 1u);
+      ASSERT_GT(commands.front().indexCount, 0u);
+      const auto &draw = commands.front();
+      for (size_t i = draw.firstIndex; i < size_t(draw.firstIndex) + draw.indexCount; ++i) {
+        const auto &position = scene.uploadVertices.at(scene.uploadIndices.at(i)).position;
+        EXPECT_NEAR(position.y, plan == &scene.floorPlanGround ? 0.f : expected, 1.e-4f);
+      }
+    }
+  };
+  check(model, 8.2f);
+  auto placed = model;
+  auto level = std::ranges::find(placed.semanticProducts, "first",
+                                 &container::geometry::dotbim::SemanticProduct::guid);
+  ASSERT_NE(level, placed.semanticProducts.end());
+  level->isComposedOccurrence = true;
+  level->sourceId = "tower/#8";
+  level->transform[3].y += 10.;
+  placed.elements.at(0).storeyId = level->sourceId;
+  check(placed, 18.2f);
+  level->hasPlacement = false;
+  check(placed, -1.f);
+}
+
+TEST_F(BimPreparationTests, RameTowerPlansStayOnTheirAuthoredStoreys) {
+  const char *path = std::getenv("CONTAINER_RAME_TOWER_IFC");
+  if (!path)
+    GTEST_SKIP() << "Set CONTAINER_RAME_TOWER_IFC to the published Rame_Tower.ifc";
+  const auto scene = container::renderer::BimManager::prepareScene(path, 1.0f);
+  EXPECT_EQ(scene.model.importReport.importedProductCount, 1113u);
+  const auto checkLevel = [&](std::string_view name, float elevation) {
+    SCOPED_TRACE(std::string(name));
+    const auto &commands = scene.floorPlanSourceElevation.commands(name);
+    ASSERT_FALSE(commands.empty());
+    for (const auto &draw : commands) {
+      ASSERT_GT(draw.indexCount, 0u);
+      for (size_t i = draw.firstIndex; i < size_t(draw.firstIndex) + draw.indexCount; ++i) {
+        const auto &position = scene.uploadVertices.at(scene.uploadIndices.at(i)).position;
+        ASSERT_NEAR(position.y, elevation, 1.e-4f);
+      }
+    }
+  };
+  checkLevel("Piano Terra", 0.f);
+  checkLevel("Piano Primo", 4.1f);
+  checkLevel("Piano Secondo", 8.3f);
+  checkLevel("Cornice superiore", 12.55f);
+  checkLevel("Copertura", 13.7f);
 }
 
 TEST_F(BimPreparationTests, SelectsStoreysFromFederatedSourcesWithTheSameLabel) {

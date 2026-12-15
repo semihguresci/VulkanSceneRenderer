@@ -86,7 +86,7 @@ Model loadAsset(const Asset& asset) {
       throw std::runtime_error("The authored BIM asset has unexpected external layers.");
     util::ContentFingerprint fingerprint;
     if (extension == ".ifc")
-      model = ifc::LoadFromFile(asset.path, 1.0f, {}, &fingerprint);
+      model = ifc::LoadFromFile(asset.path, 1.0f, {}, &fingerprint, ifc::SurfaceRecovery::Display);
     else if (extension == ".bim")
       model = geometry::dotbim::LoadFromFile(asset.path, 1.0f, {}, &fingerprint);
     else

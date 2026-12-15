@@ -30,9 +30,10 @@ std::string number(double value) {
   return stream.str();
 }
 std::string fixture(const std::string &definitions, std::string item = "#10",
-                    std::string_view representation = "'Body','Brep'") {
+                    std::string_view representation = "'Body','Brep'",
+                    std::string_view context = "$") {
   return "ISO-10303-21; DATA; #1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);" +
-         definitions + "#900001=IFCSHAPEREPRESENTATION($," +
+         definitions + "#900001=IFCSHAPEREPRESENTATION(" + std::string(context) + "," +
          std::string(representation) + ",(" + item +
          ")); #900002=IFCPRODUCTDEFINITIONSHAPE($,$,(#900001));"
          "#900003=IFCBUILDINGELEMENTPROXY('brep-profile',$,'Test',$,$,$,#"
@@ -1714,10 +1715,14 @@ TEST(IfcFaceBasedSurface, DrawableSurfacesStaySeparateFromOpeningSolids) {
   enum class Cutter {
     Solid,
     SolidWithSurface,
+    SolidWithRecoveredBrep,
+    SolidWithRejectedBrep,
     CircularWithInvalidSurface,
     ClosedSurface
   };
   for (const auto cutter : {Cutter::Solid, Cutter::SolidWithSurface,
+                            Cutter::SolidWithRecoveredBrep,
+                            Cutter::SolidWithRejectedBrep,
                             Cutter::CircularWithInvalidSurface,
                             Cutter::ClosedSurface}) {
     SCOPED_TRACE(static_cast<int>(cutter));
@@ -1749,8 +1754,13 @@ TEST(IfcFaceBasedSurface, DrawableSurfacesStaySeparateFromOpeningSolids) {
                                              : "IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.)");
       const auto solid = step.add("IFCEXTRUDEDAREASOLID(" + profile + "," +
                                   axis + "," + direction + ",6.)");
+      std::string items = solid;
+      if (cutter == Cutter::SolidWithRecoveredBrep || cutter == Cutter::SolidWithRejectedBrep) {
+        const auto shell = step.add("IFCCLOSEDSHELL((" + hostFace + "))");
+        items += "," + step.add("IFCFACETEDBREP(" + shell + ")");
+      }
       openingRepresentations.push_back(step.add(
-          "IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(" + solid + "))"));
+          "IFCSHAPEREPRESENTATION($,'Body','SolidModel',(" + items + "))"));
       if (cutter == Cutter::SolidWithSurface || circular) {
         const auto face = surfaceFace(step, {{0, 0, 6}, {2, 0, 6}, {0, 2, 6}});
         std::vector<std::string> faces{face};
@@ -1776,8 +1786,18 @@ TEST(IfcFaceBasedSurface, DrawableSurfacesStaySeparateFromOpeningSolids) {
     ASSERT_NE(hostShapeStart, std::string::npos);
     source.insert(hostShapeStart + hostShape.size(), "," + hostSurface);
 
-    const auto model = LoadFromStep(source);
-    if (cutter == Cutter::ClosedSurface) {
+    const auto model = cutter == Cutter::SolidWithRecoveredBrep
+        ? LoadFromStep(source, 1.f, {}, container::geometry::ifc::SurfaceRecovery::Display)
+        : LoadFromStep(source);
+    if (cutter == Cutter::SolidWithRecoveredBrep) {
+      EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Partial);
+      EXPECT_TRUE(std::ranges::any_of(model.importReport.diagnostics,
+          [](const auto &d) { return d.reason.find("display surfaces only") != std::string::npos; }));
+    } else if (cutter == Cutter::SolidWithRejectedBrep) {
+      EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Partial);
+      EXPECT_TRUE(std::ranges::any_of(model.importReport.diagnostics,
+          [](const auto &d) { return d.representationType == "IFCFACETEDBREP"; }));
+    } else if (cutter == Cutter::ClosedSurface) {
       EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Partial);
       ASSERT_EQ(model.importReport.diagnostics.size(), 1u);
       const auto &diagnostic = model.importReport.diagnostics.front();
@@ -1817,8 +1837,9 @@ TEST(IfcFaceBasedSurface, DrawableSurfacesStaySeparateFromOpeningSolids) {
         }
       }
     }
-    const double expectedVolume =
-        circular ? 64. - 4. * pi : cutter == Cutter::ClosedSurface ? 64. : 48.;
+    const bool uncut = cutter == Cutter::ClosedSurface || cutter == Cutter::SolidWithRecoveredBrep ||
+                       cutter == Cutter::SolidWithRejectedBrep;
+    const double expectedVolume = circular ? 64. - 4. * pi : uncut ? 64. : 48.;
     EXPECT_NEAR(solidVolume, expectedVolume, circular ? .09 : 1e-5);
     EXPECT_NEAR(surfaceArea, 4., 1e-5);
   }
@@ -5285,6 +5306,132 @@ TEST(IfcBrep, PlanarFacesRetainHolesAndBrepFaceStyles) {
       return e.color.r > .99 && e.color.g < .01;
     }));
   }
+}
+
+TEST(IfcBrep, FacetedSeamsUseContextPrecisionAndPreserveSharedEdgeSamples) {
+  // Independent points on one face miss the neighbours by a few microns.
+  // Its lower edge has three subdivisions where the bottom has only one.
+  const auto source = [](double gap, const char *precision, bool shared = false) {
+    StepBuilder step;
+    const std::vector<std::string> faces{
+        surfaceFace(step, {{0, 0, 0}, {0, 2, 0}, {4, 2, 0}, {4, 0, 0}}),
+        surfaceFace(step, {{0, 0, 1}, {4, 0, 1}, {4, 2, 1}, {0, 2, 1}}),
+        surfaceFace(step, {{0, gap, 0}, {1, gap, 0}, {3, gap, 0}, {4, gap, 0},
+                           {4, gap, 1}, {0, gap, 1}}),
+        surfaceFace(step, {{0, 2, 0}, {0, 2, 1}, {4, 2, 1}, {4, 2, 0}}),
+        surfaceFace(step, {{0, 0, 0}, {0, 0, 1}, {0, 2, 1}, {0, 2, 0}}),
+        surfaceFace(step, {{4, 0, 0}, {4, 2, 0}, {4, 2, 1}, {4, 0, 1}})};
+    const auto shell = step.add("IFCCLOSEDSHELL((" + step.refs(faces) + "))");
+    const auto placement =
+        step.add("IFCAXIS2PLACEMENT3D(" + step.point({0, 0, 0}) + ",$,$)");
+    step.definitions +=
+        "#10=IFCFACETEDBREP(" + shell + ");"
+        "#11=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3," + precision +
+        "," + placement + ",$);"
+        "#12=IFCGEOMETRICREPRESENTATIONSUBCONTEXT('Body','Model',*,*,*,*,"
+        "#11,$,.MODEL_VIEW.,$);";
+    if (shared)
+      step.definitions +=
+          "#13=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-7," +
+          placement + ",$);#14=IFCSHAPEREPRESENTATION(#13,'Body','Brep',(#10));";
+    return fixture(step.definitions, "#10", "'Body','Brep'", "#12");
+  };
+  for (const double gap : {0., 4.e-6}) {
+    SCOPED_TRACE(gap);
+    const auto model = LoadFromStep(source(gap, "1.E-4"));
+    complete(model);
+    watertight(model);
+    EXPECT_EQ(model.indices.size(), 16u * 3);
+    EXPECT_NEAR(volume(model), 8., 1.e-4);
+  }
+  for (const auto &step : {source(.001, "1.E-4"), source(.001, "1.E8"), source(4.e-6, "$"),
+                           source(4.e-6, "1.E-4", true)}) {
+    const auto model = LoadFromStep(step);
+    EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Failed);
+    EXPECT_TRUE(model.vertices.empty());
+  }
+}
+
+TEST(IfcBrep, DisplayRecoveryPreservesValidFacesAndReportsEveryProduct) {
+  using container::geometry::ifc::SurfaceRecovery;
+  StepBuilder step;
+  const auto face = surfaceFace(step, {{0, 0, 0}, {2, 0, 0}, {0, 2, 0}});
+  const auto bad = surfaceFace(step, {{0, 0, 0}, {0, 2, 0}, {1, 2, 1}, {0, 0, 1}});
+  const auto shell = step.add("IFCCLOSEDSHELL((" + face + "," + bad + "))");
+  step.definitions += "#10=IFCFACETEDBREP(" + shell + ");"
+      "#20=IFCBUILDINGELEMENTPROXY('copy',$,'Other',$,$,$,#900002,$,$);";
+  const auto source = fixture(step.definitions);
+  EXPECT_TRUE(LoadFromStep(source).vertices.empty());
+  const auto model = LoadFromStep(source, 1.f, {}, SurfaceRecovery::Display);
+  EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Partial);
+  EXPECT_EQ(model.importReport.partialProductCount, 2u);
+  EXPECT_EQ(model.importReport.importedProductCount, 2u);
+  EXPECT_EQ(model.elements.size(), 2u);
+  EXPECT_EQ(model.indices.size(), 3u);
+  ASSERT_EQ(model.importReport.diagnostics.size(), 2u);
+  for (const auto &d : model.importReport.diagnostics) {
+    EXPECT_EQ(d.entityId, 10u);
+    EXPECT_NE(d.reason.find("Face " + bad), std::string::npos);
+    EXPECT_NE(d.reason.find("display surfaces only"), std::string::npos);
+    EXPECT_NE(d.reason.find("Skipped 1"), std::string::npos);
+  }
+}
+
+TEST(IfcBrep, DisplayFacesPreserveTouchingHoleAndRejectCrossedLoop) {
+  using container::geometry::ifc::SurfaceRecovery;
+  StepBuilder step;
+  const auto touching = surfaceFace(
+      step, {{0, 0, 0}, {1, 0, 0}, {2, 0, 0}, {4, 0, 0}, {4, 1, 0},
+             {5, 1, 0}, {4, 1, 0}, {4, 2, 0}, {0, 2, 0}},
+      false, {{1, 0, 0}, {2, 0, 0}, {2, 1, 0}, {1, 1, 0}});
+  const auto crossed =
+      surfaceFace(step, {{0, 0, 1}, {3, 2, 1}, {0, 2, 1}, {2, 0, 1}});
+  const auto shell =
+      step.add("IFCCLOSEDSHELL((" + touching + "," + crossed + "))");
+  step.definitions += "#10=IFCFACETEDBREP(" + shell + ");"
+      "#11=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-4,#12,$);"
+      "#12=IFCAXIS2PLACEMENT3D(#13,$,$);#13=IFCCARTESIANPOINT((0.,0.,0.));";
+  const auto source = fixture(step.definitions, "#10", "'Body','Brep'", "#11");
+  EXPECT_TRUE(LoadFromStep(source).vertices.empty());
+  const auto model = LoadFromStep(source, 1.f, {}, SurfaceRecovery::Display);
+  EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Partial);
+  ASSERT_EQ(model.importReport.diagnostics.size(), 1u);
+  const auto &reason = model.importReport.diagnostics.front().reason;
+  EXPECT_NE(reason.find("Skipped 1"), std::string::npos);
+  EXPECT_NE(reason.find("Face " + crossed), std::string::npos);
+  double area = 0;
+  for (size_t i = 0; i < model.indices.size(); i += 3) {
+    const auto a = model.vertices.at(model.indices.at(i)).position;
+    const auto b = model.vertices.at(model.indices.at(i + 1)).position;
+    const auto c = model.vertices.at(model.indices.at(i + 2)).position;
+    EXPECT_EQ(a.z, 0.f);
+    EXPECT_GT(glm::cross(b - a, c - a).z, 0.f);
+    area += glm::cross(b - a, c - a).z / 2.;
+  }
+  EXPECT_NEAR(area, 7., 1e-6);
+}
+
+TEST(IfcBrep, DisplaySurfacesNeverBecomeBooleanOperands) {
+  using container::geometry::ifc::SurfaceRecovery;
+  StepBuilder step;
+  const auto shell = step.prism({square}, {0, 0, 0}, 4, false);
+  // The six valid faces alone make a closed mesh. Its repeated seventh
+  // face makes the source invalid and recovery must be display only.
+  const auto start = step.definitions.find("=IFCCLOSEDSHELL((") + 17;
+  step.definitions.insert(start, step.definitions.substr(
+      start, step.definitions.find(',', start) - start + 1));
+  step.definitions += "#10=IFCFACETEDBREP(" + shell + ");"
+      "#11=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);"
+      "#12=IFCEXTRUDEDAREASOLID(#11,$,$,2.);"
+      "#13=IFCBOOLEANRESULT(.DIFFERENCE.,#10,#12);";
+  const auto visible = LoadFromStep(fixture(step.definitions), 1.f, {},
+                                    SurfaceRecovery::Display);
+  EXPECT_EQ(visible.importReport.completeness, ImportCompleteness::Partial);
+  ASSERT_EQ(visible.elements.size(), 1u);
+  const auto cut = LoadFromStep(fixture(step.definitions, "#13"), 1.f, {},
+                                SurfaceRecovery::Display);
+  EXPECT_EQ(cut.importReport.completeness, ImportCompleteness::Failed);
+  EXPECT_TRUE(cut.elements.empty());
 }
 
 TEST(IfcBrep, FacetedFaceBoundsAreUnorderedWithoutAnExplicitOuterBound) {

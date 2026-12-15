@@ -1677,6 +1677,35 @@ buildFloorPlanOverlays(const container::geometry::dotbim::Model &model,
     return found ? std::optional<float>{minY} : std::nullopt;
   };
 
+  // A stair, vault or survey surface can extend several floors below its
+  // owner. Use the storey's actual placement, already in renderer units,
+  // for horizontal IFC plans. Federations qualify the STEP source ID.
+  std::unordered_map<std::string_view, std::optional<float>> placedLevels;
+  for (const auto &product : model.semanticProducts) {
+    container::util::checkModelImportCancellation(stop);
+    if (product.type != "IFCBUILDINGSTOREY")
+      continue;
+    const auto &id = product.isComposedOccurrence || product.guid.empty()
+        ? product.sourceId : product.guid;
+    if (id.empty())
+      continue;
+    auto [level, inserted] = placedLevels.try_emplace(id);
+    if (!inserted) {
+      level->second.reset(); // Duplicate identity. Keep the geometry fallback.
+      continue;
+    }
+    if (!product.hasPlacement)
+      continue;
+    const auto vertical = glm::dvec3(product.transform[2]);
+    const auto elevation = static_cast<float>(product.transform[3].y);
+    if (std::abs(vertical.y) > 0.0 &&
+        std::hypot(vertical.x, vertical.z) <= 1e-6 * std::abs(vertical.y) &&
+        std::isfinite(elevation) &&
+        std::abs(double(elevation)) * kFloorPlanQuantizationScale <
+            double(std::numeric_limits<int64_t>::max()))
+      level->second = elevation;
+  }
+
   struct StoreyElevations {
     std::unordered_map<std::string_view, float> byId;
     float lowest = std::numeric_limits<float>::max();
@@ -1747,9 +1776,12 @@ buildFloorPlanOverlays(const container::geometry::dotbim::Model &model,
     const auto sourceElement = static_cast<uint32_t>(projection.element - model.elements.data());
     const auto &range = *projection.range;
     const size_t begin = range.firstIndex;
-    const float baseElevation = projection.storeyElevations
-        ? projection.storeyElevations->elevationFor(element.storeyId)
-        : projection.baseElevation;
+    const auto placed = placedLevels.find(element.storeyId);
+    const float baseElevation = placed != placedLevels.end() && placed->second
+        ? *placed->second
+        : projection.storeyElevations
+              ? projection.storeyElevations->elevationFor(element.storeyId)
+              : projection.baseElevation;
     const int64_t elevation = quantizeFloorPlanCoordinate(baseElevation);
     const float edgeVerticalTolerance =
         std::max(0.03f, range.boundsRadius * 0.0025f);
@@ -4281,7 +4313,8 @@ BimManager::PreparedScene BimManager::readSceneSource(const std::string& path, c
   } else if (extension == ".ifc") {
     prepared.format = "IFC";
     try {
-      prepared.model = geometry::ifc::LoadFromFile(prepared.assetPath, importScale, stop, &nativeFingerprint);
+      prepared.model = geometry::ifc::LoadFromFile(prepared.assetPath, importScale, stop,
+          &nativeFingerprint, geometry::ifc::SurfaceRecovery::Display);
       requireGeometry();
       prepared.sourceLayerFingerprints.push_back(std::move(nativeFingerprint));
     } catch (const std::exception &error) {
@@ -4576,7 +4609,8 @@ void BimManager::loadDotBim(const std::filesystem::path &path,
 void BimManager::loadIfc(const std::filesystem::path &path, float importScale,
                          container::scene::SceneManager &sceneManager) {
   util::ContentFingerprint fingerprint;
-  const auto model = container::geometry::ifc::LoadFromFile(path, importScale, {}, &fingerprint);
+  const auto model = container::geometry::ifc::LoadFromFile(path, importScale, {}, &fingerprint,
+      container::geometry::ifc::SurfaceRecovery::Display);
   loadPreparedModel(model, path, "IFC", sceneManager);
   modelSourceFingerprints_.push_back(std::move(fingerprint));
 }

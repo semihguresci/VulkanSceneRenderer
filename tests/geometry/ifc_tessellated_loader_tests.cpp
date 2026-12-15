@@ -44,6 +44,110 @@ TEST(IfcTessellatedLoader, CancelledImportDoesNotReadOrParse) {
 using container::geometry::ImportCompleteness;
 using IfcModel = container::geometry::ifc::Model;
 
+TEST(IfcTessellatedLoader, AuxiliaryBoxNeedsARealBodyAndValidExtents) {
+  const auto load = [](std::string_view representations,
+                       std::string_view dimensions = "4.,3.,1.") {
+    return container::geometry::ifc::LoadFromStep(
+        std::string("ISO-10303-21;DATA;"
+                    "#1=IFCCARTESIANPOINT((0.,0.,0.));"
+                    "#2=IFCBOUNDINGBOX(#1,") + std::string(dimensions) +
+        ");#3=IFCSHAPEREPRESENTATION($,'Box','BoundingBox',(#2));"
+        "#4=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(4.,0.,0.),(0.,3.,0.)));"
+        "#5=IFCTRIANGULATEDFACESET(#4,$,.F.,((1,2,3)),$);"
+        "#6=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#5));"
+        "#7=IFCSHAPEREPRESENTATION($,'Body','BoundingBox',(#2));"
+        "#8=IFCPRODUCTDEFINITIONSHAPE($,$,(" + std::string(representations) +
+        "));#9=IFCWALL('wall',$,'Wall',$,$,$,#8,$);ENDSEC;END-ISO-10303-21;");
+  };
+  for (const auto order : {"#3,#6", "#6,#3"}) {
+    const auto model = load(order);
+    EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Complete);
+    EXPECT_TRUE(model.importReport.diagnostics.empty());
+    EXPECT_EQ(model.elements.size(), 1u);
+    EXPECT_EQ(model.indices.size(), 3u);
+  }
+  const auto only = load("#3");
+  EXPECT_EQ(only.importReport.skippedProductCount, 1u);
+  EXPECT_TRUE(only.elements.empty());
+  ASSERT_EQ(only.importReport.diagnostics.size(), 1u);
+  EXPECT_EQ(only.importReport.diagnostics.front().entityId, 2u);
+  for (const auto &model : {load("#6,#7"), load("#3,#6", "0.,3.,1.")}) {
+    EXPECT_EQ(model.importReport.partialProductCount, 1u);
+    ASSERT_EQ(model.importReport.diagnostics.size(), 1u);
+    EXPECT_EQ(model.importReport.diagnostics.front().entityId, 2u);
+    EXPECT_EQ(model.indices.size(), 3u);
+  }
+}
+
+TEST(IfcTessellatedLoader, StoreyPlansIncludeNestedStairPartsWithoutGuessingAmbiguousLevels) {
+  const auto model = container::geometry::ifc::LoadFromStep(R"ifc(
+ISO-10303-21;DATA;
+#1=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(4.,0.,0.),(0.,3.,0.)));
+#2=IFCTRIANGULATEDFACESET(#1,$,.F.,((1,2,3)),$);
+#3=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#2));
+#4=IFCPRODUCTDEFINITIONSHAPE($,$,(#3));
+#10=IFCBUILDINGSTOREY('first',$,'First',$,$,$,$,$,.ELEMENT.,4.1);
+#11=IFCBUILDINGSTOREY('second',$,'Second',$,$,$,$,$,.ELEMENT.,8.3);
+#20=IFCSTAIR('stair',$,'Stair',$,$,$,$,$,.NOTDEFINED.);
+#21=IFCELEMENTASSEMBLY('assembly',$,'Assembly',$,$,$,$,$,$,.NOTDEFINED.);
+#22=IFCSTAIRFLIGHT('flight',$,'Flight',$,$,$,#4,$,$,$,$,$);
+#23=IFCSLAB('landing',$,'Landing',$,$,$,#4,$,.LANDING.);
+#24=IFCSLAB('direct',$,'Direct',$,$,$,#4,$,.LANDING.);
+#25=IFCSLAB('ambiguous',$,'Ambiguous',$,$,$,#4,$,.LANDING.);
+#26=IFCSLAB('cycle',$,'Cycle',$,$,$,#4,$,.LANDING.);
+#27=IFCELEMENTASSEMBLY('loop',$,'Loop',$,$,$,$,$,$,.NOTDEFINED.);
+#30=IFCRELNESTS('n',$,$,$,#21,(#22,#24,#25));
+#31=IFCRELAGGREGATES('a',$,$,$,#20,(#21,#23,#25));
+#32=IFCRELAGGREGATES('b',$,$,$,#26,(#27));
+#33=IFCRELAGGREGATES('c',$,$,$,#27,(#26));
+#34=IFCRELCONTAINEDINSPATIALSTRUCTURE('d',$,$,$,(#20),#10);
+#35=IFCRELCONTAINEDINSPATIALSTRUCTURE('e',$,$,$,(#24),#11);
+ENDSEC;END-ISO-10303-21;
+)ifc");
+  ASSERT_EQ(model.elements.size(), 5u);
+  for (const auto &part : model.elements) {
+    SCOPED_TRACE(part.guid);
+    if (part.guid == "flight" || part.guid == "landing") {
+      EXPECT_EQ(part.storeyId, "first");
+      EXPECT_EQ(part.storeyName, "First");
+    } else if (part.guid == "direct") {
+      EXPECT_EQ(part.storeyId, "second");
+    } else {
+      EXPECT_TRUE(part.storeyId.empty());
+    }
+  }
+}
+
+TEST(IfcTessellatedLoader, RameTowerDisplayHasOneOrMoreMeshesPerProductAndLevelledStairs) {
+  const char *path = std::getenv("CONTAINER_RAME_TOWER_IFC");
+  if (!path)
+    GTEST_SKIP() << "Set CONTAINER_RAME_TOWER_IFC to the published Rame_Tower.ifc";
+  using namespace container::geometry::ifc;
+  const auto model = LoadFromFile(path, 1.f, {}, nullptr, SurfaceRecovery::Display);
+  const auto &report = model.importReport;
+  EXPECT_EQ(report.sourceProductCount, 1113u);
+  EXPECT_EQ(report.importedProductCount, 1113u);
+  EXPECT_EQ(report.skippedProductCount, 0u);
+  EXPECT_EQ(report.completeness, ImportCompleteness::Partial);
+  EXPECT_LE(report.partialProductCount, 27u);
+  for (const auto &warning : report.diagnostics) {
+    EXPECT_EQ(warning.representationType, "IFCFACETEDBREP") << warning.reason;
+    EXPECT_NE(warning.reason.find("Retained display surfaces"), std::string::npos);
+  }
+  std::unordered_set<std::string> meshes, flights;
+  for (const auto &element : model.elements) {
+    if (element.geometryKind != container::geometry::dotbim::GeometryKind::Mesh)
+      continue;
+    meshes.insert(element.sourceId);
+    if (element.type != "IFCSITE")
+      EXPECT_FALSE(element.storeyId.empty()) << element.sourceId;
+    if (element.type == "IFCSTAIRFLIGHT" && element.storeyName == "Piano Primo")
+      flights.insert(element.sourceId);
+  }
+  EXPECT_EQ(meshes.size(), 1113u);
+  EXPECT_EQ(flights.size(), 5u);
+}
+
 container::geometry::ifc::detail::CurvedFaceChartLoop
 trimRectangle(double left, double bottom, double right, double top) {
   return {{{left, bottom}, {right, bottom}, {right, top}, {left, top}},
@@ -688,6 +792,78 @@ TEST(PolylineGeometry, IndependentPathsAndRejectedInputsAreAtomic) {
   EXPECT_EQ(model.nativeCurveRanges.size(), 1u);
 }
 
+TEST(IfcTessellatedLoader, DeepClippingChainPreservesBothEndsAndWallOpening) {
+  // Rame Tower has a wall clipped by 196 successive half-spaces. The first
+  // cut here sets the top at Z=2, the last sets the bottom at Z=1.
+  std::string entities =
+      "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,4.);"
+      "#10=IFCEXTRUDEDAREASOLID(#5,$,$,4.);"
+      "#11=IFCCARTESIANPOINT((0.,0.,2.)); #12=IFCAXIS2PLACEMENT3D(#11,$,$);"
+      "#13=IFCPLANE(#12); #14=IFCHALFSPACESOLID(#13,.F.);"
+      "#15=IFCCARTESIANPOINT((0.,0.,1.)); #16=IFCAXIS2PLACEMENT3D(#15,$,$);"
+      "#17=IFCPLANE(#16); #18=IFCHALFSPACESOLID(#17,.T.);"
+      "#19=IFCCARTESIANPOINT((0.,0.,3.)); #20=IFCAXIS2PLACEMENT3D(#19,$,$);"
+      "#21=IFCPLANE(#20); #22=IFCHALFSPACESOLID(#21,.F.);"
+      "#30=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);"
+      "#31=IFCEXTRUDEDAREASOLID(#30,$,$,4.);"
+      "#32=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#31));"
+      "#33=IFCPRODUCTDEFINITIONSHAPE($,$,(#32));"
+      "#34=IFCOPENINGELEMENT('opening',$,$,$,$,$,#33,$);"
+      "#35=IFCRELVOIDSELEMENT('void',$,$,$,#92,#34);";
+  std::string previous = "#10";
+  for (uint32_t i = 0; i < 196; ++i) {
+    const auto id = "#" + std::to_string(100 + i);
+    const auto cut = i == 0 ? "#14" : i == 195 ? "#18" : "#22";
+    entities += id + "=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.," + previous +
+                "," + cut + ");";
+    previous = id;
+  }
+  const auto model = container::geometry::ifc::LoadFromStep(
+      solidFixture(entities, previous));
+  ASSERT_EQ(model.importReport.completeness, ImportCompleteness::Complete);
+  EXPECT_NEAR(productVolume(model), 12, 1e-5);
+}
+
+TEST(IfcTessellatedLoader, DeepRightOperandCycleReportsTheOffendingReference) {
+  std::string entities =
+      "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,4.);"
+      "#10=IFCEXTRUDEDAREASOLID(#5,$,$,4.);";
+  for (uint32_t id = 100; id < 2100; ++id) {
+    const auto next = id == 2099 ? 2000 : id + 1;
+    entities += "#" + std::to_string(id) + "=IFCBOOLEANRESULT(.UNION.,#10,#" +
+                std::to_string(next) + ");";
+  }
+  const auto model = container::geometry::ifc::LoadFromStep(
+      solidFixture(entities, "#100"));
+  EXPECT_TRUE(model.elements.empty());
+  ASSERT_EQ(model.importReport.diagnostics.size(), 1u);
+  EXPECT_EQ(model.importReport.diagnostics.front().reason,
+            "Cyclic Boolean operand #2000");
+}
+
+TEST(IfcTessellatedLoader, SharedBooleanFailureRetainsOriginalShapeDiagnostic) {
+  std::string entities =
+      "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,4.);"
+      "#10=IFCEXTRUDEDAREASOLID(#5,$,$,-1.);";
+  std::string prior = "#10";
+  for (uint32_t id = 100; id < 2100; ++id) {
+    const auto item = "#" + std::to_string(id);
+    entities += item + "=IFCBOOLEANRESULT(.UNION.," + prior + "," + prior + ");";
+    prior = item;
+  }
+  // Both roots share the same failed dependency, also drawn directly.
+  const auto model = container::geometry::ifc::LoadFromStep(
+      solidFixture(entities, "#2099,#1099,#10"));
+  EXPECT_TRUE(model.elements.empty());
+  const auto &issues = model.importReport.diagnostics;
+  ASSERT_EQ(issues.size(), 3u);
+  EXPECT_EQ(issues[0].reason, issues[1].reason);
+  EXPECT_NE(issues[0].reason.find("solid operand IFCEXTRUDEDAREASOLID #10"),
+            std::string::npos);
+  EXPECT_EQ(issues[2].entityId, 10u);
+  EXPECT_NE(issues[2].reason.find("Extrusion depth"), std::string::npos);
+}
+
 TEST(IfcTessellatedLoader, BooleanOperatorsProduceExpectedSolidVolumes) {
   for (const auto &[operation, volume] :
        std::array<std::pair<std::string, double>, 3>{
@@ -1059,6 +1235,117 @@ TEST(IfcTessellatedLoader, CurvedProfileAndDuplicatePolylineEdgesRemainValid) {
       "#10=IFCEXTRUDEDAREASOLID(#5,$,$,3.);"));
   ASSERT_EQ(duplicate.elements.size(), 1u);
   EXPECT_NEAR(signedMeshVolume(duplicate), 12, 1e-6);
+}
+
+TEST(IfcTessellatedLoader, ExtrusionsKeepBothLobesAndVoidsAtVertexContacts) {
+  const auto lobes = container::geometry::ifc::LoadFromStep(solidFixture(
+      "#2=IFCCARTESIANPOINTLIST2D(((0.,0.),(2.,0.),(2.,2.),(0.,2.),(0.,0.),"
+      "(-1.,0.),(-1.,-1.),(0.,-1.),(0.,0.)));"
+      "#3=IFCINDEXEDPOLYCURVE(#2,$,.F.);"
+      "#5=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#3);"
+      "#10=IFCEXTRUDEDAREASOLID(#5,$,$,2.);"));
+  ASSERT_EQ(lobes.importReport.completeness, ImportCompleteness::Complete);
+  EXPECT_NEAR(signedMeshVolume(lobes), 10., 1e-6);
+  EXPECT_NEAR(meshArea(lobes), 34., 1e-6);
+
+  const auto holes = container::geometry::ifc::LoadFromStep(solidFixture(
+      "#2=IFCCARTESIANPOINTLIST2D(((0.,0.),(6.,0.),(6.,6.),(0.,6.),(0.,0.)));"
+      "#3=IFCINDEXEDPOLYCURVE(#2,$,.F.);"
+      "#4=IFCCARTESIANPOINTLIST2D(((0.,0.),(1.,2.),(2.,1.),(0.,0.)));"
+      "#5=IFCINDEXEDPOLYCURVE(#4,$,.F.);"
+      "#6=IFCCARTESIANPOINTLIST2D(((4.,4.),(4.,3.),(3.,3.),(3.,4.),(4.,4.),"
+      "(4.,5.),(5.,5.),(5.,4.),(4.,4.)));"
+      "#7=IFCINDEXEDPOLYCURVE(#6,$,.F.);"
+      "#8=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#3,(#5,#7));"
+      "#10=IFCEXTRUDEDAREASOLID(#8,$,$,2.);"));
+  ASSERT_EQ(holes.importReport.completeness, ImportCompleteness::Complete);
+  EXPECT_NEAR(signedMeshVolume(holes), 65., 1e-6);
+}
+
+TEST(IfcTessellatedLoader, ExtrusionsRejectCrossingsAndOverlappingOrReversedLobes) {
+  for (const auto *tail : {
+           "(1.,-1.),(1.,3.)",           // crosses the first square
+           "(1.,0.),(1.,-1.)",           // overlaps a boundary
+           "(0.,-1.),(-1.,-1.),(-1.,0.)", // opposite winding
+           // An additional lobe lies entirely inside the first square.
+           "(-1.,0.),(-1.,-1.),(0.,-1.),(0.,0.),(1.,0.4),(0.4,1.)"
+       }) {
+    SCOPED_TRACE(tail);
+    const auto model = container::geometry::ifc::LoadFromStep(solidFixture(
+        std::string("#2=IFCCARTESIANPOINTLIST2D(((0.,0.),(2.,0.),(2.,2.),(0.,2.),(0.,0.),") +
+        tail + ",(0.,0.)));#3=IFCINDEXEDPOLYCURVE(#2,$,.F.);"
+        "#5=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#3);"
+        "#10=IFCEXTRUDEDAREASOLID(#5,$,$,2.);"));
+    EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Failed);
+    EXPECT_TRUE(model.indices.empty());
+  }
+}
+
+TEST(IfcTessellatedLoader, CompositeExtrusionCancelsAFullSharedSeamOnly) {
+  const auto build = [](std::string height) {
+    return container::geometry::ifc::LoadFromStep(solidFixture(
+        "#2=IFCCARTESIANPOINT((2.,0.));#3=IFCAXIS2PLACEMENT2D(#2,$);"
+        "#4=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);"
+        "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,#3,2.," + height + ");"
+        "#6=IFCCOMPOSITEPROFILEDEF(.AREA.,$,(#4,#5),$);"
+        "#10=IFCEXTRUDEDAREASOLID(#6,$,$,3.);"));
+  };
+  const auto joined = build("2.");
+  ASSERT_EQ(joined.importReport.completeness, ImportCompleteness::Complete);
+  EXPECT_NEAR(signedMeshVolume(joined), 24., 1e-6);
+  EXPECT_NEAR(meshArea(joined), 52., 1e-6); // no duplicate interior wall
+  EXPECT_EQ(build("1.").importReport.completeness, ImportCompleteness::Failed);
+}
+
+TEST(IfcTessellatedLoader, ExtrusionRetraceRequiresDeclaredPrecision) {
+  const auto build = [](std::string precision, bool additionalContext = false) {
+    const std::string other = additionalContext
+        ? "#13=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-6,$,$);"
+          "#14=IFCSHAPEREPRESENTATION(#13,'Body','SweptSolid',(#10));"
+        : "";
+    auto step = solidFixture(
+        "#2=IFCCARTESIANPOINTLIST2D(((0.,0.),(1.,0.),(0.,0.00003),(2.,-0.00001),"
+        "(1.,0.),(3.,0.),(3.,2.),(0.,2.),(0.,0.)));"
+        "#3=IFCINDEXEDPOLYCURVE(#2,$,.F.);"
+        "#5=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#3);"
+        "#10=IFCEXTRUDEDAREASOLID(#5,$,$,2.);"
+        "#11=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3," + precision + ",$,$);"
+        "#12=IFCGEOMETRICREPRESENTATIONSUBCONTEXT('Body','Model',*,*,*,*,#11,$,.MODEL_VIEW.,$);" +
+        other);
+    step.replace(step.find("$,'Body'"), 1, "#12");
+    return container::geometry::ifc::LoadFromStep(step);
+  };
+  const auto repaired = build("1.E-4");
+  ASSERT_EQ(repaired.importReport.completeness, ImportCompleteness::Complete);
+  EXPECT_NEAR(signedMeshVolume(repaired), 12., 1e-6);
+  EXPECT_NEAR(meshArea(repaired), 32., 1e-6);
+  for (const auto *precision : {"$", "1.E-6", "-1."})
+    EXPECT_EQ(build(precision).importReport.completeness, ImportCompleteness::Failed);
+  EXPECT_EQ(build("1.E-4", true).importReport.completeness, ImportCompleteness::Failed);
+}
+
+TEST(IfcTessellatedLoader, SharedSeamAdjustmentsRequireAdjacentFloatsAndPrecision) {
+  const auto build = [](std::string x, std::string precision) {
+    auto step = solidFixture(
+        "#2=IFCCARTESIANPOINTLIST2D(((0.,0.),(1.,0.),(1.,1.),(0.,1.),(0.,0.)));"
+        "#3=IFCINDEXEDPOLYCURVE(#2,$,.F.);"
+        "#4=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#3);"
+        "#5=IFCCARTESIANPOINTLIST2D(((" + x + ",0.),(2.,0.),(2.,1.),(" +
+        x + ",1.),(" + x + ",0.)));"
+        "#6=IFCINDEXEDPOLYCURVE(#5,$,.F.);"
+        "#7=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#6);"
+        "#8=IFCCOMPOSITEPROFILEDEF(.AREA.,$,(#4,#7),$);"
+        "#10=IFCEXTRUDEDAREASOLID(#8,$,$,2.);"
+        "#11=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3," + precision + ",$,$);");
+    step.replace(step.find("$,'Body'"), 1, "#11");
+    return container::geometry::ifc::LoadFromStep(step);
+  };
+  const auto joined = build("0.99999994", "1.E-4");
+  ASSERT_EQ(joined.importReport.completeness, ImportCompleteness::Complete);
+  EXPECT_NEAR(signedMeshVolume(joined), 4., 1e-6);
+  EXPECT_NEAR(meshArea(joined), 16., 1e-6);
+  EXPECT_EQ(build("0.99999994", "1.E-9").importReport.completeness, ImportCompleteness::Failed);
+  EXPECT_EQ(build("0.99999988", "1.E-4").importReport.completeness, ImportCompleteness::Failed);
 }
 
 TEST(IfcTessellatedLoader,

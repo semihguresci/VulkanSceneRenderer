@@ -15,6 +15,10 @@ namespace container::geometry::ifc {
 // polyline-profile extrusions. Model::importReport records omitted shapes.
 using Model = container::geometry::dotbim::Model;
 
+// Display may retain readable faces of an invalid faceted shell. Such
+// products remain incomplete in the report and cannot supply solid operands.
+enum class SurfaceRecovery { Strict, Display };
+
 struct RevisionSourceEvidence {
   struct Product {
     uint32_t stepId{};
@@ -41,15 +45,18 @@ struct RevisionSourceEvidence {
 [[nodiscard]] Model LoadFromFile(const std::filesystem::path& path,
                                  float importScale = 1.0f,
                                  std::stop_token stop = {},
-                                 util::ContentFingerprint* sourceFingerprint = nullptr);
+                                 util::ContentFingerprint* sourceFingerprint = nullptr,
+                                 SurfaceRecovery recovery = SurfaceRecovery::Strict);
 [[nodiscard]] Model LoadFromStep(std::string_view stepText,
                                  float importScale = 1.0f,
-                                 std::stop_token stop = {});
+                                 std::stop_token stop = {},
+                                 SurfaceRecovery recovery = SurfaceRecovery::Strict);
 
 // Retains authored product evidence even when no drawable row exists.
 [[nodiscard]] Model LoadRevisionFromStep(std::string_view stepText,
                                          RevisionSourceEvidence& evidence,
-                                         std::stop_token stop = {});
+                                         std::stop_token stop = {},
+                                         SurfaceRecovery recovery = SurfaceRecovery::Strict);
 
 // Reads authored scalar quantities once per STEP product, including products
 // without a mesh. Source identity and revision belong to the caller.
