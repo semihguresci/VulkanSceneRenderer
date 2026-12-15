@@ -28,8 +28,11 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numbers>
+#include <numeric>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -43,6 +46,7 @@
 #include <glm/geometric.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <manifold/manifold.h>
+#include <manifold/polygon.h>
 #include <mapbox/earcut.hpp>
 
 namespace container::geometry::ifc {
@@ -913,10 +917,10 @@ class IfcModelBuilder {
 public:
   IfcModelBuilder(std::unordered_map<uint32_t, Entity> entities,
                   float importScale, std::stop_token stop, ProfileSchema schema,
-                  RevisionSourceEvidence *revision = nullptr)
+                  SurfaceRecovery recovery, RevisionSourceEvidence *revision = nullptr)
       : entities_(std::move(entities)),
         importScale_(sanitizeImportScale(importScale)), stop_(stop), profileSchema_(schema),
-        revision_(revision) {
+        recovery_(recovery), revision_(revision) {
     sortedEntityIds_.reserve(entities_.size());
     for (const auto &[id, _] : entities_) {
       checkCancellation();
@@ -958,8 +962,11 @@ public:
     cacheGroupRelations();
     cacheHierarchyRelations();
     cacheTypeRelations();
-    appendTessellatedGeometry();
-    appendSweptSolidGeometry();
+    {
+      const auto precision = shapePrecisions();
+      appendTessellatedGeometry(precision);
+      appendSweptSolidGeometry(precision);
+    }
     appendProductElements();
     appendFallbackElements();
     appendSemanticOpeningBounds();
@@ -3029,12 +3036,7 @@ private:
         if (!isStorey && !isSpace)
           continue;
         if (isStorey) {
-          const auto *product = entity(productRef);
-          if (product && product->type == "IFCSPACE") {
-            rememberRoomStorey(productRef, storey);
-          } else {
-            storeyByProduct_[productRef] = storey;
-          }
+          rememberStorey(productRef, storey);
         }
         ProductMetadata &metadata = semanticPropertiesByProduct_[productRef];
         appendProperty(
@@ -3047,7 +3049,7 @@ private:
     }
   }
 
-  void rememberRoomStorey(uint32_t product, const StoreyMetadata &storey) {
+  void rememberStorey(uint32_t product, const StoreyMetadata &storey) {
     const auto [known, inserted] = storeyByProduct_.try_emplace(product, storey);
     if (!inserted && known->second.id != storey.id) {
       ambiguousStoreyProducts_.insert(product);
@@ -3881,6 +3883,7 @@ private:
   }
 
   void cacheHierarchyRelations() {
+    std::unordered_map<uint32_t, uint32_t> parents;
     for (const auto id : sortedEntityIds_) {
       checkCancellation();
       const Entity *relation = entity(id);
@@ -3907,9 +3910,13 @@ private:
           if (child && child->type == "IFCSPACE") {
             auto identity = stringValue(argAt(*parent, 0)).value_or("");
             if (identity.empty()) identity = fallbackRefValue(*parentRef);
-            rememberRoomStorey(childRef, {std::move(identity),
-                                         stringValue(argAt(*parent, 2)).value_or("")});
+            rememberStorey(childRef, {std::move(identity),
+                                      stringValue(argAt(*parent, 2)).value_or("")});
           }
+        } else if (parent) {
+          auto [entry, added] = parents.try_emplace(childRef, *parentRef);
+          if (!added && entry->second != *parentRef)
+            entry->second = 0; // No unique assembly owns this part.
         }
         appendRelationshipReference(childRef, relation->type, "Parent",
                                     *parentRef);
@@ -3917,6 +3924,33 @@ private:
                                     "Child." + std::to_string(childIndex),
                                     childRef);
         ++childIndex;
+      }
+    }
+
+    // IFC stair flights and landings can be contained through their stair.
+    // Resolve each chain once, independent of STEP order. Removing visited
+    // edges also stops cycles. A directly assigned level always takes priority.
+    std::vector<uint32_t> chain;
+    while (!parents.empty()) {
+      checkCancellation();
+      auto child = parents.begin()->first;
+      chain.clear();
+      while (true) {
+        const auto edge = parents.find(child);
+        if (edge == parents.end())
+          break;
+        const auto parent = edge->second;
+        parents.erase(edge);
+        if (!parent || storeyByProduct_.contains(child))
+          break;
+        chain.push_back(child);
+        child = parent;
+      }
+      const auto storey = storeyByProduct_.find(child);
+      if (storey != storeyByProduct_.end() && !ambiguousStoreyProducts_.contains(child)) {
+        const auto &level = storey->second;
+        for (const auto part : chain)
+          storeyByProduct_.emplace(part, level);
       }
     }
   }
@@ -4036,7 +4070,37 @@ private:
     element.serviceRouteDiscipline = metadata.serviceRouteDiscipline;
   }
 
-  void appendTessellatedGeometry() {
+  std::unordered_map<uint32_t, double> shapePrecisions() const {
+    // A mapped item can be reused by several representations. Only join
+    // seams within the tightest declared precision of its owning contexts.
+    std::unordered_map<uint32_t, double> shapePrecision;
+    for (const auto &[id, rep] : entities_) {
+      checkCancellation();
+      if (rep.type != "IFCSHAPEREPRESENTATION")
+        continue;
+      const auto *context = entity(representationContext(rep));
+      const double authored =
+          context && context->type == "IFCGEOMETRICREPRESENTATIONCONTEXT"
+              ? numberValue(argAt(*context, 3)).value_or(0.)
+              : 0.;
+      // A coarse or malformed model precision must not merge unrelated
+      // details. Bound both shell and profile repairs to 0.1 mm in source units.
+      const double precision = std::isfinite(authored) && authored > 0. && unitScale_ > 0.f
+          ? std::min(authored, 1.e-4 / unitScale_) : 0.;
+      for (const auto &item : asList(argAt(rep, 3))) {
+        const auto *shape = item.kind == StepValue::Kind::Ref ? entity(item.ref) : nullptr;
+        if (shape && (shape->type == "IFCFACETEDBREP" ||
+                      shape->type == "IFCEXTRUDEDAREASOLID")) {
+          auto [entry, added] = shapePrecision.try_emplace(shape->id, precision);
+          if (!added)
+            entry->second = std::min(entry->second, precision);
+        }
+      }
+    }
+    return shapePrecision;
+  }
+
+  void appendTessellatedGeometry(const std::unordered_map<uint32_t, double> &shapePrecision) {
     for (const auto id : sortedEntityIds_) {
       checkCancellation();
       const Entity *faceSet = entity(id);
@@ -4053,7 +4117,26 @@ private:
                  faceSet->type == "IFCFACETEDBREPWITHVOIDS" ||
                  faceSet->type == "IFCADVANCEDBREP" ||
                  faceSet->type == "IFCADVANCEDBREPWITHVOIDS") {
-        groups = appendBrepGeometry(*faceSet);
+        const auto precision = shapePrecision.find(id);
+        groups = appendBrepGeometry(
+            *faceSet, precision == shapePrecision.end() ? 0. : precision->second);
+        if (groups.empty() && faceSet->type == "IFCFACETEDBREP" &&
+            recovery_ == SurfaceRecovery::Display) {
+          // Invalid shells cannot cut or be cut. In a display import keep
+          // only individually validated planar faces, with their styles.
+          const auto shell = firstRef(*faceSet, 0);
+          const auto *outer = shell ? entity(*shell) : nullptr;
+          if (outer && outer->type == "IFCCLOSEDSHELL") {
+            groups = appendFaceBasedSurfaceGeometry(
+                *faceSet, precision == shapePrecision.end() ? 0. : precision->second);
+            if (!groups.empty()) {
+              auto &warning = faceBasedSurfaceErrors_[id];
+              warning = conversionErrors_.at(id) +
+                        ". Retained display surfaces only." +
+                        (warning.empty() ? "" : " " + warning);
+            }
+          }
+        }
       } else {
         continue;
       }
@@ -4066,7 +4149,8 @@ private:
   // IFC face loops are planar and preserve authored outward winding. Project
   // onto their dominant plane for Earcut, then restore the 3D orientation.
   std::optional<std::vector<TriangleVertices>>
-  triangulatePlanarLoops(std::vector<std::vector<glm::vec3>> loops) const {
+  triangulatePlanarLoops(std::vector<std::vector<glm::vec3>> loops,
+                         bool allowProfileContacts = false) const {
     checkCancellation();
     if (loops.empty() || loops.front().size() < 3u)
       return std::nullopt;
@@ -4119,10 +4203,11 @@ private:
     }
     if (expectedArea <= 0.0)
       return std::nullopt;
-    // Earcut assumes simple, disjoint loops. Validate that contract so
-    // malformed holes or self-intersections cannot produce a plausible but
-    // wrong mesh.
+    // Faces require simple disjoint loops. Arbitrary extrusions may also
+    // have isolated, exact vertex contacts if the cap passes an additional
+    // directed-edge check against every authored boundary below.
     using Point = std::array<double, 2>;
+    bool hasContacts = false;
     const double epsilon = std::max(1e-24, extent * extent * 1e-12);
     auto orientation = [](const Point &a, const Point &b, const Point &c) {
       return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
@@ -4134,6 +4219,14 @@ private:
     };
     auto intersects = [&](const Point &a, const Point &b, const Point &c,
                           const Point &d) {
+      if (allowProfileContacts && (a == c || a == d || b == c || b == d)) {
+        hasContacts = true;
+        const auto &p = a == c || a == d ? a : b;
+        const auto &q = p == a ? b : a;
+        const auto &r = p == c ? d : c;
+        // A shared endpoint must not hide an overlapping line segment.
+        return onSegment(p, q, r) || onSegment(p, r, q);
+      }
       const double abC = orientation(a, b, c), abD = orientation(a, b, d);
       const double cdA = orientation(c, d, a), cdB = orientation(c, d, b);
       if (((abC > epsilon && abD < -epsilon) ||
@@ -4154,13 +4247,20 @@ private:
       }
       return result;
     };
+    auto ringInside = [&](const auto &ring, const auto &other) {
+      // The first point of a hole can itself be the point of contact.
+      for (const auto &p : ring)
+        if (!allowProfileContacts || std::ranges::find(other, p) == other.end())
+          return inside(p, other);
+      return false;
+    };
     for (size_t r = 0; r < polygon.size(); ++r) {
       const auto &ring = polygon[r];
-      if (r > 0 && !inside(ring.front(), polygon.front()))
+      if (r > 0 && !ringInside(ring, polygon.front()))
         return std::nullopt;
       for (size_t s = r + 1u; s < polygon.size(); ++s)
-        if (r > 0 && (inside(ring.front(), polygon[s]) ||
-                      inside(polygon[s].front(), ring)))
+        if (r > 0 && (ringInside(ring, polygon[s]) ||
+                      ringInside(polygon[s], ring)))
           return std::nullopt;
       for (size_t i = 0; i < ring.size(); ++i) {
         const size_t nextI = (i + 1u) % ring.size();
@@ -4222,6 +4322,10 @@ private:
           const auto b = triangles[i].positions[(j + 1) % 3];
           const auto c = triangles[i].positions[(j + 2) % 3];
           const auto da = glm::dvec3(a) - origin, db = glm::dvec3(b) - origin;
+          if (hasContacts && p == a) {
+            inserted = true; // Earcut used another occurrence of this point.
+            break;
+          }
           if (p == a || p == b ||
               !onSegment({da[axisA], da[axisB]}, {db[axisA], db[axisB]},
                          projected))
@@ -4235,6 +4339,8 @@ private:
       if (!inserted)
         return std::nullopt;
     }
+    if (hasContacts && !matchesProfileBoundary(loops, triangles))
+      return std::nullopt;
     return triangles;
   }
 
@@ -4355,8 +4461,91 @@ private:
     std::iter_swap(loops.begin(), std::ranges::max_element(loops, {}, areaSquared));
   }
 
+  // A display-only planar face may touch itself at a vertex, double back
+  // along a zero-width spur, or have a hole touching its outer boundary.
+  // Use only authored points and check the projected winding and area. Never
+  // rely on this tessellation to certify a solid or to subtract openings.
+  std::optional<std::vector<TriangleVertices>> triangulateDisplayFace(
+      const std::vector<std::vector<glm::vec3>> &loops, double precision) const {
+    const glm::dvec3 origin(loops.front().front());
+    glm::dvec3 normal(0.);
+    double extent = 0.;
+    const auto &outer = loops.front();
+    for (size_t i = 0; i < outer.size(); ++i) {
+      const auto a = glm::dvec3(outer[i]) - origin;
+      normal += glm::cross(a, glm::dvec3(outer[(i + 1) % outer.size()]) - origin);
+      extent = std::max(extent, glm::length(a));
+    }
+    if (!(glm::length(normal) > std::max(1e-20, extent * extent * 1e-12)))
+      return std::nullopt;
+    normal = glm::normalize(normal);
+    const double tolerance = std::min(
+        precision, (glm::length(origin) + extent) * std::numeric_limits<float>::epsilon());
+    int drop = std::abs(normal.x) > std::abs(normal.y) ? 0 : 1;
+    if (std::abs(normal.z) > std::abs(normal[drop]))
+      drop = 2;
+    int u = (drop + 1) % 3, v = (drop + 2) % 3;
+    if (normal[drop] < 0)
+      std::swap(u, v);
+    std::vector<glm::vec3> points;
+    manifold::PolygonsIdx polygon;
+    double expected = 0.;
+    for (const auto &loop : loops) {
+      auto &ring = polygon.emplace_back();
+      double area = 0.;
+      for (size_t i = 0; i < loop.size(); ++i) {
+        const auto p = glm::dvec3(loop[i]) - origin;
+        if (!(std::abs(glm::dot(normal, p)) <= tolerance))
+          return std::nullopt;
+        const auto next = glm::dvec3(loop[(i + 1) % loop.size()]) - origin;
+        area += p[u] * next[v] - p[v] * next[u];
+        ring.push_back({{p[u], p[v]}, static_cast<int>(points.size())});
+        points.push_back(loop[i]);
+      }
+      if (area == 0.)
+        return std::nullopt;
+      if ((area > 0) != (polygon.size() == 1))
+        std::ranges::reverse(ring);
+      expected += polygon.size() == 1 ? std::abs(area) : -std::abs(area);
+    }
+    if (!(expected > 0.))
+      return std::nullopt;
+    for (const double epsilon : {0., tolerance}) {
+      checkCancellation();
+      std::vector<manifold::ivec3> indices;
+      try {
+        indices = manifold::TriangulateIdx(polygon, epsilon);
+      } catch (const std::runtime_error &) {
+        continue;
+      }
+      std::vector<TriangleVertices> triangles;
+      double area = 0.;
+      for (const auto &t : indices) {
+        const auto a = points.at(t.x), b = points.at(t.y), c = points.at(t.z);
+        const auto ab = glm::dvec3(b) - glm::dvec3(a), ac = glm::dvec3(c) - glm::dvec3(a);
+        const double twiceArea = ab[u] * ac[v] - ab[v] * ac[u];
+        if (twiceArea <= 0.) {
+          // A substantial reversed triangle indicates a crossing or a
+          // misplaced hole. Only a sub-precision sliver can be ignored.
+          if (-twiceArea > tolerance * std::max({glm::length(ab), glm::length(ac),
+                                                 glm::length(ac - ab)})) {
+            triangles.clear();
+            break;
+          }
+          continue;
+        }
+        area += twiceArea;
+        triangles.push_back({{a, b, c}});
+      }
+      if (!triangles.empty() && std::abs(area - expected) <= expected * 1e-5)
+        return triangles;
+    }
+    return std::nullopt;
+  }
+
   std::optional<std::vector<TriangleVertices>>
-  readPlanarSurfaceFace(uint32_t faceRef, std::string &reason) const {
+  readPlanarSurfaceFace(uint32_t faceRef, std::string &reason,
+                        double displayPrecision) const {
     const auto fail = [&](std::string message) -> std::optional<std::vector<TriangleVertices>> {
       reason = "Face #" + std::to_string(faceRef) + ": " + std::move(message);
       return std::nullopt;
@@ -4410,7 +4599,9 @@ private:
     }
     if (!hasOuter && loops.size() > 1)
       putLargestPlanarLoopFirst(loops);
-    auto triangles = triangulatePlanarLoops(std::move(loops));
+    auto triangles = triangulatePlanarLoops(displayPrecision > 0 ? loops : std::move(loops));
+    if (!triangles && displayPrecision > 0)
+      triangles = triangulateDisplayFace(loops, displayPrecision);
     if (!triangles || !std::ranges::all_of(*triangles, validMeshTriangle))
       return fail("Invalid planar face loops or triangulation");
     return triangles;
@@ -4435,13 +4626,15 @@ private:
     return result;
   }
 
-  std::vector<MeshGroup> appendFaceBasedSurfaceGeometry(const Entity &item) {
+  std::vector<MeshGroup> appendFaceBasedSurfaceGeometry(
+      const Entity &item, double displayPrecision = 0.) {
     const auto fail = [&](std::string reason) -> std::vector<MeshGroup> {
       faceBasedSurfaceErrors_[item.id] = std::move(reason);
       return {};
     };
     constexpr size_t faceBudget = 65536;
-    const auto sets = asList(argAt(item, 0));
+    const auto sets = item.type == "IFCFACETEDBREP" ? asList(&item.args).first(1)
+                                                    : asList(argAt(item, 0));
     if (sets.empty() || sets.size() > faceBudget)
       return fail("Invalid or excessive connected face sets");
 
@@ -4493,7 +4686,7 @@ private:
           continue;
         }
         std::string reason;
-        auto triangles = readPlanarSurfaceFace(*faceRef, reason);
+        auto triangles = readPlanarSurfaceFace(*faceRef, reason, displayPrecision);
         if (!triangles) {
           reject(std::move(reason));
           continue;
@@ -5535,7 +5728,132 @@ private:
     return true;
   }
 
-  std::vector<MeshGroup> appendBrepGeometry(const Entity &item) {
+  // Some exporters write each face with its own nearly coincident points,
+  // and subdivide only one side of a shared edge. Retry failed plain faceted
+  // shells using the authored precision, never bridging a missing face.
+  bool stitchFacetedShell(std::map<uint32_t, StyledFaceGroup> &groups,
+                          manifold::MeshGL64 &mesh,
+                          const std::map<std::array<float, 3>, uint32_t> &vertices,
+                          double precision) const {
+    if (!(precision > 0) || !std::isfinite(precision))
+      return false;
+    checkCancellation();
+    mesh.tolerance = precision;
+    mesh.Merge(); // Propose welds only along unmatched edges.
+    mesh.tolerance = 0;
+    std::vector<uint32_t> canonical(vertices.size());
+    std::iota(canonical.begin(), canonical.end(), 0u);
+    const auto root = [&](uint32_t v) {
+      while (canonical[v] != v) {
+        canonical[v] = canonical[canonical[v]];
+        v = canonical[v];
+      }
+      return v;
+    };
+    for (size_t i = 0; i < mesh.mergeFromVert.size(); ++i)
+      canonical[root(static_cast<uint32_t>(mesh.mergeFromVert[i]))] =
+          root(static_cast<uint32_t>(mesh.mergeToVert[i]));
+    mesh.mergeFromVert.clear();
+    mesh.mergeToVert.clear();
+    mesh.triVerts.clear();
+    const auto point = [&](uint32_t index) {
+      const auto *p = mesh.vertProperties.data() + 3 * size_t(index);
+      return glm::dvec3(p[0], p[1], p[2]);
+    };
+    for (uint32_t v = 0; v < canonical.size(); ++v) {
+      canonical[v] = root(v);
+      // Merge can suggest transitive welds or apply its own minimum
+      // tolerance. Enforce the IFC distance for every moved point.
+      if (glm::length(point(v) - point(canonical[v])) > precision)
+        return false;
+    }
+
+    using Edge = std::pair<uint32_t, uint32_t>;
+    std::set<Edge> open;
+    const auto addEdge = [&](uint32_t a, uint32_t b) {
+      return open.erase({b, a}) != 0 || open.emplace(a, b).second;
+    };
+    const auto normal = [](const TriangleVertices &t) {
+      const auto &p = t.positions;
+      return glm::cross(glm::dvec3(p[1]) - glm::dvec3(p[0]),
+                        glm::dvec3(p[2]) - glm::dvec3(p[0]));
+    };
+    size_t count = 0;
+    for (auto &[_, group] : groups) {
+      for (auto &triangle : group.triangles) {
+        if (++count % 1024 == 0)
+          checkCancellation();
+        const auto before = normal(triangle);
+        auto &ids = triangle.sourceVertexIds;
+        for (size_t i = 0; i < 3; ++i) {
+          auto &p = triangle.positions[i];
+          const uint32_t v = canonical[vertices.at({p.x, p.y, p.z})];
+          p = glm::vec3(point(v));
+          ids[i] = v + 1;
+        }
+        if (glm::dot(before, normal(triangle)) <= 0 ||
+            !addEdge(ids[0], ids[1]) || !addEdge(ids[1], ids[2]) ||
+            !addEdge(ids[2], ids[0]))
+          return false;
+      }
+    }
+    // For unmatched A->B, split only when a reverse boundary edge B->C
+    // already exists and C is strictly inside AB. Continue along the chain
+    // until the opposite sides have identical subdivisions.
+    size_t checks = 0;
+    for (auto &[_, group] : groups) {
+      auto &triangles = group.triangles;
+      for (size_t i = 0; i < triangles.size();) {
+        if (i % 1024 == 0)
+          checkCancellation();
+        const auto &triangle = triangles[i];
+        const auto &ids = triangle.sourceVertexIds;
+        bool split = false;
+        for (size_t j = 0; j < 3 && !split; ++j) {
+          const uint32_t a = ids[j], b = ids[(j + 1) % 3], d = ids[(j + 2) % 3];
+          if (!open.contains({a, b}))
+            continue;
+          const auto start = point(a - 1), edge = point(b - 1) - start;
+          uint32_t c = 0;
+          for (auto it = open.lower_bound({b, 0}); it != open.end() && it->first == b; ++it) {
+            if (++checks > 8000000)
+              return false;
+            const auto delta = point(it->second - 1) - start;
+            const double t = glm::dot(delta, edge) / glm::dot(edge, edge);
+            if (t <= 0 || t >= 1 || glm::length(delta - t * edge) > precision)
+              continue;
+            if (c != 0)
+              return false; // ambiguous seam
+            c = it->second;
+          }
+          if (!c)
+            continue;
+          const auto make = [&](uint32_t x, uint32_t y) {
+            return TriangleVertices{
+                {glm::vec3(point(x - 1)), glm::vec3(point(y - 1)), glm::vec3(point(d - 1))},
+                std::nullopt, {x, y, d}};
+          };
+          const auto left = make(a, c), right = make(c, b);
+          if (++count > 1000000 || glm::dot(normal(left), normal(triangle)) <= 0 ||
+              glm::dot(normal(right), normal(triangle)) <= 0 || !addEdge(a, c))
+            return false;
+          open.erase({a, b});
+          open.erase({b, c});
+          triangles[i] = right;
+          triangles.push_back(left);
+          split = true;
+        }
+        if (!split) {
+          for (uint32_t id : ids)
+            mesh.triVerts.push_back(id - 1);
+          ++i;
+        }
+      }
+    }
+    return open.empty();
+  }
+
+  std::vector<MeshGroup> appendBrepGeometry(const Entity &item, double precision) {
     const auto fail = [&](std::string reason) -> std::vector<MeshGroup> {
       conversionErrors_[item.id] = std::move(reason);
       return {};
@@ -5952,6 +6270,16 @@ private:
         return fail("Shell #" + std::to_string(shellRef) +
                     " has incorrect outer/void orientation or zero volume");
       manifold::Manifold solid(mesh);
+      if (!advanced && !hasVoids &&
+          solid.Status() != manifold::Manifold::Error::NoError &&
+          stitchFacetedShell(groups, mesh, vertices, precision)) {
+        // Validate the same welded positions, winding and connectivity that
+        // the renderer and any subsequent Boolean operation will consume.
+        solid = manifold::Manifold(mesh);
+        if (!(solid.Volume() > 0))
+          return fail("Shell #" + std::to_string(shellRef) +
+                      " has incorrect orientation or zero volume after stitching");
+      }
       if (solid.Status() != manifold::Manifold::Error::NoError ||
           solid.IsEmpty() || solid.Decompose().size() != 1)
         return fail("Shell #" + std::to_string(shellRef) +
@@ -6175,7 +6503,7 @@ private:
     return meshGroups;
   }
 
-  void appendSweptSolidGeometry() {
+  void appendSweptSolidGeometry(const std::unordered_map<uint32_t, double> &shapePrecision) {
     for (const auto id : sortedEntityIds_) {
       checkCancellation();
       const Entity *solid = entity(id);
@@ -6183,9 +6511,11 @@ private:
         continue;
       }
       std::optional<MeshGroup> group;
-      if (solid->type == "IFCEXTRUDEDAREASOLID")
-        group = appendExtrudedAreaSolidGeometry(*solid);
-      else if (solid->type == "IFCSWEPTDISKSOLID")
+      if (solid->type == "IFCEXTRUDEDAREASOLID") {
+        const auto precision = shapePrecision.find(id);
+        group = appendExtrudedAreaSolidGeometry(
+            *solid, precision == shapePrecision.end() ? 0. : precision->second);
+      } else if (solid->type == "IFCSWEPTDISKSOLID")
         group = appendSweptDiskGeometry(*solid);
       else if (solid->type == "IFCSWEPTDISKSOLIDPOLYGONAL")
         group = appendParametricSweptDiskGeometry(*solid);
@@ -6867,8 +7197,136 @@ private:
                                              : defaultColor());
   }
 
+  static double profileTwiceArea(std::span<const glm::vec3> loop) {
+    double area = 0.;
+    const glm::dvec3 origin(loop.front());
+    for (size_t i = 1; i + 1 < loop.size(); ++i)
+      area += glm::cross(glm::dvec3(loop[i]) - origin,
+                         glm::dvec3(loop[i + 1]) - origin).z;
+    return area;
+  }
+
+  // Insert the reversed boundary and the oriented cap. Each directed edge
+  // must occur exactly once with exactly one mate, including at a pinch.
+  // This rejects a filled void, a reversed lobe or a missing thin sliver
+  // even when its area is smaller than the triangulator's tolerance.
+  static bool matchesProfileBoundary(const ProfileLoops &loops,
+                                     std::span<const TriangleVertices> cap) {
+    std::set<std::array<float, 4>> edges;
+    std::map<std::array<float, 2>, std::vector<std::pair<double, bool>>> rays;
+    const bool outerCcw = profileTwiceArea(loops.front()) > 0;
+    for (size_t r = 0; r < loops.size(); ++r) {
+      const auto &loop = loops[r];
+      const bool reverse = (profileTwiceArea(loop) > 0) == ((r == 0) == outerCcw);
+      for (size_t i = 0; i < loop.size(); ++i) {
+        auto a = loop[i], b = loop[(i + 1) % loop.size()];
+        if (reverse)
+          std::swap(a, b);
+        if (edges.contains({b.x, b.y, a.x, a.y}) ||
+            !edges.insert({a.x, a.y, b.x, b.y}).second)
+          return false;
+        const auto d = glm::dvec2(b) - glm::dvec2(a);
+        rays[{a.x, a.y}].emplace_back(std::atan2(d.y, d.x), true);
+        rays[{b.x, b.y}].emplace_back(std::atan2(-d.y, -d.x), false);
+      }
+    }
+    // At a contact, entering and leaving edges must alternate around the
+    // point. Otherwise a lobe can double-cover another without crossing it.
+    for (auto &[point, incident] : rays) {
+      if (incident.size() <= 2)
+        continue;
+      std::ranges::sort(incident);
+      for (size_t i = 0; i < incident.size(); ++i)
+        if (incident[i].second == incident[(i + 1) % incident.size()].second)
+          return false;
+    }
+    for (const auto &triangle : cap)
+      for (size_t i = 0; i < 3; ++i) {
+        const auto &a = triangle.positions[i];
+        const auto &b = triangle.positions[(i + 1) % 3];
+        if (!edges.insert({a.x, a.y, b.x, b.y}).second)
+          return false;
+      }
+    for (auto [x, y, u, v] : edges)
+      if (!edges.contains({u, v, x, y}))
+        return false;
+    return true;
+  }
+
+  // A rounded export can retrace the same straight run as P-A-B-P, where
+  // A and B already lie on the incoming and outgoing segments at P. Remove
+  // only this zero-width detour, then validate the entire profile again.
+  static bool removeProfileRetrace(std::vector<glm::vec3> &loop, double tolerance) {
+    if (tolerance <= 0. || loop.size() < 6)
+      return false;
+    const auto nearSegment = [tolerance](glm::dvec3 p, glm::dvec3 a, glm::dvec3 b) {
+      const auto edge = b - a;
+      const double len2 = glm::dot(edge, edge);
+      if (len2 <= tolerance * tolerance)
+        return false;
+      const auto t = std::clamp(glm::dot(p - a, edge) / len2, 0., 1.);
+      return glm::length(p - (a + t * edge)) <= tolerance;
+    };
+    const size_t n = loop.size();
+    for (size_t i = 0; i < n; ++i) {
+      if (loop[i] != loop[(i + 3) % n])
+        continue;
+      const auto &p = loop[i], &a = loop[(i + 1) % n], &b = loop[(i + 2) % n];
+      if (!nearSegment(p, a, b) ||
+          !nearSegment(a, loop[(i + n - 1) % n], p) ||
+          !nearSegment(b, p, loop[(i + 4) % n]))
+        continue;
+      std::rotate(loop.begin(), loop.begin() + i, loop.end());
+      loop.erase(loop.begin(), loop.begin() + 3);
+      return true;
+    }
+    return false;
+  }
+
+  // Two independently sampled sections may share a full seam. A pair of
+  // opposite edges with the same endpoints can be cancelled if the combined
+  // outside boundary is simple. Partial overlaps and isolated contacts
+  // between composite members remain invalid.
+  std::vector<glm::vec3> joinedProfileBoundary(
+      std::span<const ProfileRegion> regions, double tolerance) const {
+    if (regions.size() != 2 || regions[0].loops.size() != 1 ||
+        regions[1].loops.size() != 1)
+      return {};
+    const auto &a = regions[0].loops[0];
+    auto b = regions[1].loops[0];
+    if (a.size() * b.size() > 8'000'000)
+      return {};
+    if ((profileTwiceArea(a) > 0) != (profileTwiceArea(b) > 0))
+      std::ranges::reverse(b);
+    // Sampled endpoints can round to adjacent floats. Keep any actual
+    // adjustment within the owning representation's length precision too.
+    const auto same = [tolerance](glm::vec3 p, glm::vec3 q) {
+      if (glm::length(glm::dvec3(p) - glm::dvec3(q)) > tolerance)
+        return false;
+      for (int axis = 0; axis < 3; ++axis)
+        if (p[axis] != q[axis] && std::nextafter(p[axis], q[axis]) != q[axis])
+          return false;
+      return true;
+    };
+    for (size_t i = 0; i < a.size(); ++i) {
+      checkCancellation();
+      for (size_t j = 0; j < b.size(); ++j) {
+        if (!same(a[i], b[(j + 1) % b.size()]) ||
+            !same(a[(i + 1) % a.size()], b[j]))
+          continue;
+        std::vector<glm::vec3> joined;
+        for (size_t k = 1; k <= a.size(); ++k)
+          joined.push_back(a[(i + k) % a.size()]);
+        for (size_t k = 2; k < b.size(); ++k)
+          joined.push_back(b[(j + k) % b.size()]);
+        return joined;
+      }
+    }
+    return {};
+  }
+
   std::optional<MeshGroup>
-  appendExtrudedAreaSolidGeometry(const Entity &solid) {
+  appendExtrudedAreaSolidGeometry(const Entity &solid, double tolerance) {
     const auto profileRef = firstRef(solid, 0);
     if (!profileRef)
       return std::nullopt;
@@ -6906,10 +7364,20 @@ private:
     caps.reserve(regions.size());
     boundaries.reserve(regions.size());
     for (auto &region : regions) {
-      for (auto &loop : region.loops)
+      for (auto &loop : region.loops) {
+        for (const auto &point : loop)
+          if (std::abs(point.z) > 1e-7f)
+            return fail(profileDescription(region.sourceId) + "area boundary is outside the profile XY plane");
         if (loop.size() > 3 && glm::length(loop.front() - loop.back()) < 1e-7f)
           loop.pop_back();
-      auto cap = triangulatePlanarLoops(region.loops);
+      }
+      const auto *source = entity(region.sourceId);
+      const bool arbitrary = source && (source->type == "IFCARBITRARYCLOSEDPROFILEDEF" ||
+                                        source->type == "IFCARBITRARYPROFILEDEFWITHVOIDS");
+      auto cap = triangulatePlanarLoops(region.loops, arbitrary);
+      if (!cap && arbitrary && region.loops.size() == 1 &&
+          removeProfileRetrace(region.loops.front(), tolerance))
+        cap = triangulatePlanarLoops(region.loops);
       if (!cap)
         return fail(profileDescription(region.sourceId) +
                     "could not triangulate the area; check for collapsed, intersecting or invalid outer and inner boundaries");
@@ -6917,10 +7385,18 @@ private:
       boundaries.emplace_back(region.loops);
     }
     if (regions.size() > 1 && !detail::validateIfcCompositeAreaRegions(boundaries, error, stop_)) {
-      std::string members;
-      for (const auto &region : regions)
-        members += " #" + std::to_string(region.sourceId);
-      return fail(profileDescription(*profileRef) + error + " (area members" + members + ")");
+      auto joined = joinedProfileBoundary(regions, tolerance);
+      auto cap = triangulatePlanarLoops({joined});
+      if (!cap) {
+        std::string members;
+        for (const auto &region : regions)
+          members += " #" + std::to_string(region.sourceId);
+        return fail(profileDescription(*profileRef) + error + " (area members" + members + ")");
+      }
+      regions.resize(1);
+      regions.front().loops.front() = std::move(joined);
+      caps.resize(1);
+      caps.front() = std::move(*cap);
     }
 
     const auto placed = [&](glm::vec3 point) {
@@ -6946,15 +7422,7 @@ private:
       // transforms. Reversing the extrusion reverses both wall directions.
       for (size_t ring = 0; ring < region.loops.size(); ++ring) {
         auto &loop = region.loops[ring];
-        double signedArea = 0.0;
-        const glm::dvec3 origin(loop.front());
-        for (size_t i = 0; i < loop.size(); ++i) {
-          const auto a = glm::dvec3(loop[i]) - origin;
-          const auto b = glm::dvec3(loop[(i + 1) % loop.size()]) - origin;
-          if (std::abs(loop[i].z) > 1e-7f)
-            return fail(profileDescription(region.sourceId) + "area boundary is outside the profile XY plane");
-          signedArea += a.x * b.y - b.x * a.y;
-        }
+        const double signedArea = profileTwiceArea(loop);
         const bool exteriorCcw = extrusion.z > 0;
         if ((signedArea > 0) != ((ring == 0) == exteriorCcw))
           std::ranges::reverse(loop);
@@ -7011,6 +7479,9 @@ private:
     manifold::MeshGL64 mesh;
     std::map<std::array<float, 3>, uint32_t> vertices;
     for (const auto &group : groups) {
+      checkCancellation();
+      if (!canUseAsSolid(group))
+        return std::nullopt;
       const auto range = std::ranges::find(model_.meshRanges, group.meshId,
                                            &dotbim::MeshRange::meshId);
       if (range == model_.meshRanges.end())
@@ -7021,6 +7492,8 @@ private:
       mesh.runOriginalID.push_back(original);
       for (size_t i = range->firstIndex;
            i < size_t(range->firstIndex) + range->indexCount; ++i) {
+        if ((i & 4095u) == 0)
+          checkCancellation();
         const auto &p = model_.vertices[model_.indices[i]].position;
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
           return std::nullopt;
@@ -7042,25 +7515,66 @@ private:
     return solid;
   }
 
-  std::optional<manifold::Manifold>
-  evaluateSolid(uint32_t ref, std::unordered_set<uint32_t> &visiting) {
+  bool validBoundingBox(const Entity *box) const {
+    if (!box || box->type != "IFCBOUNDINGBOX" || box->args.list.size() != 4)
+      return false;
+    const auto cornerRef = refValue(argAt(*box, 0));
+    const auto *corner = cornerRef ? entity(*cornerRef) : nullptr;
+    if (!corner || corner->type != "IFCCARTESIANPOINT")
+      return false;
+    const auto coords = asList(argAt(*corner, 0));
+    if (coords.size() != 3)
+      return false;
+    for (size_t axis = 0; axis < 3; ++axis) {
+      const auto coordinate = numberValue(&coords[axis]);
+      const auto extent = numberValue(argAt(*box, axis + 1));
+      if (!coordinate || !std::isfinite(*coordinate) ||
+          !extent || !std::isfinite(*extent) || *extent <= 0)
+        return false;
+    }
+    return true;
+  }
+
+  std::optional<manifold::Manifold> evaluateSolid(uint32_t ref) {
     if (const auto cached = solidCache_.find(ref); cached != solidCache_.end())
       return cached->second;
-    if (failedSolids_.contains(ref))
+    if (solidErrors_.contains(ref))
       return std::nullopt;
-    if (visiting.size() >= 128u || !visiting.insert(ref).second) {
-      conversionErrors_[ref] = "Cyclic or excessive Boolean nesting";
-      return std::nullopt;
+
+    // A clipped wall may have hundreds of successive half-space cuts. Walk
+    // dependencies on the heap, preserving operand order and shared results.
+    std::vector<uint32_t> pending{ref};
+    std::unordered_set<uint32_t> visiting{ref};
+    while (!pending.empty()) {
+      checkCancellation();
+      const auto current = pending.back();
+      if (const auto operand = evaluateSolidNode(current)) {
+        if (const auto failure = solidErrors_.find(*operand);
+            failure != solidErrors_.end()) {
+          // Share the original diagnostic, even for arbitrarily deep DAGs.
+          solidErrors_.emplace(current, failure->second);
+        } else if (visiting.insert(*operand).second) {
+          pending.push_back(*operand);
+          continue;
+        } else {
+          solidErrors_.emplace(current, std::make_shared<const std::string>(
+              "Cyclic Boolean operand #" + std::to_string(*operand)));
+        }
+      }
+      visiting.erase(current);
+      pending.pop_back();
     }
-    struct VisitGuard {
-      std::unordered_set<uint32_t> &set;
-      uint32_t id;
-      ~VisitGuard() { set.erase(id); }
-    } guard{visiting, ref};
-    const auto fail =
-        [&](std::string reason) -> std::optional<manifold::Manifold> {
-      conversionErrors_[ref] = std::move(reason);
-      failedSolids_.insert(ref);
+    if (const auto cached = solidCache_.find(ref); cached != solidCache_.end())
+      return cached->second;
+    return std::nullopt;
+  }
+
+  // Return the next dependency without a solid, or finish this node by
+  // caching its solid or failure.
+  std::optional<uint32_t> evaluateSolidNode(uint32_t ref) {
+    const auto fail = [&](std::string reason) -> std::optional<uint32_t> {
+      solidErrors_.emplace(ref,
+                           std::make_shared<const std::string>(std::move(reason)));
       return std::nullopt;
     };
     const auto *item = entity(ref);
@@ -7081,7 +7595,7 @@ private:
             "Solid operand is not a closed, consistently oriented manifold: " +
             item->type + " #" + std::to_string(ref));
       solidCache_.emplace(ref, *result);
-      return result;
+      return std::nullopt;
     }
     const auto operation = enumValue(argAt(*item, 0)).value_or("");
     if (operation != "UNION" && operation != "DIFFERENCE" &&
@@ -7092,10 +7606,10 @@ private:
     const auto first = firstRef(*item, 1), second = firstRef(*item, 2);
     if (!first || !second)
       return fail("Missing Boolean operand reference");
-    auto a = evaluateSolid(*first, visiting);
-    if (!a)
-      return fail("Failed first operand #" + std::to_string(*first) + ": " +
-                  conversionErrors_[*first]);
+    const auto left = solidCache_.find(*first);
+    if (left == solidCache_.end())
+      return first;
+    const auto *a = &left->second;
     const auto *bEntity = entity(*second);
     std::optional<manifold::Manifold> result;
     if (bEntity && (bEntity->type == "IFCHALFSPACESOLID" ||
@@ -7153,18 +7667,8 @@ private:
       if (bEntity->type == "IFCBOXEDHALFSPACE") {
         const auto enclosureRef = firstRef(*bEntity, 2);
         const auto *box = enclosureRef ? entity(*enclosureRef) : nullptr;
-        const auto cornerRef = box ? firstRef(*box, 0) : std::nullopt;
-        const auto *corner = cornerRef ? entity(*cornerRef) : nullptr;
-        if (!box || box->type != "IFCBOUNDINGBOX" || !corner ||
-            corner->type != "IFCCARTESIANPOINT" ||
-            asList(argAt(*corner, 0)).size() != 3 ||
-            readNumberList(argAt(*corner, 0)).size() != 3)
+        if (!validBoundingBox(box))
           return fail("Invalid boxed half-space enclosure");
-        for (size_t axis : {1u, 2u, 3u}) {
-          auto dimension = numberValue(argAt(*box, axis));
-          if (!dimension || !std::isfinite(*dimension) || *dimension <= 0)
-            return fail("Invalid boxed half-space enclosure dimensions");
-        }
         // Enclosure is a search hint, not an extra clipping boundary.
       }
       if (bEntity->type == "IFCPOLYGONALBOUNDEDHALFSPACE") {
@@ -7265,14 +7769,13 @@ private:
       for (auto original : result->GetMeshGL64().runOriginalID)
         solidColors_.try_emplace(original, color);
     } else {
-      auto b = evaluateSolid(*second, visiting);
-      if (!b)
-        return fail("Failed second operand #" + std::to_string(*second) + ": " +
-                    conversionErrors_[*second]);
-      result = a->Boolean(*b, operation == "UNION" ? manifold::OpType::Add
-                              : operation == "DIFFERENCE"
-                                  ? manifold::OpType::Subtract
-                                  : manifold::OpType::Intersect);
+      const auto right = solidCache_.find(*second);
+      if (right == solidCache_.end())
+        return second;
+      const auto op = operation == "UNION"        ? manifold::OpType::Add
+                      : operation == "DIFFERENCE" ? manifold::OpType::Subtract
+                                                  : manifold::OpType::Intersect;
+      result = a->Boolean(right->second, op);
     }
     if (result->Status() != manifold::Manifold::Error::NoError)
       return fail("Boolean kernel rejected the result");
@@ -7282,7 +7785,7 @@ private:
           styleColorByItem_.at(ref);
     }
     solidCache_.emplace(ref, *result);
-    return result;
+    return std::nullopt;
   }
 
   std::vector<MeshGroup>
@@ -7659,6 +8162,9 @@ private:
     bool gatheredGuides{};
     bool invalidGuideScope{};
     RepresentationUse use{RepresentationUse::Drawable};
+    bool incompleteFacetedCutter{};
+    bool hasDrawableBody{};
+    std::vector<uint32_t> boundingBoxes;
     struct Guide {
       uint32_t id, context;
       glm::mat4 transform;
@@ -7939,6 +8445,13 @@ private:
       // Discard its instances so it cannot silently alter the host solid.
       instances.resize(originalSize);
       reportGeometryIssue(ref, product, "Representation reference walk exceeds its budget");
+    } else if (walk.incompleteFacetedCutter) {
+      // The box fast path has no product diagnostics to inspect. Discard
+      // the entire cutter here so neither path subtracts a partial solid.
+      instances.resize(originalSize);
+    } else if (!walk.hasDrawableBody) {
+      for (const auto box : walk.boundingBoxes)
+        reportGeometryIssue(box, product, "Bounding box without a drawable Body representation");
     }
   }
 
@@ -8057,27 +8570,23 @@ private:
     }
     if (source->type == "IFCBOOLEANRESULT" ||
         source->type == "IFCBOOLEANCLIPPINGRESULT") {
-      if (!groupsByItem_.contains(ref) && !failedSolids_.contains(ref)) {
-        std::unordered_set<uint32_t> operands;
-        if (auto solid = evaluateSolid(ref, operands)) {
+      if (!groupsByItem_.contains(ref)) {
+        if (auto solid = evaluateSolid(ref)) {
           auto groups = appendSolidMesh(
               *solid, styleColorByItem_.contains(ref)
                           ? std::optional(styleColorByItem_.at(ref))
                           : std::nullopt);
           if (!groups.empty())
             groupsByItem_[ref] = std::move(groups);
-          else
-            conversionErrors_[ref] =
-                "Boolean result contains no drawable geometry";
         }
       }
       if (groupsByItem_.contains(ref))
         instances.push_back({ref, transform, curveColor});
+      else if (const auto failure = solidErrors_.find(ref);
+               failure != solidErrors_.end())
+        reportGeometryIssue(ref, product, *failure->second);
       else
-        reportGeometryIssue(ref, product,
-                            conversionErrors_.contains(ref)
-                                ? conversionErrors_.at(ref)
-                                : "Boolean conversion failed");
+        reportGeometryIssue(ref, product, "Boolean result contains no drawable geometry");
       return;
     }
     if (source->type == "IFCSURFACEOFLINEAREXTRUSION" ||
@@ -8136,6 +8645,18 @@ private:
       else
         reportGeometryIssue(ref, product, conversionErrors_.at(ref));
       return;
+    }
+    if (source->type == "IFCFACETEDBREP") {
+      const auto recovery = faceBasedSurfaceErrors_.find(ref);
+      if (walk.use == RepresentationUse::OpeningCutter &&
+          (!groupsByItem_.contains(ref) || recovery != faceBasedSurfaceErrors_.end()))
+        walk.incompleteFacetedCutter = true;
+      if (recovery != faceBasedSurfaceErrors_.end() && groupsByItem_.contains(ref)) {
+        reportGeometryIssue(ref, product, recovery->second);
+        if (walk.use == RepresentationUse::Drawable)
+          instances.push_back({ref, transform, curveColor});
+        return;
+      }
     }
     if (source->type == "IFCFACEBASEDSURFACEMODEL") {
       if (walk.use == RepresentationUse::OpeningCutter)
@@ -8199,6 +8720,19 @@ private:
       const auto identifier = stringValue(argAt(*source, 1)).value_or("");
       const auto representationType = stringValue(argAt(*source, 2)).value_or("");
       using geometry::detail::serviceRouteTokenEquals;
+      const auto items = asList(argAt(*source, 3));
+      // A Box next to the Body is a spatial hint. Never draw it as a
+      // substitute solid or hide a missing body, even if the Box comes first.
+      if (items.size() == 1 && items.front().kind == StepValue::Kind::Ref &&
+          serviceRouteTokenEquals(identifier, "Box") &&
+          serviceRouteTokenEquals(representationType, "BoundingBox") &&
+          validBoundingBox(entity(items.front().ref))) {
+        if (!walk.budget.visit(walk.visiting.size()))
+          walk.exceeded = true;
+        else
+          walk.boundingBoxes.push_back(items.front().ref);
+        return;
+      }
       if (serviceRouteTokenEquals(representationType, "Curve2D")) {
         presentation.authoredServiceAxis = false;
       } else if (serviceRouteTokenEquals(identifier, "Axis") &&
@@ -8206,7 +8740,8 @@ private:
                   serviceRouteTokenEquals(representationType, "MappedRepresentation"))) {
         presentation.authoredServiceAxis = true;
       }
-      for (const auto &item : asList(argAt(*source, 3))) {
+      const auto before = instances.size();
+      for (const auto &item : items) {
         if (walk.exceeded) return;
         if (item.kind == StepValue::Kind::Ref)
           collectGeometryInstances(item.ref, transform, instances, walk,
@@ -8217,6 +8752,8 @@ private:
           reportGeometryIssue(ref, product,
                               "Invalid representation item reference");
       }
+      if (instances.size() > before && serviceRouteTokenEquals(identifier, "Body"))
+        walk.hasDrawableBody = true;
       return;
     }
 
@@ -8428,7 +8965,6 @@ private:
       return false;
     std::vector<manifold::Manifold> cuts;
     std::unordered_set<uint32_t> cutOrigins;
-    std::unordered_set<uint32_t> visiting;
     const auto inverseHost = glm::inverse(placement);
     for (auto openingId : openings->second) {
       const auto *opening = entity(openingId);
@@ -8456,7 +8992,7 @@ private:
           return false;
       }
       for (const auto &instance : openingInstances) {
-        auto cut = evaluateSolid(instance.geometryId, visiting);
+        auto cut = evaluateSolid(instance.geometryId);
         const auto transform = solidTransform(
             (relative ? *relative : inverseHost * openingPlacement) * instance.transform);
         if (!cut || !transform)
@@ -8468,13 +9004,15 @@ private:
     }
     std::vector<std::pair<manifold::Manifold, glm::vec4>> results;
     for (const auto &instance : instances) {
-      auto host = evaluateSolid(instance.geometryId, visiting);
+      auto host = evaluateSolid(instance.geometryId);
       const auto transform = solidTransform(instance.transform);
       if (!host || !transform)
         return false;
       *host = host->Transform(*transform);
-      for (const auto &cut : cuts)
+      for (const auto &cut : cuts) {
+        checkCancellation();
         *host = host->Boolean(cut, manifold::OpType::Subtract);
+      }
       if (host->Status() != manifold::Manifold::Error::NoError)
         return false;
       const auto &groups = groupsByItem_.at(instance.geometryId);
@@ -8704,8 +9242,7 @@ private:
       for (const auto &corner : boxCorners(box->second))
         if (!includePoint(glm::dvec3(corner))) return std::nullopt;
     } else {
-      std::unordered_set<uint32_t> visiting;
-      const auto solid = evaluateSolid(instance.geometryId, visiting);
+      const auto solid = evaluateSolid(instance.geometryId);
       if (!solid || solid->IsEmpty()) return std::nullopt;
       const auto mesh = solid->GetMeshGL64();
       for (size_t i = 0; i < mesh.vertProperties.size(); i += mesh.numProp) {
@@ -8836,6 +9373,7 @@ private:
   float importScale_{1.0f};
   std::stop_token stop_;
   ProfileSchema profileSchema_{};
+  SurfaceRecovery recovery_;
   RevisionSourceEvidence *revision_{};
   LengthUnitMetadata unitMetadata_{};
   float unitScale_{1.0f};
@@ -8863,7 +9401,8 @@ private:
       contextualGeometry_{};
   std::unordered_map<uint32_t, bool> sectionedCurveDependencies_{};
   std::unordered_map<uint32_t, manifold::Manifold> solidCache_{};
-  std::unordered_set<uint32_t> failedSolids_{};
+  // A shape can fail as a solid yet still have its own drawable diagnostics.
+  std::unordered_map<uint32_t, std::shared_ptr<const std::string>> solidErrors_{};
   std::unordered_map<uint32_t, std::string> conversionErrors_{};
   std::unordered_map<uint32_t, std::string> faceBasedSurfaceErrors_{};
   std::unordered_map<uint32_t, glm::vec4> solidColors_{};
@@ -8887,24 +9426,25 @@ detail::SemanticStep detail::ReadSemanticStep(std::string_view text,
 }
 
 Model LoadFromStep(std::string_view stepText, float importScale,
-                   std::stop_token stop) {
+                   std::stop_token stop, SurfaceRecovery recovery) {
   container::util::checkModelImportCancellation(stop);
   return IfcModelBuilder(parseEntities(stepText, stop), importScale, stop,
-                        profileSchema(stepText, stop)).build();
+                        profileSchema(stepText, stop), recovery).build();
 }
 
 Model LoadRevisionFromStep(std::string_view stepText, RevisionSourceEvidence &evidence,
-                           std::stop_token stop) {
+                           std::stop_token stop, SurfaceRecovery recovery) {
   container::util::checkModelImportCancellation(stop);
   RevisionSourceEvidence captured;
   auto model = IfcModelBuilder(parseEntities(stepText, stop), 1.0f, stop,
-                               profileSchema(stepText, stop), &captured).build();
+                               profileSchema(stepText, stop), recovery, &captured).build();
   evidence = std::move(captured);
   return model;
 }
 
 Model LoadFromFile(const std::filesystem::path &path, float importScale,
-                   std::stop_token stop, util::ContentFingerprint* sourceFingerprint) {
+                   std::stop_token stop, util::ContentFingerprint* sourceFingerprint,
+                   SurfaceRecovery recovery) {
   container::util::checkModelImportCancellation(stop);
   std::ifstream file(path, std::ios::binary);
   if (!file) {
@@ -8912,7 +9452,7 @@ Model LoadFromFile(const std::filesystem::path &path, float importScale,
                              container::util::pathToUtf8(path));
   }
   const auto text = bim_import::readText(file, stop);
-  auto model = LoadFromStep(text, importScale, stop);
+  auto model = LoadFromStep(text, importScale, stop, recovery);
   if (sourceFingerprint) {
     const auto* bytes = reinterpret_cast<const unsigned char*>(text.data());
     *sourceFingerprint = util::FingerprintContent({bytes, text.size()}, stop);

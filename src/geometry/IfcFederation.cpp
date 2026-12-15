@@ -507,7 +507,7 @@ IfcFederationSource LoadIfcFederationSource(const std::filesystem::path& path,
   IfcFederationSource result{.path = path};
   RevisionSourceEvidence evidence;
   result.model = LoadRevisionFromStep(readVerifiedSource(path, expected, result.fingerprint, stop),
-                                      evidence, stop);
+                                      evidence, stop, SurfaceRecovery::Display);
   if (result.model.elements.empty() || result.model.indices.empty() || result.model.vertices.empty())
     throw std::runtime_error("The native IFC source has no drawable geometry to federate.");
   result.commonFromProjectMetres = evidence.commonFromProjectMeters;
