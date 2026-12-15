@@ -589,12 +589,11 @@ public:
         differentFrameGuides_(differentFrameGuides) {}
   ParametricCurve read(uint32_t id, double spiralLength = 0,
                        CurveWitness witness = {});
-  ParametricCurve readImpl(uint32_t id, double spiralLength,
-                           CurveWitness witness);
   std::vector<std::array<glm::dvec3, 3>> sectionedMesh(uint32_t id);
   Surface surface(uint32_t id);
   std::vector<Surface> surfaceCharts(uint32_t id);
   ProfileTransform2D profileTransform(uint32_t id);
+  CurveFrame linearProduct(const Entity &placement);
   ParametricCurve centerLineCurve(uint32_t id,
                                   std::vector<IfcCenterLineSegment> &segments);
 
@@ -626,19 +625,25 @@ private:
       throw std::runtime_error("Mismatched curve direction dimension");
     return normalized({v[0], v[1], v.size() == 3 ? v[2] : 0});
   }
-  CurveFrame placement(uint32_t id, unsigned &dimension);
   std::pair<double, glm::dvec3>
   distanceExpression(const Entity &, const ParametricCurve &, uint32_t basisId);
+  CurveFrame placement(uint32_t id, unsigned &dimension);
+  CurveFrame legacyAlignment(const Entity &curve, const Entity &distance);
   ParametricCurve polyline(const Entity &,
                           std::vector<IfcCenterLineSegment> *centerLine = nullptr,
                           IndexedSectionTags *sectionTags = nullptr);
   ParametricCurve spline(const Entity &);
-  ParametricCurve trimmed(const Entity &);
+  ParametricCurve readImpl(uint32_t id, double spiralLength,
+                           CurveWitness witness);
+  const Entity &enterCurve(uint32_t id);
+  void leaveCurve();
+  ParametricCurve applyTrim(const Entity &, ParametricCurve basis);
   ParametricCurve segment(const Entity &, bool polynomialProfile = false);
   ParametricCurve composite(const Entity &,
                             std::optional<uint32_t> uvBasis = {},
                             std::vector<IfcCenterLineSegment> *centerLine = nullptr);
   ParametricCurve alignment(const Entity &);
+  uint32_t horizontalBasis(uint32_t id) const;
   ParametricCurve spiral(const Entity &, double length);
   ParametricCurve offset(const Entity &);
   ParametricCurve pcurve(const Entity &, CurveWitness);
@@ -672,10 +677,120 @@ private:
   std::stop_token stop_;
   std::span<const uint32_t> guides_, differentFrameGuides_;
   std::unordered_set<uint32_t> visiting_;
+  std::vector<const Entity *> curvePath_;
   size_t nodes_{0};
   size_t sourcePoints_{0};
   bool meshing_{false};
+  bool draftPlacement_{false};
 };
+
+// IFC4.1 encoded the alignment's plan, grade and distance expression
+// separately. Evaluate the requested station directly without tessellation.
+CurveFrame Reader::legacyAlignment(const Entity &curve, const Entity &distance) {
+  const auto &plan = referenced(curve, 0);
+  if (curve.type != "IFCALIGNMENTCURVE" || plan.type != "IFCALIGNMENT2DHORIZONTAL" ||
+      distance.type != "IFCDISTANCEEXPRESSION" || !angle_ || *angle_ <= 0)
+    throw std::runtime_error("Unsupported legacy linear reference");
+  const double station = number(arg(distance, 0));
+  const bool horizontal = boolean(arg(distance, 4));
+  if (!horizontal && !omitted(arg(curve, 1)))
+    throw std::runtime_error("Unsupported 3D legacy alignment distance");
+  const double startStation = omitted(arg(plan, 0)) ? 0. : number(arg(plan, 0));
+  double remaining = station - startStation;
+  CurveFrame frame;
+  bool found = false;
+  for (const auto &entry : list(arg(plan, 1))) {
+    container::util::checkModelImportCancellation(stop_);
+    const auto &segment = get(reference(&entry));
+    const auto &path = referenced(segment, 3);
+    if (segment.type != "IFCALIGNMENT2DHORIZONTALSEGMENT" ||
+        (path.type != "IFCLINESEGMENT2D" && path.type != "IFCCIRCULARARCSEGMENT2D"))
+      throw std::runtime_error("Unsupported legacy alignment segment");
+    const double length = number(arg(path, 2));
+    if (length <= 0 || remaining < 0)
+      throw std::runtime_error("Invalid legacy alignment station");
+    if (remaining > length) {
+      remaining -= length;
+      continue;
+    }
+    const auto start = point(reference(arg(path, 0)));
+    if (start.second != 2)
+      throw std::runtime_error("Expected a planar alignment start");
+    const double heading = number(arg(path, 1)) * *angle_;
+    frame.origin = start.first;
+    frame.x = {std::cos(heading), std::sin(heading), 0};
+    frame.y = glm::cross(frame.z, frame.x);
+    if (path.type == "IFCCIRCULARARCSEGMENT2D") {
+      const double radius = number(arg(path, 3));
+      if (radius <= 0)
+        throw std::runtime_error("Invalid legacy alignment radius");
+      const double turn = remaining / (boolean(arg(path, 4)) ? radius : -radius);
+      const auto mid = heading + turn * .5;
+      frame.origin += 2. * radius * std::sin(std::abs(turn) * .5) *
+                      glm::dvec3(std::cos(mid), std::sin(mid), 0);
+      frame.x = {std::cos(heading + turn), std::sin(heading + turn), 0};
+      frame.y = glm::cross(frame.z, frame.x);
+    } else {
+      frame.origin += remaining * frame.x;
+    }
+    found = true;
+    break;
+  }
+  if (!found)
+    throw std::runtime_error("Station outside legacy alignment");
+  if (!omitted(arg(curve, 1))) {
+    const auto &vertical = referenced(curve, 1);
+    if (vertical.type != "IFCALIGNMENT2DVERTICAL")
+      throw std::runtime_error("Invalid vertical alignment");
+    found = false;
+    for (const auto &entry : list(arg(vertical, 0))) {
+      container::util::checkModelImportCancellation(stop_);
+      const auto &grade = get(reference(&entry));
+      const double offset = station - number(arg(grade, 3));
+      if (offset < 0 || offset > number(arg(grade, 4)))
+        continue;
+      if (grade.type != "IFCALIGNMENT2DVERSEGLINE")
+        throw std::runtime_error("Unsupported vertical alignment segment");
+      frame.origin.z = number(arg(grade, 5)) + offset * number(arg(grade, 6));
+      found = true;
+      break;
+    }
+    if (!found)
+      throw std::runtime_error("Station outside legacy grade");
+  }
+  const auto shift = [&](size_t i) {
+    return omitted(arg(distance, i)) ? 0. : number(arg(distance, i));
+  };
+  frame.origin += shift(1) * frame.y + shift(2) * frame.z + shift(3) * frame.x;
+  return frame;
+}
+
+CurveFrame Reader::linearProduct(const Entity &product) {
+  const auto count = product.args.list.size();
+  if (count == 4 || (count == 5 && !omitted(arg(product, 1)))) {
+    // Some transitional files prepend PlacementRelTo to the IFC4.1 fields.
+    const size_t first = count - 4;
+    auto frame = legacyAlignment(referenced(product, first), referenced(product, first + 1));
+    if (!omitted(arg(product, first + 2))) {
+      const auto &orientation = referenced(product, first + 2);
+      if (orientation.type != "IFCORIENTATIONEXPRESSION")
+        throw std::runtime_error("Expected legacy orientation expression");
+      frame.x = direction(reference(arg(orientation, 0)), 3);
+      frame.z = direction(reference(arg(orientation, 1)), 3);
+      frame.y = normalized(glm::cross(frame.z, frame.x));
+      frame.x = glm::cross(frame.y, frame.z);
+    }
+    return frame;
+  }
+  draftPlacement_ = count == 5 && omitted(arg(product, 1)) && omitted(arg(product, 2));
+  if (!draftPlacement_ && count != 3)
+    throw std::runtime_error("Invalid linear placement layout");
+  const auto &axis = referenced(product, draftPlacement_ ? 3 : 1);
+  if (axis.type != "IFCAXIS2PLACEMENTLINEAR")
+    throw std::runtime_error("Expected a linear placement axis");
+  unsigned dimension = 0;
+  return placement(axis.id, dimension);
+}
 
 CurveFrame Reader::placement(uint32_t id, unsigned &dimension) {
   const auto &e = get(id);
@@ -690,6 +805,8 @@ CurveFrame Reader::placement(uint32_t id, unsigned &dimension) {
       throw std::runtime_error("Undefined linear placement frame");
     f.origin = base->origin + offsets.x * base->y + offsets.y * base->z +
                offsets.z * base->x;
+    // Keep authored axes (e.g. already oriented rail tessellation) and
+    // inherit the tangent frame for unspecified directions.
     f.z = omitted(arg(e, 1)) ? base->z : direction(reference(arg(e, 1)), 3);
     f.x = omitted(arg(e, 2)) ? base->x : direction(reference(arg(e, 2)), 3);
     dimension = 3;
@@ -698,12 +815,21 @@ CurveFrame Reader::placement(uint32_t id, unsigned &dimension) {
       throw std::runtime_error("Unsupported curve placement " + e.type);
     auto p = point(reference(arg(e, 0)));
     dimension = e.type == "IFCAXIS2PLACEMENT2D" ? 2 : 3;
-    if (p.second != dimension)
+    // Early infrastructure exports sometimes encoded horizontal axes with
+    // explicit zero Z components in both the point and direction.
+    const bool planar3D = draftPlacement_ && dimension == 2 && p.second == 3 &&
+                          p.first.z == 0;
+    if (p.second != dimension && !planar3D)
       throw std::runtime_error("Mismatched curve placement dimension");
     f.origin = p.first;
     if (dimension == 2) {
       if (!omitted(arg(e, 1)))
-        f.x = direction(reference(arg(e, 1)), 2);
+        f.x = direction(reference(arg(e, 1)), p.second);
+      if (planar3D) {
+        if (f.x.z != 0)
+          throw std::runtime_error("Nonplanar draft curve axis");
+        dimension = 3;
+      }
     } else {
       if (!omitted(arg(e, 1)))
         f.z = direction(reference(arg(e, 1)), 3);
@@ -1000,19 +1126,12 @@ ParametricCurve Reader::polyline(
   return r;
 }
 
-ParametricCurve Reader::trimmed(const Entity &e) {
+ParametricCurve Reader::applyTrim(const Entity &e, ParametricCurve basis) {
   const bool sense = boolean(arg(e, 3));
   const auto preference = enumeration(arg(e, 4));
   if (preference != "PARAMETER" && preference != "CARTESIAN" &&
       preference != "UNSPECIFIED")
     throw std::runtime_error("Invalid trimming preference");
-  double spiralLength = 0;
-  // Trims provide the finite extent required by sine/cosine spiral definitions.
-  for (size_t i : {size_t(1), size_t(2)})
-    for (const auto &v : list(arg(e, i), 2))
-      if (v.text == "IFCPARAMETERVALUE" && v.list.size() == 1)
-        spiralLength += i == 1 ? -number(&v.list[0]) : number(&v.list[0]);
-  auto basis = read(reference(arg(e, 0)), std::abs(spiralLength));
   const auto trim = [&](const StepValue *values) {
     std::optional<double> parameter, cartesian;
     std::optional<glm::dvec3> cartesianPoint;
@@ -1100,7 +1219,7 @@ ParametricCurve Reader::centerLineCurve(
     const auto &basis = referenced(e, 0);
     if (basis.type != "IFCLINE" && basis.type != "IFCCIRCLE")
       throw std::runtime_error("Centerline trim must use a line or a circle");
-    auto curve = trimmed(e);
+    auto curve = applyTrim(e, read(basis.id));
     if (curve.dimension != 2 || !curve.domain)
       throw std::runtime_error("Centerline curve must be bounded and two dimensional");
     const auto [first, last] = *curve.domain;
@@ -1356,6 +1475,8 @@ ParametricCurve Reader::segment(const Entity &e, bool polynomialProfile) {
       return samples;
     };
   }
+  if (!length.parameter && !polynomialProfile)
+    clipped.constantSpeed = 1;
   CurveFrame inverse;
   inverse.x = {frame->x.x, frame->y.x, frame->z.x};
   inverse.y = {frame->x.y, frame->y.y, frame->z.y};
@@ -1483,6 +1604,10 @@ ParametricCurve Reader::composite(const Entity &e,
   ParametricCurve c;
   c.domain = {{0, extent}};
   c.dimension = dimension;
+  if (std::ranges::all_of(pieces->parts, [](const auto &part) {
+        return part.constantSpeed == 1.0;
+      }))
+    c.constantSpeed = 1;
   for (size_t i = 0; i < pieces->parts.size(); ++i) {
     const double start = i ? pieces->ends[i - 1] : 0;
     if (i)
@@ -1554,7 +1679,23 @@ Reader::distanceExpression(const Entity &e, const ParametricCurve &basis,
     throw std::runtime_error(
         "Offset distance expression has an incompatible basis curve");
   const double origin = basis.domain ? basis.domain->first : 0;
-  const double t = toParameter(basis, measure(arg(e, 0)), origin);
+  // Gradient and cant use the horizontal basis parameter. Integrating their
+  // elevated 3D paths would move the station backwards on every grade.
+  const auto along = measure(arg(e, 0));
+  const auto horizontal = along.parameter || draftPlacement_
+                              ? basisId : horizontalBasis(basisId);
+  double t;
+  if (horizontal != basisId && basis.domain) {
+    const auto plan = read(horizontal);
+    // Exporters round the end referent and vertical profile independently.
+    // Compare the residual in length units, not in curve parameters.
+    const auto extent = curveLength(plan, origin, basis.domain->second, tolerance_ * .01);
+    t = extent && along.value >= *extent && along.value - *extent <= tolerance_
+            ? basis.domain->second
+            : toParameter(plan, along, origin);
+  } else {
+    t = toParameter(basis, along, origin);
+  }
   if (basis.domain && !basis.period &&
       (t < basis.domain->first || t > basis.domain->second))
     throw std::runtime_error("Offset station outside basis curve domain");
@@ -4343,6 +4484,16 @@ std::vector<std::array<glm::dvec3, 3>> Reader::sectionedMesh(uint32_t id) {
   return triangles;
 }
 
+uint32_t Reader::horizontalBasis(uint32_t id) const {
+  for (unsigned depth = 0; get(id).type == "IFCGRADIENTCURVE" ||
+                           get(id).type == "IFCSEGMENTEDREFERENCECURVE"; ++depth) {
+    if (depth >= 64)
+      throw std::runtime_error("Cyclic alignment base");
+    id = reference(arg(get(id), 2));
+  }
+  return id;
+}
+
 ParametricCurve Reader::alignment(const Entity &e) {
   const uint32_t baseId = reference(arg(e, 2));
   auto base = read(baseId);
@@ -4352,15 +4503,7 @@ ParametricCurve Reader::alignment(const Entity &e) {
   if ((gradient && base.dimension != 2) || (!gradient && base.dimension != 3))
     throw std::runtime_error("Alignment base dimension mismatch");
   // Gradient and cant parameters remain those of the original horizontal base.
-  uint32_t horizontalId = baseId;
-  std::unordered_set<uint32_t> horizontalReferences;
-  while (get(horizontalId).type == "IFCGRADIENTCURVE" ||
-         get(horizontalId).type == "IFCSEGMENTEDREFERENCECURVE") {
-    if (!horizontalReferences.insert(horizontalId).second ||
-        horizontalReferences.size() > 64)
-      throw std::runtime_error("Cyclic alignment base");
-    horizontalId = reference(arg(get(horizontalId), 2));
-  }
+  const auto horizontalId = horizontalBasis(baseId);
   auto horizontal = horizontalId == baseId ? base : read(horizontalId);
   if (!horizontal.domain || horizontal.dimension != 2)
     throw std::runtime_error("Alignment requires a bounded horizontal base");
@@ -4627,36 +4770,81 @@ ParametricCurve Reader::alignment(const Entity &e) {
 
 ParametricCurve Reader::read(uint32_t id, double spiralLength,
                              CurveWitness witness) {
-  return sharedCurve(readImpl(id, spiralLength, witness));
+  // Format the path only once. Rethrowing from a handler at every level can
+  // exhaust the Windows stack before a depth error reaches the importer.
+  if (!curvePath_.empty())
+    return readImpl(id, spiralLength, witness);
+  try {
+    return readImpl(id, spiralLength, witness);
+  } catch (const std::runtime_error &error) {
+    std::string context;
+    for (const auto *e : curvePath_)
+      context += e->type + " #" + std::to_string(e->id) + ": ";
+    while (!curvePath_.empty())
+      leaveCurve();
+    throw std::runtime_error(context + error.what());
+  }
+}
+
+const Entity &Reader::enterCurve(uint32_t id) {
+  container::util::checkModelImportCancellation(stop_);
+  if (++nodes_ > 4096 || visiting_.size() >= 64)
+    throw std::runtime_error(
+        "Excessive curve reference depth or component count");
+  const auto &e = get(id);
+  if (!visiting_.insert(id).second)
+    throw std::runtime_error("Cyclic curve reference #" + std::to_string(id));
+  curvePath_.push_back(&e);
+  return e;
+}
+
+void Reader::leaveCurve() {
+  visiting_.erase(curvePath_.back()->id);
+  curvePath_.pop_back();
 }
 
 ParametricCurve Reader::readImpl(uint32_t id, double spiralLength,
                                  CurveWitness witness) {
-  if (++nodes_ > 4096 || visiting_.size() >= 64)
-    throw std::runtime_error(
-        "Excessive curve reference depth or component count");
-  if (!visiting_.insert(id).second)
-    throw std::runtime_error("Cyclic curve reference #" + std::to_string(id));
-  struct Visit {
-    std::unordered_set<uint32_t> &set;
-    uint32_t id;
-    ~Visit() { set.erase(id); }
-  } visit{visiting_, id};
-  const auto &e = get(id);
-  try {
+  // Walk trim parents iteratively and apply their parameter intervals from
+  // the inside out. Every parent still counts toward the graph limits.
+  const size_t start = curvePath_.size();
+  const Entity *base = &enterCurve(id);
+  while (base->type == "IFCTRIMMEDCURVE") {
+    const auto &trim = *base;
+    base = &enterCurve(reference(arg(trim, 0)));
+    witness = {};
+    // The innermost trim supplies the finite extent of a sine/cosine spiral.
+    spiralLength = 0;
+    for (size_t i : {size_t(1), size_t(2)})
+      for (const auto &v : list(arg(trim, i), 2))
+        if (v.text == "IFCPARAMETERVALUE" && v.list.size() == 1)
+          spiralLength += i == 1 ? -number(&v.list[0]) : number(&v.list[0]);
+    spiralLength = std::abs(spiralLength);
+  }
+  const auto evaluate = [&](const Entity &e) -> ParametricCurve {
     if (e.type == "IFCPOLYLINE" || e.type == "IFCINDEXEDPOLYCURVE")
       return polyline(e);
     if (e.type == "IFCBSPLINECURVEWITHKNOTS" ||
         e.type == "IFCRATIONALBSPLINECURVEWITHKNOTS")
       return spline(e);
-    if (e.type == "IFCTRIMMEDCURVE")
-      return trimmed(e);
     if (e.type == "IFCCURVESEGMENT")
       return segment(e);
     if (e.type == "IFCCOMPOSITECURVE" ||
         e.type == "IFCCOMPOSITECURVEONSURFACE" ||
         e.type == "IFCBOUNDARYCURVE" || e.type == "IFCOUTERBOUNDARYCURVE")
       return composite(e);
+    if (draftPlacement_ && e.type == "IFCGRADIENTCURVE" &&
+        arg(e, 0) && arg(e, 0)->kind == StepValue::Kind::Ref) {
+      // RC2 used BaseCurve first. A single segment positioned directly on
+      // its horizontal parent is already a spatial curve in that frame.
+      const auto &base = referenced(e, 0);
+      const auto &profile = get(reference(&list(arg(e, 1), 1).front()));
+      if (base.type != "IFCCOMPOSITECURVE" || profile.type != "IFCCURVESEGMENT" ||
+          referenced(profile, 1).type != "IFCAXIS2PLACEMENTLINEAR" ||
+          reference(&list(arg(base, 0), 1).front()) != reference(arg(profile, 4)))
+        throw std::runtime_error("Unsupported draft gradient profile");
+      return read(profile.id);
+    }
     if (e.type == "IFCGRADIENTCURVE" || e.type == "IFCSEGMENTEDREFERENCECURVE")
       return alignment(e);
     if (e.type == "IFCOFFSETCURVE2D" || e.type == "IFCOFFSETCURVE3D" ||
@@ -4865,10 +5053,14 @@ ParametricCurve Reader::readImpl(uint32_t id, double spiralLength,
       return read(pc.id, 0, {&c, witness.endpoints});
     }
     throw std::runtime_error("Unsupported curve family " + e.type);
-  } catch (const std::runtime_error &error) {
-    throw std::runtime_error(e.type + " #" + std::to_string(id) + ": " +
-                             error.what());
+  };
+  auto curve = sharedCurve(evaluate(*base));
+  leaveCurve();
+  while (curvePath_.size() > start) {
+    curve = applyTrim(*curvePath_.back(), std::move(curve));
+    leaveCurve();
   }
+  return curve;
 }
 
 } // namespace
@@ -4919,6 +5111,19 @@ bool isCurveEntity(std::string_view type) {
                              "IFCSEGMENTEDREFERENCECURVE",
                              "IFCCURVESEGMENT"};
   return std::ranges::find(types, type) != types.end();
+}
+std::optional<CurveFrame>
+readIfcLinearPlacement(const std::unordered_map<uint32_t, Entity> &entities,
+                       uint32_t id, double units, std::optional<double> angle,
+                       std::stop_token stop) {
+  const auto it = entities.find(id);
+  if (it == entities.end() || it->second.type != "IFCLINEARPLACEMENT")
+    return std::nullopt;
+  try {
+    return Reader(entities, units, angle, stop).linearProduct(it->second);
+  } catch (const std::runtime_error &) {
+    return std::nullopt;
+  }
 }
 std::optional<ProfileTransform2D>
 readIfcProfileTransform(const std::unordered_map<uint32_t, Entity> &entities,

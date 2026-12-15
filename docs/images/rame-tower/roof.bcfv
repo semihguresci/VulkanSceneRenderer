@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<VisualizationInfo Guid="b8f74966-c738-4cb7-85e0-8dcb9cb22ac6">
+  <Components>
+    <Selection>
+    </Selection>
+    <Visibility DefaultVisibility="true">
+      <Exceptions>
+        <Component IfcGuid="1HjJ9ZeM59sfW63mseumzN"/>
+        <Component IfcGuid="3Y_EQLkvT3uQZCOZyQzz4v"/>
+        <Component IfcGuid="0H$X18Vqb8Qe_C2emaRdQi"/>
+        <Component IfcGuid="3YtHIpWMjCWhnuChMg9BQu"/>
+        <Component IfcGuid="3Zu5NKygH4de9XYLq8aQ3z"/>
+        <Component IfcGuid="06H6uFVrbBYA7AMwtfqLc1"/>
+        <Component IfcGuid="1HIP8i6bv2ZgqoT5rVdKQ4"/>
+        <Component IfcGuid="1ifoD$XzLB9f403WS$979A"/>
+        <Component IfcGuid="15hVgw2sHAqh5Epkjm1q1_"/>
+        <Component IfcGuid="0bjT5QD2rEVQxuE2q5YCXn"/>
+        <Component IfcGuid="34bvO1OeP0ORG7QhEbhC5e"/>
+        <Component IfcGuid="0M8j0iL8P1tOIHqIadZckX"/>
+        <Component IfcGuid="0$Ud3oLV54eQs0rx4$lqBs"/>
+        <Component IfcGuid="0gP4AalZDFR9Mi$jwkqZNO"/>
+        <Component IfcGuid="1OHKM8GETCSAW3zIZMJ6kb"/>
+        <Component IfcGuid="1VUquY_lf1FQp7K7wLDJpk"/>
+        <Component IfcGuid="0NppzIhrzEthN2iIx3xJGM"/>
+        <Component IfcGuid="2lKb4Su4L94Q2Du_chrCYL"/>
+        <Component IfcGuid="3UCMcsEv94ygqPHwzMhohy"/>
+        <Component IfcGuid="3p4H9h4m55Ag7fMD0ES1Wu"/>
+        <Component IfcGuid="0Dz5mq7_b5sPDJXJDiifYW"/>
+        <Component IfcGuid="2I2eKbNAf32xwxMeNKrC1q"/>
+      </Exceptions>
+    </Visibility>
+  </Components>
+  <PerspectiveCamera>
+    <CameraViewPoint>
+      <X>-1</X>
+      <Y>-11</Y>
+      <Z>20</Z>
+    </CameraViewPoint>
+    <CameraDirection>
+      <X>0.52120596170425415</X>
+      <Y>0.77949249744415283</Y>
+      <Z>-0.34747058153152466</Z>
+    </CameraDirection>
+    <CameraUpVector>
+      <X>0.19313801825046539</X>
+      <Y>0.2888486385345459</Y>
+      <Z>0.93769097328186035</Z>
+    </CameraUpVector>
+    <FieldOfView>29</FieldOfView>
+    <AspectRatio>1.51282048</AspectRatio>
+  </PerspectiveCamera>
+</VisualizationInfo>

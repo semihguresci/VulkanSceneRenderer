@@ -1325,10 +1325,27 @@ bool appendMesh(Model &model, const Json &mesh, uint32_t meshId,
 }
 
 bool appendBasisCurves(Model &model, const Json &curves, uint32_t meshId,
-                       std::string_view context, std::stop_token stop) {
-  const std::vector<glm::vec3> points = readPoints(curves, context, stop);
+                       std::string_view context, std::stop_token stop,
+                       glm::vec3 &localOrigin) {
+  auto points = readPoints(curves, context, stop);
   if (points.size() < 2u) {
     return false;
+  }
+
+  // Survey coordinates can have float spacing wider than the stroke. Keep
+  // each such curve local, using a float-exact anchor for its instances and
+  // subtracting it from the original doubles before rounding the endpoints.
+  constexpr float minTubeRadius = .01f;
+  const auto magnitude = glm::abs(points.front());
+  if (std::max({magnitude.x, magnitude.y, magnitude.z}) *
+          std::numeric_limits<float>::epsilon() >= minTubeRadius) {
+    localOrigin = points.front();
+    const auto &source = curves.at("points");
+    for (size_t i = 0; i < points.size(); ++i) {
+      if ((i % 4096u) == 0u)
+        container::util::checkModelImportCancellation(stop);
+      points[i] = glm::vec3(*readDVec3(source[i]) - glm::dvec3(localOrigin));
+    }
   }
 
   std::vector<size_t> curveVertexCounts;
@@ -1361,7 +1378,7 @@ bool appendBasisCurves(Model &model, const Json &curves, uint32_t meshId,
 
   const auto [center, radius] = computeBounds(points, stop);
   const float tubeRadius =
-      radius > 0.0f ? std::clamp(radius * 0.004f, 0.01f, 0.05f) : 0.02f;
+      radius > 0.0f ? std::clamp(radius * 0.004f, minTubeRadius, 0.05f) : 0.02f;
   return appendPolylineGeometry(model, points, curveVertexCounts, meshId,
                                 tubeRadius, stop);
 }
@@ -1989,6 +2006,7 @@ struct SceneBuilder {
   std::stop_token stop;
   std::unordered_map<std::string, SemanticDrawable> semanticDrawables{};
   std::unordered_map<std::string_view, BoundaryEndpoint> boundaryEndpoints{};
+  std::unordered_map<uint32_t, glm::vec3> curveOrigins{};
 };
 
 std::string_view spaceBoundaryReference(const Json &boundary, const char *role) {
@@ -2169,7 +2187,11 @@ bool appendGeometryIfNeeded(SceneBuilder &builder, const std::string &key,
   if (key.starts_with("mesh:")) {
     appended = appendMesh(builder.model, geometry, meshId, context, builder.stop);
   } else if (key.starts_with("curve:")) {
-    appended = appendBasisCurves(builder.model, geometry, meshId, context, builder.stop);
+    glm::vec3 origin(0.f);
+    appended = appendBasisCurves(builder.model, geometry, meshId, context, builder.stop,
+                                 origin);
+    if (appended && origin != glm::vec3(0.f))
+      builder.curveOrigins.emplace(meshId, origin);
   }
   if (!appended) {
     return false;
@@ -2360,6 +2382,16 @@ void appendElement(SceneBuilder &builder, const std::string &geometryKey,
     element.authoredPlacement = drawable->second.placement;
   } else {
     element.authoredPlacement.emplace();
+  }
+  if (const auto it = builder.curveOrigins.find(element.meshId);
+      it != builder.curveOrigins.end()) {
+    auto &authored = element.authoredPlacement->rendererWorldFromLocal;
+    if (authored) {
+      *authored = glm::translate(*authored, glm::dvec3(it->second));
+      element.transform = glm::mat4(*authored);
+    } else {
+      element.transform = glm::translate(element.transform, it->second);
+    }
   }
   element.properties = inheritedProperties(chain, builder.graph.nodes, builder.stop);
   builder.model.elements.push_back(std::move(element));

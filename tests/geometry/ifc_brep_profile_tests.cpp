@@ -5280,6 +5280,29 @@ TEST(IfcBrep,
   }
 }
 
+TEST(IfcBrep, MissingAssociatedGeometryRequiresAnExplicitMasterForDisplay) {
+  using container::geometry::ifc::SurfaceRecovery;
+  for (const std::string wrapper : {"IFCINTERSECTIONCURVE", "IFCSURFACECURVE"}) {
+    StepBuilder step;
+    const auto shell = step.prism({square}, {0, 0, 0}, 4, true);
+    auto &source = step.definitions;
+    const auto edge = source.find("=IFCEDGECURVE(");
+    ASSERT_NE(edge, std::string::npos);
+    const auto begin = source.find(',', source.find(',', edge) + 1) + 1;
+    const auto length = source.find(',', begin) - begin;
+    const auto curve = source.substr(begin, length);
+    const auto wrapped = step.add(wrapper + "(" + curve + ",$,.CURVE3D.)");
+    source.replace(begin, length, wrapped);
+    auto text = fixture(source + "#10=IFCADVANCEDBREP(" + shell + ");");
+    EXPECT_TRUE(LoadFromStep(text).elements.empty());
+    const auto display = LoadFromStep(text, 1.f, {}, SurfaceRecovery::Display);
+    EXPECT_EQ(display.importReport.completeness, ImportCompleteness::Partial);
+    EXPECT_NEAR(volume(display), 64., 1e-5);
+    text.replace(text.find(".CURVE3D."), 9, ".PCURVE_S1.");
+    EXPECT_TRUE(LoadFromStep(text, 1.f, {}, SurfaceRecovery::Display).elements.empty());
+  }
+}
+
 TEST(IfcBrep, PlanarFacesRetainHolesAndBrepFaceStyles) {
   for (bool advanced : {false, true}) {
     StepBuilder step;
@@ -5409,6 +5432,74 @@ TEST(IfcBrep, DisplayFacesPreserveTouchingHoleAndRejectCrossedLoop) {
     area += glm::cross(b - a, c - a).z / 2.;
   }
   EXPECT_NEAR(area, 7., 1e-6);
+}
+
+TEST(IfcBooleanDisplay, FlushCutCancelsOnlyOverlappingOppositeSheets) {
+  using container::geometry::ifc::SurfaceRecovery;
+  const auto cut = [](std::string edge, std::string precision,
+                      SurfaceRecovery recovery) {
+    const auto source = fixture(
+        "#2=IFCCARTESIANPOINT((0.,0.,1.));"
+        "#3=IFCAXIS2PLACEMENT3D(#2,$,$);"
+        "#4=IFCPLANE(#3);"
+        "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);"
+        "#6=IFCEXTRUDEDAREASOLID(#5,$,$,2.);"
+        "#7=IFCCARTESIANPOINT((0.,-2.));"
+        "#8=IFCCARTESIANPOINT((" + edge + ",-2.));"
+        "#9=IFCCARTESIANPOINT((" + edge + ",2.));"
+        "#10=IFCCARTESIANPOINT((0.,2.));"
+        "#11=IFCPOLYLINE((#7,#8,#9,#10,#7));"
+        "#12=IFCPOLYGONALBOUNDEDHALFSPACE(#4,.F.,#3,#11);"
+        "#13=IFCBOOLEANCLIPPINGRESULT(.DIFFERENCE.,#6,#12);"
+        "#14=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3," + precision +
+        ",#3,$);", "#13", "'Body','Clipping'", "#14");
+    const auto model = LoadFromStep(source, 1.f, {}, recovery);
+    complete(model);
+    double area = 0.;
+    for (size_t i = 0; i < model.indices.size(); i += 3) {
+      const glm::dvec3 a = model.vertices.at(model.indices.at(i)).position;
+      const glm::dvec3 b = model.vertices.at(model.indices.at(i + 1)).position;
+      const glm::dvec3 c = model.vertices.at(model.indices.at(i + 2)).position;
+      area += glm::length(glm::cross(b - a, c - a)) * .5;
+    }
+    return area;
+  };
+  // An almost flush notch across a 2 m cube leaves a 1 µm film at x=1.
+  // Its opposing sheets add 4 m² while hardly changing the enclosed volume.
+  // The portion of the original side below z=1 must remain visible.
+  EXPECT_NEAR(cut("0.999999", "1.E-4", SurfaceRecovery::Display), 22., 1.e-4);
+  EXPECT_NEAR(cut("0.999999", "1.E-4", SurfaceRecovery::Strict), 26., 1.e-4);
+  EXPECT_NEAR(cut("0.999999", "1.E-7", SurfaceRecovery::Display), 26., 1.e-4);
+  EXPECT_NEAR(cut("0.999999", "$", SurfaceRecovery::Display), 26., 1.e-4);
+  // Even a very coarse context must not cancel a 0.1 mm feature.
+  EXPECT_NEAR(cut("0.9999", "0.1", SurfaceRecovery::Display), 26.0002, 1.e-4);
+}
+
+TEST(IfcBooleanDisplay, KeepsThinOperandAndOppositeFaceAcrossAnAirGap) {
+  using container::geometry::ifc::SurfaceRecovery;
+  // A 2 µm sheet sits across a 3 µm gap from the cube's right side.
+  // Neither its own two faces nor the facing sides of the gap are residue.
+  const auto source = fixture(
+      "#2=IFCCARTESIANPOINT((1.000004,0.,0.));"
+      "#3=IFCAXIS2PLACEMENT3D(#2,$,$);"
+      "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);"
+      "#6=IFCEXTRUDEDAREASOLID(#5,$,$,2.);"
+      "#7=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,0.000002,2.);"
+      "#8=IFCEXTRUDEDAREASOLID(#7,#3,$,2.);"
+      "#13=IFCBOOLEANRESULT(.UNION.,#6,#8);"
+      "#14=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-4,#3,$);",
+      "#13", "'Body','CSG'", "#14");
+  const auto model = LoadFromStep(source, 1.f, {}, SurfaceRecovery::Display);
+  complete(model);
+  double area = 0.;
+  for (size_t i = 0; i < model.indices.size(); i += 3) {
+    const glm::dvec3 a = model.vertices.at(model.indices.at(i)).position;
+    const glm::dvec3 b = model.vertices.at(model.indices.at(i + 1)).position;
+    const glm::dvec3 c = model.vertices.at(model.indices.at(i + 2)).position;
+    if (a.x > .5)
+      area += std::abs(glm::cross(b - a, c - a).x) * .5;
+  }
+  EXPECT_NEAR(area, 12., 1.e-5);
 }
 
 TEST(IfcBrep, DisplaySurfacesNeverBecomeBooleanOperands) {
