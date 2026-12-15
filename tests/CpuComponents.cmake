@@ -73,6 +73,12 @@ add_custom_test(review_project_tests
     VulkanSceneRenderer_review_project)
 target_sources(review_project_tests PRIVATE tests/utility/review_object_session_tests.cpp)
 set_tests_properties(review_project_tests PROPERTIES LABELS "cpu;editor;project")
+add_custom_test(review_handoff_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/review_handoff_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_review_project nlohmann_json::nlohmann_json)
+target_sources(review_handoff_tests PRIVATE tests/utility/review_handoff_dependencies_tests.cpp)
+target_include_directories(review_handoff_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/utility)
+set_tests_properties(review_handoff_tests PROPERTIES LABELS "cpu;editor;project" TIMEOUT 90)
 if(Python3_Interpreter_FOUND)
     foreach(check IN ITEMS selected_catalog_tests selected_overlay_tests)
         add_test(NAME ${check} COMMAND "${Python3_EXECUTABLE}" -B
@@ -83,6 +89,10 @@ if(Python3_Interpreter_FOUND)
         "${CMAKE_SOURCE_DIR}/tests/validation/review_project_validator_tests.py"
         --validator "$<TARGET_FILE:ReviewProjectValidator>")
     set_tests_properties(review_project_validator_tests PROPERTIES LABELS "cpu;project;cli" TIMEOUT 120)
+    add_test(NAME review_handoff_cli_tests COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_SOURCE_DIR}/tests/validation/review_handoff_tests.py"
+        --validator "$<TARGET_FILE:ReviewProjectValidator>" --output "${TEST_RESULTS_DIR}/review-handoff")
+    set_tests_properties(review_handoff_cli_tests PROPERTIES LABELS "cpu;project;cli" TIMEOUT 120)
 endif()
 
 add_custom_test(bim_construction_schedule_tests

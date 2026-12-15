@@ -56,7 +56,7 @@ target_link_libraries(app PRIVATE
 | Component | Public headers under `Container/` | Additional requirements |
 | --- | --- | --- |
 | `Foundation` | `ContainerCore.h`, `utility/ContentFingerprint.h`, `utility/ModelImportCancellation.h` | None |
-| `ReviewProject` | `utility/ReviewProject.h`, `utility/ReviewObjectSession.h`, `utility/BimConstructionSchedule.h`, `utility/BimTakeoff.h`, `utility/InspectionCharacteristics.h` | Foundation and nlohmann_json 3.12.0 |
+| `ReviewProject` | `utility/ReviewProject.h`, `utility/ReviewObjectSession.h`, `utility/ReviewHandoff.h`, `utility/BimConstructionSchedule.h`, `utility/BimTakeoff.h`, `utility/InspectionCharacteristics.h` | Foundation and nlohmann_json 3.12.0 |
 | `Clock` | `robotics/SimClock.h` | None |
 | `Drive` | `robotics/DifferentialDrive.h` | GLM 1.0.3 with `glm::glm-header-only` |
 
@@ -103,6 +103,16 @@ read or saved. Use `FingerprintReviewProject` for in-memory change detection.
 Handle filesystem and I/O exceptions separately from inspection results.
 For an `Indeterminate` inspection, check the returned reason before exporting
 measurements or inspection results to CSV.
+
+For [portable review folders](collect-project.md), call
+`PreviewReviewHandoff(path, includeMedia, stop, expected)`. The optional
+`expected` fingerprint guards the saved project revision. Inspect the
+returned files and diagnostics. Pass the unchanged plan to
+`CollectReviewHandoff(plan, newFolder, stop, progress)` when `ready` is true.
+The callback runs on the calling thread during copy. The function returns
+the new project path after verification and publication. Use
+`VerifyReviewHandoff(folder)` to check a relocated copy. Check both `valid`
+and `complete` before relying on every recorded asset being present.
 
 `ReviewObjectSession` owns the authored objects on one calling thread. Use
 `restore(project.sceneObjects)` on open, `select(id)` to target a node and

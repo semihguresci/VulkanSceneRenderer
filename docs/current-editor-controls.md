@@ -289,9 +289,12 @@ In **Project sources**, use **Attach BCF reference…** to link a local `.bcf`
 or `.bcfzip` archive. **Save Project** records the link. Use the BCF Topics
 panel to open the archive.
 
-Move the project together with its source files, glTF dependencies, and
-attached BCF archives. The project stores relative paths where possible and
-verifies source bytes on open. **Project sources** lists unavailable files and
+To move a saved review, choose **File → Collect Project…**. Select whether to
+include recordings, preview the files and collect into a new folder. Use
+**Verify folder** at the destination, then open `review.vsrproject`. See
+[Collect Project](collect-project.md) for missing files and offline checks.
+The project stores relative paths where possible and verifies source bytes on
+open. **Project sources** lists unavailable files and
 unresolved selections.
 Choose **Relink source** and inspect the replacement. Matching bytes can restore
 the saved selection. A changed source requires **Use as new revision** and keeps

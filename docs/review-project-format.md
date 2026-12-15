@@ -120,6 +120,10 @@ Keep an original copy when working with an older reader.
 
 ### Read-only validator
 
+For folder previews, collection and offline verification, see
+[Collect Project](collect-project.md). Only the explicit `--collect-handoff`
+operation writes a new folder. The validation modes below remain read-only.
+
 The [CLI](../tools/review_project_validator.cpp) and the installed SDK's
 `container::util::ValidateReviewProjectFile(path, inspectLocal)` share the
 native reader with `LoadReviewProject`. Build from the repository root with

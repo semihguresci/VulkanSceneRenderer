@@ -35,6 +35,8 @@ if(NOT CONTAINER_RUNTIME_ONLY)
         utility/BimConstructionSchedule.cpp
         utility/BimTakeoff.cpp
         utility/InspectionCharacteristics.cpp
+        utility/ReviewHandoff.cpp
+        utility/ReviewHandoffDependencies.cpp
         utility/ReviewProject.cpp
         utility/ReviewObjectSession.cpp
         utility/ReviewProjectLocalInspection.cpp

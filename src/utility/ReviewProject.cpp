@@ -1635,7 +1635,8 @@ Json ReadDocument(const fs::path &path, ContentFingerprint *fingerprint, Project
   }
 }
 
-std::string EncodeReviewProject(const ReviewProject &project, const fs::path &directory, int indent) {
+std::string EncodeReviewProject(const ReviewProject &project, const fs::path &directory, int indent,
+                                uint32_t *encodedVersion = nullptr) {
   ValidateProject(project);
   Json sources = Json::array();
   Json annotations = Json::array();
@@ -1658,6 +1659,7 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
   if (!project.inspectionEvidence.empty()) version = kInspectionEvidenceVersion;
   if (project.cameraLayout && HasHeldArchiveEnd(*project.cameraLayout)) version = kArchiveEndVersion;
   if (project.takeoff) version = kTakeoffVersion;
+  if (encodedVersion) *encodedVersion = version;
   Json root{{"format", kFormat}, {"version", version}, {"sources", std::move(sources)},
                   {"viewpointXml", project.viewpointXml}, {"viewpointStateXml", project.viewpointStateXml},
                   {"selection", project.selection ? WriteSelection(*project.selection) : Json(nullptr)},
@@ -1920,6 +1922,11 @@ ReviewProject ReadReviewProject(const fs::path &path, ContentFingerprint *fileFi
 
 ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFingerprint) {
   return ReadReviewProject(path, fileFingerprint, {});
+}
+
+std::string detail::EncodeCollectedProject(const ReviewProject &project, uint32_t &version) {
+  // All owners have already been assigned paths relative to the handoff root.
+  return EncodeReviewProject(project, fs::current_path(), 2, &version);
 }
 
 ReviewProjectValidation ValidateReviewProjectFile(const fs::path &path, bool inspectLocal) {

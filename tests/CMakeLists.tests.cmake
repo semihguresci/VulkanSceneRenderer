@@ -2058,6 +2058,14 @@ if(WIN32 AND Python3_Interpreter_FOUND)
     set_tests_properties(bim_takeoff_gpu_regression PROPERTIES
         LABELS "editor;bim;project;requires-vulkan;requires-display"
         TIMEOUT 420 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+    add_test(NAME review_handoff_gpu_regression
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/tests/validation/review_handoff_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>" --validator "$<TARGET_FILE:ReviewProjectValidator>"
+            --output "${TEST_RESULTS_DIR}/review-handoff-gpu")
+    set_tests_properties(review_handoff_gpu_regression PROPERTIES
+        LABELS "editor;project;requires-vulkan;requires-display"
+        TIMEOUT 420 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
 endif()
 
 add_custom_test(gui_scene_node_authoring_tests

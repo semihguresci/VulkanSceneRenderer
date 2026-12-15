@@ -92,6 +92,8 @@ steelworks, neighbouring streets, and ponds.
 - **Editing:** hierarchy and transform tools, material and texture editing,
   animation playback, authored cameras, undo/redo, glTF merging and portable
   glTF/GLB saving.
+  [Collect Project](docs/collect-project.md) gathers a saved review, local models,
+  textures, BCF references and optional recordings into a verifiable folder.
 - **BIM:** native STEP IFC, IFCX and dotBIM loading, element/property inspection,
   spatial browsing, clipping, measurement, schedules and coordination tools.
   [IFC quantity takeoff](docs/ifc-quantity-takeoff.md) traces authored totals

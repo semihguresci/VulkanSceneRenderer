@@ -94,6 +94,8 @@ struct LightIntensityView;
 }
 namespace container::geometry::vdb { struct ImportOptions; }
 namespace container::util {
+struct ReviewHandoffPlan;
+struct ReviewHandoffVerification;
 struct SiteGeologyData;
 struct NeuralCaptureFit;
 struct SiteSectionGeologyResult;
@@ -431,6 +433,24 @@ struct ReviewProjectRequest {
   std::string sourceKey;
 };
 
+struct ReviewHandoffRequest {
+  enum class Action { Preview, Collect, Verify, Cancel };
+  Action action{};
+  uint64_t generation{};
+  std::filesystem::path directory;
+  bool includeMedia{};
+};
+
+struct ReviewHandoffUiState {
+  uint64_t generation{};
+  bool canPreview{}, stopping{};
+  std::optional<ReviewHandoffRequest::Action> running;
+  uint64_t copiedBytes{};
+  std::shared_ptr<const util::ReviewHandoffPlan> preview;
+  std::shared_ptr<const util::ReviewHandoffVerification> verification;
+  std::string publishedProject, verifiedDirectory, diagnostic;
+};
+
 enum class ReviewInspectionCommand { AddCharacteristic, AttachMeasurement, AttachSurvey, ExportCsv, RemoveCharacteristic };
 
 struct ReviewInspectionRequest {
@@ -521,6 +541,7 @@ struct ReviewProjectRelinkUiState {
 };
 
 struct ReviewProjectUiState {
+  ReviewHandoffUiState handoff;
   std::string path;
   bool busy{};
   bool canSave{};
@@ -1613,6 +1634,9 @@ public:
   [[nodiscard]] std::optional<ReviewProjectRequest> consumeReviewProjectRequest() {
     return std::exchange(reviewProjectRequest_, std::nullopt);
   }
+  [[nodiscard]] std::optional<ReviewHandoffRequest> consumeReviewHandoffRequest() {
+    return std::exchange(reviewHandoffRequest_, std::nullopt);
+  }
   void setReviewInspectionUiState(ReviewInspectionUiState state);
   [[nodiscard]] std::optional<ReviewInspectionRequest> consumeReviewInspectionRequest() {
     return std::exchange(reviewInspectionRequest_, std::nullopt);
@@ -2435,6 +2459,9 @@ private:
   std::optional<std::string> sceneSaveRequest_{};
   std::optional<std::string> linkedSceneSaveRequest_{};
   ReviewProjectUiState reviewProjectUiState_{};
+  struct ReviewHandoffPanel;
+  std::shared_ptr<ReviewHandoffPanel> reviewHandoffPanel_;
+  std::optional<ReviewHandoffRequest> reviewHandoffRequest_;
   ReviewSceneObjectControls reviewSceneObjectControls_;
   std::optional<ReviewProjectRequest> reviewProjectRequest_{};
   ReviewInspectionUiState reviewInspectionUiState_;
@@ -2714,6 +2741,8 @@ private:
   void drawBcfArchiveMerge();
   void openReviewProjectFileDialog(ReviewProjectCommand command);
   void drawReviewProjectFileDialog();
+  void openReviewHandoff();
+  void drawReviewHandoff();
   void openReviewProjectSources();
   void drawReviewProjectSources(const GuiPanelBounds &workArea);
   void drawReviewProjectRelinkDialog();

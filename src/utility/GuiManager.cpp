@@ -10848,6 +10848,9 @@ void GuiManager::drawSceneControls(
       ShowItemTooltip("Save source references and review context. Source asset edits use a model export.");
       if (ImGui::MenuItem("Save Project As…", nullptr, false, canSaveProject))
         openReviewProjectFileDialog(ReviewProjectCommand::Save);
+      if (ImGui::MenuItem("Collect Project…", nullptr, false, projectIdle))
+        openReviewHandoff();
+      ShowItemTooltip("Preview and collect the last saved project, or verify a handoff folder.");
       if (ImGui::MenuItem("Project sources"))
         openReviewProjectSources();
       if (ImGui::MenuItem("Project Recovery…"))
@@ -11061,6 +11064,7 @@ void GuiManager::drawSceneControls(
   drawDatasetRecipePanel();
   drawBimEquipmentPanel();
   drawReviewProjectFileDialog();
+  drawReviewHandoff();
   drawReviewProjectRelinkDialog();
   drawReviewRecoveryCenter(workArea);
   drawOpenModelDialog(workArea);

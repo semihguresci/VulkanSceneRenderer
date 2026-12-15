@@ -1,4 +1,5 @@
 #include "Container/utility/Platform.h"
+#include "Container/utility/ReviewHandoff.h"
 #include "Container/utility/ReviewProject.h"
 #include "../src/utility/MetadataPolicy.h"
 
@@ -15,6 +16,9 @@ namespace fs = std::filesystem;
 
 constexpr std::string_view kUsage =
     "Usage: ReviewProjectValidator [--trusted-metadata] [--inspect-local] FILE.vsrproject\n"
+    "       ReviewProjectValidator [--trusted-metadata] [--exclude-media] --preview-handoff FILE.vsrproject\n"
+    "       ReviewProjectValidator [--trusted-metadata] [--exclude-media] --collect-handoff FILE.vsrproject NEW_FOLDER\n"
+    "       ReviewProjectValidator [--trusted-metadata] --verify-handoff FOLDER\n"
     "Use --trusted-metadata only for trusted files that exceed the default metadata limits.\n"
     "Exit codes: 0 valid, 1 local issues, 2 invalid manifest, 3 input error, 64 usage error.\n";
 
@@ -58,22 +62,78 @@ int Report(const ReviewProjectValidation &result) {
   return code;
 }
 
+Json Digest(const std::optional<ContentFingerprint>& value) {
+  if (!value) return nullptr;
+  return {{"sha256", value->digest}, {"byteSize", value->byteSize}};
+}
+
+int Handoff(const fs::path& action, const fs::path& input, bool media, const fs::path& destination) {
+  const bool verify = action == "--verify-handoff";
+  Json output{{"schema", "container.review-handoff-report"}, {"version", 1},
+              {"action", pathToUtf8(action).substr(2)}};
+  int code = 1;
+  try {
+    if (verify) {
+      auto report = VerifyReviewHandoff(input);
+      output["valid"] = report.valid;
+      output["complete"] = report.complete;
+      output["totalBytes"] = report.totalBytes;
+      output["diagnostics"] = std::move(report.diagnostics);
+      if (report.valid) code = 0;
+    } else {
+      const auto plan = PreviewReviewHandoff(input, media);
+      output["ready"] = plan.ready;
+      output["complete"] = plan.complete;
+      output["totalBytes"] = plan.totalBytes;
+      output["includeMedia"] = plan.includeMedia;
+      output["projectVersion"] = plan.projectVersion;
+      output["diagnostics"] = plan.diagnostics;
+      auto& files = output["files"] = Json::array();
+      for (const auto& file : plan.files) {
+        files.push_back({{"pointer", file.pointer}, {"kind", file.kind},
+                         {"original", pathToUtf8(file.original)}, {"destination", file.destination},
+                         {"included", file.included}, {"required", file.required},
+                         {"fingerprint", Digest(file.fingerprint)}, {"expected", Digest(file.expected)},
+                         {"status", ReviewHandoffStatusName(file.status)}, {"diagnostic", file.diagnostic}});
+      }
+      if (plan.ready) {
+        if (action == "--collect-handoff")
+          output["project"] = pathToUtf8(CollectReviewHandoff(plan, destination));
+        code = 0;
+      }
+    }
+  } catch (const std::exception& error) {
+    output[verify ? "valid" : "ready"] = false;
+    output["complete"] = false;
+    output["diagnostics"] = Json::array({error.what()});
+  }
+  std::cout << output.dump(-1, ' ', false, Json::error_handler_t::replace) << '\n';
+  return code;
+}
+
 template <typename Char>
 int Run(int count, Char **args) {
   if (count == 2 && fs::path(args[1]) == "--help") {
     std::cout << kUsage;
     return 0;
   }
-  bool inspect = false;
+  bool inspect = false, media = true;
   for (int i = 1; i < count - 1; ++i) {
-    if (fs::path(args[i]) == "--inspect-local" && !inspect) inspect = true;
-    else if (fs::path(args[i]) == "--trusted-metadata" && !trustedMetadataLaunch) trustedMetadataLaunch = true;
+    const fs::path flag(args[i]);
+    const bool collect = flag == "--collect-handoff";
+    if (flag == "--inspect-local" && !inspect) inspect = true;
+    else if (flag == "--trusted-metadata" && !trustedMetadataLaunch) trustedMetadataLaunch = true;
+    else if (flag == "--exclude-media" && media) media = false;
+    else if (!inspect && (collect || flag == "--preview-handoff" || (media && flag == "--verify-handoff")) &&
+             count == i + (collect ? 3 : 2) && !pathToUtf8(args[i + 1]).starts_with("--") &&
+             (!collect || !pathToUtf8(args[i + 2]).starts_with("--")))
+      return Handoff(flag, args[i + 1], media, collect ? fs::path(args[i + 2]) : fs::path{});
     else {
       std::cerr << kUsage;
       return 64;
     }
   }
-  if (count < 2 || pathToUtf8(args[count - 1]).starts_with("--")) {
+  if (count < 2 || !media || pathToUtf8(args[count - 1]).starts_with("--")) {
     std::cerr << kUsage;
     return 64;
   }
