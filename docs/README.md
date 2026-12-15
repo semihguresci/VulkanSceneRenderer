@@ -21,6 +21,7 @@ and follow the [installation guide](windows-package-quick-start.md#install-or-ex
 
 | Task | Start here | Next step |
 | --- | --- | --- |
+| Inspect IFC floors | [Read a Rame Tower plan](ifc-import.md#read-a-floor-plan-in-rame-tower) | [Compare a plan with a cutaway](current-editor-controls.md#compare-a-floor-plan-and-a-section) |
 | Coordinate IFC models | [Load several disciplines](ifc-import.md#review-several-ifc-disciplines-together) | [Track a clash across revisions](bim-coordination.md#save-and-rerun-a-check) or [compare wall quantities](ifc-quantity-takeoff.md#try-two-walls-with-the-same-globalid) |
 | Validate model information | [Check a two-metre wall](bim-ids-validation.md#check-a-two-metre-wall) | [Compare numeric requirements across IFC units](bim-ids-validation.md#numeric-comparisons) |
 | Inspect surveyed terrain | [Open the bundled Belval section](belval-site-section.md#open-the-example-offline) | [Explore the district](belval-district-map.md) or [check scan alignment](scan-to-bim-replay.md#measure-image-and-placement-agreement) |

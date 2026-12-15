@@ -1065,6 +1065,12 @@ off **Floor plan depth test** to draw the plan over those surfaces in **Lit**
 or in Overview's **Lit** tile. The linework keeps its selected elevation and
 uses the chosen color and opacity without scene exposure or tone mapping.
 
+For IFC, choose **Spatial Browser → Plan** beside a storey to apply the
+filter and section and enable **Source elevation**. The renderer uses
+the storey's horizontal placement when available. It can follow a parent
+stair's level to include its flights and landings. See the
+[Rame Tower comparison](ifc-import.md#read-a-floor-plan-in-rame-tower).
+
 **Storey filter** limits both elevation modes and SVG drawing export to the
 selected storey. **Show storey only** and **Plan slice preset** apply that same
 filter. When several floors have the same name, choose a source-qualified
