@@ -1367,7 +1367,7 @@ struct ParserImageReference {
 // awaiting meshopt decode use private one-byte URI reads only in parser JSON.
 std::vector<ParserImageReference> prepareImageReferences(
     nlohmann::json& json, std::unordered_map<std::string, uint64_t>& synthetic,
-    const std::string& prefix, bool& rewritten) {
+    const std::string& prefix, bool& rewritten, uint64_t maxEncodedBytes) {
   const auto images = json.find("images");
   if (images == json.end()) return {};
   if (!images->is_array()) throw std::invalid_argument("images must be an array");
@@ -1390,7 +1390,7 @@ std::vector<ParserImageReference> prepareImageReferences(
         const auto payload = std::string_view(encodedUri).substr(comma + 1);
         const auto decodedUpperBound = uint64_t(payload.size() / 4) * 3 +
             (payload.size() % 4 ? 3 : 0);
-        if (decodedUpperBound > container::material::TextureDecodeOptions{}.maxEncodedBytes + 2)
+        if (decodedUpperBound > maxEncodedBytes + 2)
           throw std::invalid_argument(label + " embedded image exceeds its encoded byte budget");
         *uri = "data:application/octet-stream;base64," + std::string(payload);
         rewritten = true;
@@ -1608,6 +1608,10 @@ tinygltf::Model loadGltfModel(const std::string& path,
   uintmax_t inputBudget = linkedRead ? *linkedBudget : options.maxInputBytes;
   uintmax_t remainingBytes = inputBudget;
   uintmax_t imageAllocationBudget = inputBudget;
+  const auto defaultEncodedBytes = container::material::TextureDecodeOptions{}.maxEncodedBytes;
+  const auto maxEncodedBytes = options.retainEncodedImages
+      ? std::min<uint64_t>(INT_MAX, options.maxRetainedImageBytes.value_or(defaultEncodedBytes))
+      : defaultEncodedBytes;
   CompressionSourcePlan compressionPlan;
   std::optional<GltfXmpImport> xmp;
   struct LinkedResource { std::filesystem::path path; std::string originalUri; };
@@ -1639,7 +1643,7 @@ tinygltf::Model loadGltfModel(const std::string& path,
         if (parserImageReferences[size_t(imageIndex)].bufferView >= 0) return true;
         // Decode only after detached compression normalization. In particular,
         // no callback may inspect logical bytes in a one-byte meshopt stand-in.
-        if (size <= 0 || uint64_t(size) > container::material::TextureDecodeOptions{}.maxEncodedBytes) {
+        if (size <= 0 || uint64_t(size) > maxEncodedBytes) {
           if (error) *error = "image[" + std::to_string(imageIndex) + "] encoded bytes are empty or exceed the image limit";
           return false;
         }
@@ -1870,7 +1874,7 @@ tinygltf::Model loadGltfModel(const std::string& path,
                     }
                   }
                 }
-                parserImageReferences = prepareImageReferences(json, syntheticBuffers, prefix, rewritten);
+                parserImageReferences = prepareImageReferences(json, syntheticBuffers, prefix, rewritten, maxEncodedBytes);
                 stagedImages.resize(parserImageReferences.size());
                 compressionPlan = InspectCompressedGltfSource(json, isBinaryGltf(path), options.compression, stop);
                 uint64_t retainedBytes = compressionPlan.decodedBytes;
@@ -2013,8 +2017,8 @@ tinygltf::Model loadGltfModel(const std::string& path,
     if (xmp) std::move(*xmp).retain(model);
     checkModelImportCancellation(stop);
     if (!options.decodeImages) return model;
-    // Sponza's ordinary source images total about272MiB of decoded RGBA.
-    // Keep a finite asset-wide default while retaining per-image codec bounds.
+    // Only the source-only RGBA decoder uses this aggregate guard. Runtime
+    // loads retain containers and defer decoding to the Vulkan device profile.
     uintmax_t remainingDecodedImages = std::min<uintmax_t>(inputBudget, 512ull * 1024 * 1024);
     std::vector<bool> selectedAlternate(model.images.size());
     for (const auto& selected : imageSources.textures)
@@ -2030,8 +2034,7 @@ tinygltf::Model loadGltfModel(const std::string& path,
           throw std::runtime_error(label + " decoded view references a missing buffer");
         const auto& data = model.buffers[size_t(view.buffer)].data;
         if (view.byteOffset > data.size() || view.byteLength > data.size() - view.byteOffset ||
-            !view.byteLength || view.byteLength > INT_MAX || view.byteLength > imageAllocationBudget ||
-            view.byteLength > container::material::TextureDecodeOptions{}.maxEncodedBytes)
+            !view.byteLength || view.byteLength > maxEncodedBytes || view.byteLength > imageAllocationBudget)
           throw std::runtime_error(label + " decoded image view range exceeds its buffer or input budget");
         imageAllocationBudget -= view.byteLength;
         encoded.assign(data.begin() + view.byteOffset, data.begin() + view.byteOffset + view.byteLength);
@@ -2161,12 +2164,13 @@ GltfLoadResult LoadModelWithSource(const std::string& path,
       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   if (extension == ".spz" && (!options.enableGaussianSplats || options.mergeInput))
     throw std::runtime_error("SPZ Gaussian splats require opening the scene directly");
+  const auto decodedLimit = options.maxGaussianDecodedBytes.value_or(container::scene::kDefaultGaussianDecodedBytes);
   if ((extension == ".ply" || extension == ".spz") && options.enableGaussianSplats) {
     auto splats = extension == ".spz"
         ? container::scene::loadGaussianSplatSpz(filePath, options.maxInputBytes, options.stop,
-              glm::dvec3(0), options.maxGaussianGpuBytes)
+              glm::dvec3(0), options.maxGaussianGpuBytes, decodedLimit)
         : container::scene::loadGaussianSplatPly(filePath, options.maxInputBytes, options.stop,
-              glm::dvec3(0), options.maxGaussianGpuBytes);
+              glm::dvec3(0), options.maxGaussianGpuBytes, decodedLimit);
     // Use the same authored hierarchy, scale, and visibility as a glTF node.
     GltfLoadResult result;
     result.gltfModel.asset.version = "2.0";
@@ -2191,7 +2195,8 @@ GltfLoadResult LoadModelWithSource(const std::string& path,
     checkModelImportCancellation(options.stop);
     std::shared_ptr<const GaussianSplatAsset> splats;
     if (options.enableGaussianSplats) {
-      auto parsed = container::scene::loadGaussianSplatGltf(gltfModel, options.stop, options.maxGaussianGpuBytes);
+      auto parsed = container::scene::loadGaussianSplatGltf(
+          gltfModel, options.stop, options.maxGaussianGpuBytes, decodedLimit);
       if (!parsed.fields.empty()) {
         if (options.mergeInput || (linked && !linked->placements.empty()))
           throw std::runtime_error("Gaussian splats require opening the scene directly");

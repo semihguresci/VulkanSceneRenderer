@@ -263,26 +263,29 @@ TEST(GltfTextureResources, InvalidExtendedMaterialRejectsBeforeDecodingImagePixe
 }
 
 TEST(GltfTextureResources, TextureMemoryCliBoundsConvertWithoutIntegerOverflow) {
-  EXPECT_EQ(kDefaultGltfTextureMemoryMiB, 1024u);
+  EXPECT_EQ(kDefaultGltfTextureMemoryMiB, 0u);
+  EXPECT_EQ(ParseGltfTextureMemoryMiB("0"), 0u);
+  EXPECT_EQ(GltfTextureMemoryBytes(kDefaultGltfTextureMemoryMiB), UINT64_MAX);
+  EXPECT_EQ(ParseGltfTextureMemoryMiB("16385"), 16385u);
+  EXPECT_EQ(ParseGltfTextureMemoryMiB("4294967295"), UINT32_MAX);
+  EXPECT_EQ(GltfTextureMemoryBytes(UINT32_MAX), (1ull << 52) - (1ull << 20));
   EXPECT_EQ(ParseGltfTextureMemoryMiB("1"), 1u);
   EXPECT_EQ(ParseGltfTextureMemoryMiB("1024"), 1024u);
   EXPECT_EQ(ParseGltfTextureMemoryMiB("16384"), 16384u);
   EXPECT_EQ(GltfTextureMemoryBytes(1), 1ull << 20);
   EXPECT_EQ(GltfTextureMemoryBytes(1024), 1ull << 30);
   EXPECT_EQ(GltfTextureMemoryBytes(16384), 1ull << 34);
-  for (const auto value : {"", "0", "-1", "+1", "1.0", "1junk", " 1", "1 ",
-                           "16385", "4294967296", "18446744073709551615", "inf", "nan"})
+  for (const auto value : {"", "-1", "+1", "1.0", "1junk", " 1", "1 ",
+                           "4294967296", "18446744073709551615", "inf", "nan"})
     EXPECT_THROW((void)ParseGltfTextureMemoryMiB(value), std::invalid_argument) << value;
-  EXPECT_THROW((void)GltfTextureMemoryBytes(0), std::invalid_argument);
-  EXPECT_THROW((void)GltfTextureMemoryBytes(16385), std::invalid_argument);
 }
 
-TEST(GltfTextureResources, AggregatePreparationRejectsUnlimitedAndOversizedBudgets) {
+TEST(GltfTextureResources, UncappedPreparationDistinguishesAnExhaustedCallerFromTheDefault) {
   const auto source = model();
   EXPECT_THROW((void)PrepareGltfTextures(source, {}, 0), std::invalid_argument);
-  EXPECT_THROW((void)PrepareGltfTextures(source, {}, kMaximumGltfTextureMemoryBytes + 1), std::invalid_argument);
-  EXPECT_THROW((void)PrepareGltfTextures(source, {}, std::numeric_limits<uint64_t>::max()), std::invalid_argument);
-  EXPECT_EQ(PrepareGltfTextures(source, {}, kMaximumGltfTextureMemoryBytes).images.size(), 1u);
+  EXPECT_EQ(PrepareGltfTextures(source, {}).images.size(), 1u);
+  EXPECT_EQ(PrepareGltfTextures(source, {}, GltfTextureMemoryBytes(32768)).images.size(), 1u);
+  EXPECT_EQ(PrepareGltfTextures(source, {}, UINT64_MAX).images.size(), 1u);
 }
 
 TEST(GltfTextureResources, ExactAggregateExhaustionAllowsAliasesThenNamesTheUncachedImage) {
@@ -313,5 +316,6 @@ TEST(GltfTextureResources, ExactAggregateExhaustionAllowsAliasesThenNamesTheUnca
 TEST(GltfTextureResources, RaisingAggregateBudgetKeepsPerImageDecoderLimit) {
   TextureDecodeOptions profile;
   profile.maxDecodedBytes = 3;
+  EXPECT_THROW((void)PrepareGltfTextures(model(), profile), std::runtime_error);
   EXPECT_THROW((void)PrepareGltfTextures(model(), profile, GltfTextureMemoryBytes(1024)), std::runtime_error);
 }

@@ -285,7 +285,7 @@ TEST_F(SpzGaussianSplatTests, RejectsUnsupportedVariantsAndLimitsAllocationBefor
   reject(legacy(3, streams, 2, 4), "harmonic degree");
   reject(legacy(3, streams, 2, 3, 2), "vendor extensions");
   reject(legacy(3, streams, 0), "no splats");
-  reject(legacy(3, streams, std::numeric_limits<uint32_t>::max()), "512 MiB");
+  reject(legacy(3, streams, std::numeric_limits<uint32_t>::max()), "import budget");
   auto bad = ngsp(makeStreams(4));
   bad[14] = 0x02;
   reject(bad, "coordinate overrides");
@@ -297,6 +297,31 @@ TEST_F(SpzGaussianSplatTests, RejectsUnsupportedVariantsAndLimitsAllocationBefor
   std::stop_source cancel;
   cancel.request_stop();
   EXPECT_THROW((void)load(good, kInputBudget, cancel.get_token()), util::ModelImportCancelled);
+}
+
+TEST_F(SpzGaussianSplatTests, AccountsForPackedAndDecodedBytesSeparatelyFromGpuPayload) {
+  constexpr auto decoded = sizeof(GaussianSplatField) + 2 * (20 + sizeof(GaussianSplat) + sizeof(glm::vec3));
+  constexpr auto gpu = 2 * gaussianSplatGpuBytesPerPoint(1);
+  for (const auto& fixture : {legacy(3, makeStreams(3, 0), 2, 0), ngsp(makeStreams(4, 0), 2, 0)}) {
+    write(fixture);
+    EXPECT_THROW((void)loadGaussianSplatSpz(path, kInputBudget, {}, {}, gpu, 0), std::runtime_error);
+    EXPECT_THROW((void)loadGaussianSplatSpz(path, kInputBudget, {}, {}, gpu, decoded - 1), std::runtime_error);
+    EXPECT_THROW((void)loadGaussianSplatSpz(path, kInputBudget, {}, {}, gpu - 1, decoded), std::runtime_error);
+    EXPECT_EQ(loadGaussianSplatSpz(path, kInputBudget, {}, {}, gpu, decoded).splatCount(), 2);
+  }
+}
+
+TEST_F(SpzGaussianSplatTests, TrustedLargeClaimsStillRequireTheCorrectEncodedPayload) {
+  // Deliberately keep the file tiny so a malformed 720 MB GPU payload can
+  // exercise both profiles without allocating the advertised buffers.
+  constexpr auto unlimited = std::numeric_limits<size_t>::max();
+  reject(legacy(3, makeStreams(3, 0), 12'000'000, 0), "import budget");
+  try {
+    (void)loadGaussianSplatSpz(path, kInputBudget, {}, {}, unlimited, unlimited);
+    FAIL() << "Expected the gzip length check";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string_view(error.what()).find("gzip length"), std::string_view::npos) << error.what();
+  }
 }
 
 } // namespace

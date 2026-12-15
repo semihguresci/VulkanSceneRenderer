@@ -25,6 +25,7 @@ TextureUploadPlan PlanTextureImageUpload(
     uint64_t maxStagingBytes, VkDeviceSize offsetAlignment) {
   if (image.mips.empty() || !maxImageDimension2D || !maxStagingBytes || !offsetAlignment)
     fail("empty image or zero limit");
+  maxStagingBytes = std::min<uint64_t>(maxStagingBytes, (std::numeric_limits<std::ptrdiff_t>::max)());
   for (const auto component : {image.componentMapping.r, image.componentMapping.g,
                                image.componentMapping.b, image.componentMapping.a}) {
     switch (component) {
@@ -68,9 +69,7 @@ TextureUploadPlan PlanTextureImageUpload(
     if (plan.stagingBytes > maxStagingBytes || padding > maxStagingBytes - plan.stagingBytes)
       fail("staging alignment exceeds the upload budget");
     plan.stagingBytes += padding;
-    if (plan.stagingBytes > std::numeric_limits<size_t>::max() ||
-        expectedBytes > maxStagingBytes - plan.stagingBytes ||
-        expectedBytes > std::numeric_limits<size_t>::max() - plan.stagingBytes)
+    if (expectedBytes > maxStagingBytes - plan.stagingBytes)
       fail("mip chain exceeds the upload budget");
     VkBufferImageCopy copy{};
     copy.bufferOffset = plan.stagingBytes;

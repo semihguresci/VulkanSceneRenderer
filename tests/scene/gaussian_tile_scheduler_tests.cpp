@@ -27,6 +27,16 @@ GaussianTileView view(double center = 0.0, double halfWidth = 9.0) {
   return result;
 }
 
+TEST(GaussianTileScheduler, SharesAvailableMemoryWithoutChargingResidentAndRetiringTilesTwice) {
+  constexpr uint64_t mib = 1024 * 1024;
+  const GaussianTileMemory memory{8192 * mib, 2300 * mib};
+  EXPECT_EQ(memory.requestBytes(800 * mib, 100 * mib), 2200 * mib);
+  EXPECT_EQ(memory.requestBytes(8191 * mib, 0), mib);
+  EXPECT_EQ(memory.requestBytes(8193 * mib, 0), 0u);
+  EXPECT_EQ(memory.requestBytes(3000 * mib, 2500 * mib), 0u);
+  EXPECT_EQ(GaussianTileMemory{}.requestBytes(0, 0), 0u);
+}
+
 TEST(GaussianTileScheduler, PublishesOnlyCompleteVisibleReplacement) {
   GaussianTileScheduler scheduler(tiles(), 0, {.gpuBytes = 104});
   const auto eye = view();

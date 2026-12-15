@@ -24,14 +24,12 @@ namespace {
 using State = scene::GaussianTileState;
 using Manifest = util::GaussianTileManifest;
 using Instances = std::vector<GaussianSplatInstance>;
-constexpr uint64_t kSiteGpuBudget = 48ull * 1024 * 1024;
-constexpr uint64_t kWorkspaceGpuBudget = 96ull * 1024 * 1024;
 // Account for both VMA buffer allocations, including driver padding, before decoding.
 constexpr uint64_t kTileAllocationPadding = 128ull * 1024;
 constexpr uint32_t kMaximumDecodeJobs = 2;
 constexpr size_t kMaximumTileInstances = 4096;
 constexpr size_t kMaximumTileInstanceVisits = 4096;
-constexpr double kPixelError = 3.0;
+constexpr double kPixelError = 2.0;
 
 glm::dvec3 point(const util::SitePoint& xyz) { return {xyz[0], xyz[1], xyz[2]}; }
 
@@ -162,11 +160,12 @@ struct SiteGaussianTileStream::Impl {
   struct Resident {
     GaussianSplatPass::PreparedAsset generation;
     std::shared_ptr<const Instances> instances;
+    uint64_t splatCount{};
   };
   struct Tree {
     explicit Tree(std::shared_ptr<const Manifest> model)
         : manifest(std::move(model)), scheduler(nodesFor(*manifest), manifest->root,
-              {.gpuBytes = kSiteGpuBudget}) {}
+              {.gpuBytes = UINT64_MAX}) {}
     std::shared_ptr<const Manifest> manifest;
     scene::GaussianTileScheduler scheduler;
     std::map<uint32_t, Resident> resident;
@@ -197,6 +196,7 @@ struct SiteGaussianTileStream::Impl {
   std::vector<Retired> retired;
   std::vector<GaussianSplatLayerDraw> draws;
   uint64_t peakWorkspaceBytes{};
+  scene::GaussianTileMemory memory{};
 
   ~Impl() { for (auto& job : jobs) job.stop.request_stop(); }
 
@@ -262,11 +262,13 @@ struct SiteGaussianTileStream::Impl {
           } else {
             uploaded = true;
             const auto reserved = tree->manifest->tiles[index].gpuBytes + kTileAllocationPadding;
+            uint64_t count = 0;
+            for (const auto& field : decoded.asset->fields) count += field.splats.size();
             auto generation = pass->prepareAsset(std::move(decoded.asset), false, reserved);
             const auto bytes = GaussianSplatPass::assetAllocationBytes(generation);
             if (!tree->scheduler.canPublish(index, bytes))
               throw std::runtime_error("Tile allocation exceeds its reserved GPU budget");
-            tree->resident.emplace(index, Resident{std::move(generation), std::move(decoded.instances)});
+            tree->resident.emplace(index, Resident{std::move(generation), std::move(decoded.instances), count});
             tree->scheduler.publish(index, bytes);
             ++tree->publishedTiles;
           }
@@ -310,6 +312,12 @@ void SiteGaussianTileStream::update(std::span<const SiteGaussianTileLayer> layer
           return layer.key == job.key && layer.visible;
         }))
       job.stop.request_stop();
+  // Sampled device usage predates this frame's uploads. Reserve outstanding
+  // decodes once, then share remaining headroom across visible trees.
+  if (view.rasterAvailable) impl.memory = view.memory;
+  uint64_t pending = 0;
+  for (const auto& [key, tree] : impl.trees) pending += tree.scheduler.stats().pendingGpuBytes;
+  auto available = impl.memory.requestBytes(impl.accountedBytes(), pending);
   impl.publishOne(layers, view.rasterAvailable ? pass : nullptr);
   const auto now = std::chrono::steady_clock::now();
   for (const auto& layer : layers) {
@@ -318,11 +326,12 @@ void SiteGaussianTileStream::update(std::span<const SiteGaussianTileLayer> layer
     if (visible && tree.started.time_since_epoch().count() == 0) tree.started = now;
     const auto root = point(layer.manifest->tiles[layer.manifest->root].origin);
     const auto fromRoot = glm::translate(layer.projectFromRebasedSource, root - layer.sourceOrigin);
-    const auto bytes = impl.accountedBytes();
+    const auto previous = tree.scheduler.stats().pendingGpuBytes;
     auto plan = tree.scheduler.update({view.viewFromWorld * fromRoot, view.projection, view.extent,
                                       kPixelError, visible},
         static_cast<uint32_t>(kMaximumDecodeJobs - impl.jobs.size()),
-        bytes < kWorkspaceGpuBudget ? kWorkspaceGpuBudget - bytes : 0);
+        available);
+    available -= tree.scheduler.stats().pendingGpuBytes - previous;
     for (const auto index : plan.evictions) {
       if (auto asset = tree.resident.extract(index)) impl.retire(layer.key, tree, index, asset.mapped());
     }
@@ -358,7 +367,9 @@ std::string SiteGaussianTileStream::status(std::string_view key) const {
   const auto tree = impl_->trees.find(key);
   if (tree == impl_->trees.end()) return "Preparing tile coverage";
   const auto& stats = tree->second.scheduler.stats();
-  auto status = std::to_string(tree->second.drawing.size()) + " visible · " +
+  uint64_t splats = 0;
+  for (auto index : tree->second.drawing) splats += tree->second.resident.at(index).splatCount;
+  auto status = std::to_string(splats) + " splats · " + std::to_string(tree->second.drawing.size()) + " visible tiles · " +
       std::to_string(stats.residentTiles) + " resident · " + std::to_string(stats.pendingRequests) + " loading";
   if (stats.budgetLimitedGroups) status += " · coarse coverage at the GPU budget";
   if (!tree->second.diagnostic.empty()) status += " · " + tree->second.diagnostic;
@@ -372,12 +383,18 @@ nlohmann::json SiteGaussianTileStream::telemetry(std::string_view key) const {
   const auto& value = tree->second;
   const auto& stats = value.scheduler.stats();
   auto draws = Json::array();
-  for (const auto index : value.drawing) draws.push_back(value.manifest->tiles[index].id);
+  uint64_t drawn = 0, resident = 0;
+  for (const auto index : value.drawing) {
+    draws.push_back(value.manifest->tiles[index].id);
+    drawn += value.resident.at(index).splatCount;
+  }
+  for (const auto& [index, asset] : value.resident) resident += asset.splatCount;
   return {{"drawTiles", std::move(draws)}, {"drawTileIndices", value.drawing}, {"residentTiles", stats.residentTiles},
       {"pendingRequests", stats.pendingRequests}, {"residentGpuBytes", stats.residentGpuBytes},
       {"pendingGpuBytes", stats.pendingGpuBytes}, {"retiringGpuBytes", stats.retiringGpuBytes},
-      {"peakAccountedGpuBytes", stats.peakAccountedGpuBytes}, {"gpuBudgetBytes", kSiteGpuBudget},
-      {"workspacePeakAccountedGpuBytes", impl_->peakWorkspaceBytes}, {"workspaceGpuBudgetBytes", kWorkspaceGpuBudget},
+      {"drawTileSplats", drawn}, {"residentSplats", resident}, {"availableGpuBytes", impl_->memory.available},
+      {"peakAccountedGpuBytes", stats.peakAccountedGpuBytes}, {"gpuBudgetBytes", impl_->memory.capacity},
+      {"workspacePeakAccountedGpuBytes", impl_->peakWorkspaceBytes}, {"workspaceGpuBudgetBytes", impl_->memory.capacity},
       {"missingTiles", stats.missingTiles}, {"corruptTiles", stats.corruptTiles}, {"failedTiles", stats.failedTiles},
       {"budgetLimitedGroups", stats.budgetLimitedGroups}, {"encodedBytesRequested", value.transferredBytes},
       {"publishedTiles", value.publishedTiles}, {"evictedTiles", value.evictedTiles},

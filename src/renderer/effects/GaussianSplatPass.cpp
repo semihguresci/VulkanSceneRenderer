@@ -10,7 +10,7 @@
 #include "Container/renderer/resources/FrameResourceRegistry.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
 #include "Container/renderer/scene/SceneViewport.h"
-#include "Container/scene/GaussianSplatAsset.h"
+#include "Container/scene/GaussianSplatLayout.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/FileLoader.h"
 #include "Container/utility/PipelineManager.h"
@@ -30,7 +30,6 @@
 namespace container::renderer {
 namespace {
 
-constexpr VkDeviceSize kAssetByteBudget = 512ull * 1024 * 1024;
 constexpr auto kDrawStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 constexpr auto kReadOnlyDepth = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 // Match the Gaussian OIT flags in oit_common.slang.
@@ -49,7 +48,7 @@ struct alignas(16) GaussianDrawPushConstants {
   VkDeviceAddress coefficients;
   uint32_t coefficientCount;
   uint32_t colorFlags;
-  uint32_t boundedOitReservation;
+  uint32_t boundedOitRows;
   uint32_t footprintFilter;
   VkDeviceAddress exclusions;
   uint32_t exclusionCount;
@@ -61,7 +60,7 @@ static_assert(sizeof(GpuGaussianSplat) == 48);
 static_assert(offsetof(GaussianDrawPushConstants, splats) == 64);
 static_assert(offsetof(GaussianDrawPushConstants, coefficients) == 72);
 static_assert(offsetof(GaussianDrawPushConstants, coefficientCount) == 80);
-static_assert(offsetof(GaussianDrawPushConstants, boundedOitReservation) == 88);
+static_assert(offsetof(GaussianDrawPushConstants, boundedOitRows) == 88);
 static_assert(offsetof(GaussianDrawPushConstants, footprintFilter) == 92);
 static_assert(offsetof(GaussianDrawPushConstants, exclusions) == 96);
 static_assert(offsetof(GaussianDrawPushConstants, relightable) == 108);
@@ -71,7 +70,7 @@ static_assert(sizeof(GaussianDrawPushConstants) == 128);
 struct GpuGaussianField {
   VkDeviceSize splatOffset{};
   VkDeviceSize coefficientOffset{};
-  uint32_t count{};
+  size_t count{};
   uint32_t coefficientCount{};
   uint32_t colorFlags{};
   bool relightable{};
@@ -131,38 +130,30 @@ struct GaussianSplatGpuGeneration {
 
 namespace {
 
-bool canReserveBoundedOit(const FrameRecordParams& frame, bool multisampled) {
+uint32_t boundedOitRows(const FrameRecordParams& frame, bool multisampled) {
   const auto technique = frame.runtime.activeTechnique;
   const auto* nodes = frame.bufferBinding(technique, "oit-node-buffer");
   if (!nodes || nodes->size / sizeof(OitNode) < kOitCounterStripeCount)
-    return false;
+    return 0;
 
-  uint64_t samples = 1;
+  uint32_t samples = 1;
   if (multisampled) {
     const auto* color = frame.imageBinding(technique, "scene-color-msaa");
     if (!color)
-      return false;
+      return 0;
     samples = color->samples;
   }
-  const auto [width, height] = frame.runtime.sceneExtent;
-  const uint64_t pixelsPerStripe = (uint64_t{width} + kOitCounterStripeCount - 1) / kOitCounterStripeCount * height;
-  if (!pixelsPerStripe || !samples || samples > 64)
-    return false;
-
-  // Each strip quad covers a pixel sample at most once. Each row contributes
-  // at most ceil(width / stripe count) pixels to any one counter.
-  constexpr uint64_t maxCounter = std::numeric_limits<uint32_t>::max();
-  constexpr uint64_t maxPreviousOrdinal = maxCounter / kOitCounterStripeCount + 2;
-  uint64_t remainingSplats = (maxCounter - maxPreviousOrdinal) / pixelsPerStripe / samples;
+  uint64_t splats = 0;
   for (const auto& batch : frame.gaussianSplats.batches) {
     for (const auto& instance : batch.instances) {
       const uint64_t count = batch.generation->fields[instance.fieldIndex].count;
-      if (count > remainingSplats)
-        return false;
-      remainingSplats -= count;
+      if (count > std::numeric_limits<uint32_t>::max() - splats)
+        return 0;
+      splats += count;
     }
   }
-  return true;
+  const auto [width, height] = frame.runtime.sceneExtent;
+  return scene::gaussianSplatOitRows(splats, width, height, samples, kOitCounterStripeCount);
 }
 
 } // namespace
@@ -178,6 +169,9 @@ struct GaussianSplatPass::Impl {
   std::shared_ptr<gpu::VulkanDevice> device;
   gpu::AllocationManager& allocator;
   gpu::PipelineManager& pipelines;
+  VkDeviceSize bufferLimit{};
+  VkDeviceSize allocationLimit{};
+  uint32_t storageRange{};
   VkPipelineLayout layout{};
   VkDescriptorSetLayout clipLayout{};
   VkPipeline scalar{};
@@ -263,7 +257,17 @@ struct GaussianSplatPass::Impl {
 
 GaussianSplatPass::GaussianSplatPass(std::shared_ptr<gpu::VulkanDevice> device,
                                   gpu::AllocationManager& allocator, gpu::PipelineManager& pipelines)
-    : impl_(new Impl{std::move(device), allocator, pipelines}) {}
+    : impl_(new Impl{std::move(device), allocator, pipelines}) {
+  VkPhysicalDeviceMaintenance4Properties buffers{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
+  VkPhysicalDeviceMaintenance3Properties memory{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+  memory.pNext = &buffers;
+  VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+  properties.pNext = &memory;
+  vkGetPhysicalDeviceProperties2(impl_->device->physicalDevice(), &properties);
+  impl_->allocationLimit = memory.maxMemoryAllocationSize;
+  impl_->bufferLimit = std::min(buffers.maxBufferSize, impl_->allocationLimit);
+  impl_->storageRange = properties.properties.limits.maxStorageBufferRange;
+}
 
 GaussianSplatPass::~GaussianSplatPass() { releasePipelines(); }
 
@@ -322,60 +326,68 @@ GaussianSplatPass::PreparedAsset GaussianSplatPass::prepareAsset(std::shared_ptr
   if (!asset || asset->fields.empty())
     return {};
   auto& state = *impl_;
-  if (retainSource && state.active && state.active->source == asset)
+  if (retainSource && state.active && state.active->source == asset) {
+    if (state.active->bytes() > maxAllocationBytes)
+      throw std::runtime_error("Gaussian tile buffers exceed the reserved device allocation");
     return state.active;
+  }
+  if (asset->fields.size() > std::numeric_limits<uint32_t>::max())
+    throw std::invalid_argument("Gaussian field indices exceed the renderer index range");
 
   auto generation = std::make_shared<GaussianSplatGpuGeneration>(state.allocator);
   if (retainSource) generation->source = asset;
   generation->fields.reserve(asset->fields.size());
-  VkDeviceSize uploadBytes = 0;
-  size_t splatCount = 0, appearanceFloatCount = 0;
-  static_assert(sizeof(GpuGaussianSplat) == scene::gaussianSplatGpuBytesPerPoint(0));
+  scene::GaussianSplatBufferLayout layout;
+  static_assert(sizeof(GpuGaussianSplat) == scene::GaussianSplatBufferLayout::splatStride);
   for (const auto& field : asset->fields) {
-    const VkDeviceSize count = field.splats.size();
+    const size_t count = field.splats.size();
     const uint32_t coefficients = field.coefficientCount;
     const bool relightable = !field.materials.empty();
-    if (count > std::numeric_limits<uint32_t>::max() ||
-        (coefficients != 1u && coefficients != 4u && coefficients != 9u && coefficients != 16u) ||
-        field.coefficients.size() != count * coefficients || (relightable && field.materials.size() != count))
+    const auto offsets = layout;
+    layout.append(count, coefficients, relightable, state.bufferLimit);
+    if (field.coefficients.size() != count * coefficients || (relightable && field.materials.size() != count))
       throw std::invalid_argument("Invalid Gaussian splat field, spherical harmonic count, or material count");
-    const VkDeviceSize fieldBytes = count * scene::gaussianSplatGpuBytesPerPoint(coefficients, relightable);
-    if (fieldBytes > kAssetByteBudget - uploadBytes)
-      throw std::runtime_error("Gaussian splats exceed the 512 MiB GPU asset limit");
-    uploadBytes += fieldBytes;
-    splatCount += field.splats.size();
-    appearanceFloatCount += field.coefficients.size() * 3u +
-                            field.materials.size() * scene::kGaussianSplatMaterialFloatCount;
-  }
-  if (uploadBytes == 0)
-    return {};
-  constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-  if (maxAllocationBytes != VK_WHOLE_SIZE) {
-    const auto* memory = state.allocator.memoryManager();
-    constexpr auto bufferUsage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    const auto splatBytes = memory->bufferAllocationBytes(splatCount * sizeof(GpuGaussianSplat), bufferUsage);
-    const auto coefficientBytes = memory->bufferAllocationBytes(appearanceFloatCount * sizeof(float), bufferUsage);
-    if (splatBytes > maxAllocationBytes || coefficientBytes > maxAllocationBytes - splatBytes)
-      throw std::runtime_error("Gaussian tile buffers exceed the reserved device allocation");
-  }
-
-  std::vector<GpuGaussianSplat> packedSplats;
-  std::vector<float> packedCoefficients;
-  packedSplats.reserve(splatCount);
-  packedCoefficients.reserve(appearanceFloatCount);
-  for (const auto& field : asset->fields) {
-    const bool relightable = !field.materials.empty();
+    if (scene::gaussianSplatDrawCapacity(coefficients, relightable, state.storageRange) == 0)
+      throw std::runtime_error("Gaussian splat exceeds the device storage range");
     const auto flags = !relightable && field.colorSpace == scene::GaussianSplatColorSpace::Srgb
         ? kSrgbGaussianOitFlag : 0u;
-    generation->fields.push_back({.splatOffset = packedSplats.size() * sizeof(GpuGaussianSplat),
-        .coefficientOffset = packedCoefficients.size() * sizeof(float),
-        .count = static_cast<uint32_t>(field.splats.size()), .coefficientCount = field.coefficientCount,
-        .colorFlags = flags, .relightable = relightable});
+    generation->fields.push_back({.splatOffset = offsets.splatBytes, .coefficientOffset = offsets.appearanceBytes,
+        .count = count, .coefficientCount = coefficients, .colorFlags = flags, .relightable = relightable});
+  }
+  if (layout.splatBytes == 0)
+    return {};
+  constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+  const auto* memory = state.allocator.memoryManager();
+  const auto allocationBytes = [&](VkDeviceSize bytes) {
+    const auto resident = memory->bufferAllocationBytes(bytes, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const auto staging = memory->bufferAllocationBytes(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    if (resident > state.allocationLimit || staging > state.allocationLimit)
+      throw std::runtime_error("Gaussian splat upload exceeds the Vulkan memory allocation limit");
+    return resident;
+  };
+  const auto splatBytes = allocationBytes(layout.splatBytes);
+  const auto coefficientBytes = allocationBytes(layout.appearanceBytes);
+  if (splatBytes > maxAllocationBytes || coefficientBytes > maxAllocationBytes - splatBytes)
+    throw std::runtime_error("Gaussian tile buffers exceed the reserved device allocation");
+
+  // Release the host copy of the first buffer before packing the second.
+  {
+    std::vector<GpuGaussianSplat> packedSplats;
+    packedSplats.reserve(layout.splatBytes / sizeof(GpuGaussianSplat));
+    for (const auto& field : asset->fields) {
+      for (const auto& splat : field.splats) {
+        const auto q = splat.rotation;
+        packedSplats.push_back({glm::vec4(splat.position, splat.opacity), glm::vec4(q.x, q.y, q.z, q.w),
+                                glm::vec4(splat.scale, 0.f)});
+      }
+    }
+    generation->splats = state.allocator.uploadBuffer(std::as_bytes(std::span(packedSplats)), usage);
+  }
+  std::vector<float> packedCoefficients;
+  packedCoefficients.reserve(layout.appearanceBytes / sizeof(float));
+  for (const auto& field : asset->fields) {
+    const bool relightable = !field.materials.empty();
     for (size_t index = 0; index < field.splats.size(); ++index) {
-      const auto& splat = field.splats[index];
-      const auto q = splat.rotation;
-      packedSplats.push_back({glm::vec4(splat.position, splat.opacity), glm::vec4(q.x, q.y, q.z, q.w),
-                              glm::vec4(splat.scale, 0.f)});
       const auto coefficients = std::span(field.coefficients).subspan(index * field.coefficientCount,
                                                                       field.coefficientCount);
       for (const auto& coefficient : coefficients)
@@ -387,7 +399,6 @@ GaussianSplatPass::PreparedAsset GaussianSplatPass::prepareAsset(std::shared_ptr
       }
     }
   }
-  generation->splats = state.allocator.uploadBuffer(std::as_bytes(std::span(packedSplats)), usage);
   generation->coefficients = state.allocator.uploadBuffer(std::as_bytes(std::span(packedCoefficients)), usage);
   generation->splatAddress = addressOf(state.device->device(), generation->splats.buffer);
   generation->coefficientAddress = addressOf(state.device->device(), generation->coefficients.buffer);
@@ -487,7 +498,7 @@ void GaussianSplatPass::record(VkCommandBuffer command, const FrameRecordParams&
   const bool inspectOcclusion = frame.debug.displayMode == static_cast<uint32_t>(GBufferViewMode::CaptureOcclusion);
   const auto technique = frame.runtime.activeTechnique;
   const auto clipSet = state.clipDescriptor(state.frames[frame.runtime.imageIndex], frame.gaussianSplats.sceneClipBuffer);
-  const uint32_t boundedReservation = canReserveBoundedOit(frame, multisampled) ? 1u : 0u;
+  const auto fastRows = boundedOitRows(frame, multisampled);
   const VkExtent2D extent = frame.runtime.sceneExtent;
   const VkMemoryBarrier2 oitBarrier{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
       .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
@@ -523,19 +534,28 @@ void GaussianSplatPass::record(VkCommandBuffer command, const FrameRecordParams&
     const auto& generation = *batch.generation;
     for (const auto& instance : batch.instances) {
       const auto& field = generation.fields[instance.fieldIndex];
-      const GaussianDrawPushConstants push{.worldFromField = instance.world,
+      GaussianDrawPushConstants push{.worldFromField = instance.world,
           .splats = generation.splatAddress + field.splatOffset,
           .coefficients = generation.coefficientAddress + field.coefficientOffset,
           .coefficientCount = field.coefficientCount,
           .colorFlags = field.colorFlags | (batch.siteCapture ? kSiteGaussianOitFlag : 0u),
-          .boundedOitReservation = boundedReservation,
+          .boundedOitRows = fastRows,
           .footprintFilter = static_cast<uint32_t>(frame.gaussianSplats.footprintFilter),
           .exclusions = batch.exclusions ? batch.exclusions->address() : 0,
           .exclusionCount = batch.exclusions ? batch.exclusions->count() : 0,
           .relightable = field.relightable ? 1u : 0u,
           .sectionPlane = sectionPlane};
-      vkCmdPushConstants(command, state.layout, kDrawStages, 0, sizeof(push), &push);
-      vkCmdDraw(command, 4, field.count, 0, 0);
+      const auto capacity = scene::gaussianSplatDrawCapacity(
+          field.coefficientCount, field.relightable, state.storageRange);
+      const auto stride = scene::gaussianSplatGpuBytesPerPoint(field.coefficientCount, field.relightable);
+      for (auto remaining = field.count; remaining != 0;) {
+        const auto count = static_cast<uint32_t>(std::min<size_t>(remaining, capacity));
+        vkCmdPushConstants(command, state.layout, kDrawStages, 0, sizeof(push), &push);
+        vkCmdDraw(command, 4, count, 0, 0);
+        remaining -= count;
+        push.splats += count * sizeof(GpuGaussianSplat);
+        push.coefficients += count * (stride - sizeof(GpuGaussianSplat));
+      }
     }
   }
   vkCmdEndRendering(command);

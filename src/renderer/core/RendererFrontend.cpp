@@ -8535,7 +8535,9 @@ void RendererFrontend::processPendingGuiModelLoadRequest() {
       // Only the owner thread queries Vulkan. The worker uses the same
       // decoded-memory and fallback policy as the synchronous loader.
       auto textureDecode = !auxiliary && !request.merge
-          ? std::optional{svc_.allocationManager.textureDecodeOptions(false)} : std::nullopt;
+          ? std::optional{remote ? svc_.allocationManager.boundedTextureDecodeOptions(false)
+                                 : svc_.allocationManager.textureDecodeOptions(false)}
+          : std::nullopt;
       (void)state.worker.start([path = request.path, scale = request.importScale,
                                openVdbOptions = request.openVdbOptions,
                                merge = request.merge.has_value(), auxiliary,
@@ -8555,7 +8557,7 @@ void RendererFrontend::processPendingGuiModelLoadRequest() {
               {}, {}, generateGeometryLods, derivedCacheDirectory);
         } else {
           prepared->gltf = container::scene::SceneManager::prepareGltfModel(path,
-              merge || remote ? 512ull * 1024 * 1024 : std::numeric_limits<uintmax_t>::max(),
+              remote ? 512ull * 1024 * 1024 : std::numeric_limits<uintmax_t>::max(),
               linked, remote, experimental, micromaps && !merge, merge, stop);
           if (streamGeometry && !merge)
             prepared->rigidGeometry = SceneController::prepareRigidGeometryUpload(*prepared->gltf, stop);
@@ -8683,7 +8685,7 @@ void RendererFrontend::processPendingGuiModelLoadRequest() {
       options.placementMatrix=request.merge->authoredPlacementMatrix
           ? request.merge->authoredPlacementMatrix : std::optional{placement};
       success=mergeSceneModel(request.path,options,
-          state.ready->gltf ? &*state.ready->gltf : nullptr);
+          state.ready->gltf ? &*state.ready->gltf : nullptr, nullptr, !state.remote);
       mergeRequest_.outcome=success?MergeRequestOutcome::Committed:MergeRequestOutcome::Failed;
       if (success && subs_.guiManager) subs_.guiManager->setStatusMessage("Merged model: "+statusLabel);
     } else success=reloadSceneModel(request.unload ? "" : request.path,

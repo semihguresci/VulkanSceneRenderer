@@ -377,6 +377,17 @@ void AllocationManager::initialize(VkInstance instance,
   config_ = config;
   enabledTextureFeatures_ = {};
 
+  VkPhysicalDeviceMaintenance4Properties buffers{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
+  VkPhysicalDeviceMaintenance3Properties memory{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+  memory.pNext = &buffers;
+  VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+  properties.pNext = &memory;
+  vkGetPhysicalDeviceProperties2(physicalDevice_, &properties);
+  maxTextureDimension_ = properties.properties.limits.maxImageDimension2D;
+  textureCopyAlignment_ = std::max<VkDeviceSize>(4, properties.properties.limits.optimalBufferCopyOffsetAlignment);
+  maxTextureAllocationBytes_ = memory.maxMemoryAllocationSize;
+  maxTextureStagingBytes_ = std::min(maxTextureAllocationBytes_, buffers.maxBufferSize);
+
   assetBudget_.reset({config_.assetMemoryBytes, config_.assetUploadBytes});
   memoryManager_ = std::make_unique<VulkanMemoryManager>(
       instance_, physicalDevice_, device_, VK_API_VERSION_1_4, &assetBudget_);
@@ -402,6 +413,8 @@ void AllocationManager::cleanup() {
   graphicsQueue_ = VK_NULL_HANDLE;
   commandPool_ = VK_NULL_HANDLE;
   enabledTextureFeatures_ = {};
+  maxTextureDimension_ = 0;
+  maxTextureAllocationBytes_ = maxTextureStagingBytes_ = textureCopyAlignment_ = 0;
 }
 
 void AllocationManager::resetGeometryAllocations(bool releaseStorage) {
@@ -583,9 +596,10 @@ container::material::TextureResource AllocationManager::createTextureFromFile(
   std::ifstream stream(path, std::ios::binary | std::ios::ate);
   if (!stream) throw std::runtime_error("failed to open texture: " + texturePath);
   const auto length = stream.tellg();
-  constexpr auto maxEncodedBytes = 256ull * 1024 * 1024;
+  const auto maxEncodedBytes = std::min<uint64_t>(std::vector<std::byte>{}.max_size(),
+      (std::numeric_limits<std::streamsize>::max)());
   if (length <= 0 || static_cast<uint64_t>(length) > maxEncodedBytes)
-    throw std::runtime_error("texture file is empty or exceeds the encoded byte budget: " + texturePath);
+    throw std::runtime_error("texture file is empty or exceeds the host read range: " + texturePath);
   std::vector<std::byte> bytes(static_cast<size_t>(length));
   stream.seekg(0);
   if (!stream.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
@@ -613,8 +627,9 @@ container::material::TextureResource AllocationManager::createTextureFromRgbaPix
   if (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB)
     throw std::invalid_argument("RGBA8 pixel upload requires an RGBA8 format: " + textureName);
   const auto imageSize = container::material::TextureMipByteSize(format, width, height);
-  if (imageSize > 256ull * 1024 * 1024 || imageSize > rgbaPixels.size())
-    throw std::runtime_error("texture pixel payload is truncated or exceeds the decoded byte budget: " + textureName);
+  if (width > maxTextureDimension_ || height > maxTextureDimension_ || imageSize > maxTextureStagingBytes_ ||
+      imageSize > std::vector<std::byte>{}.max_size() || imageSize > rgbaPixels.size())
+    throw std::runtime_error("texture pixel payload is truncated or exceeds the host or device range: " + textureName);
   container::material::TextureImageData image;
   image.format = format;
   image.mips.push_back({width, height, {rgbaPixels.begin(), rgbaPixels.begin() + static_cast<size_t>(imageSize)}});

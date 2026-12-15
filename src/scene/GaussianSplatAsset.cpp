@@ -21,7 +21,6 @@ namespace {
 
 constexpr std::string_view kHarmonicAttribute = "KHR_gaussian_splatting:SH_DEGREE_";
 constexpr uint32_t kMaximumCoefficients = 16;
-constexpr size_t kMaximumDecodedBytes = 512u * 1024u * 1024u;
 constexpr size_t kMaximumPlyProperties = 256;
 constexpr size_t kMaximumPlyHeaderBytes = 64u * 1024u;
 
@@ -41,7 +40,7 @@ void reserveField(GaussianSplatField& field, size_t count, size_t& remainingByte
       (relightable ? sizeof(GaussianSplatMaterial) : 0u);
   if (remainingBytes < sizeof(GaussianSplatField) ||
       count > (remainingBytes - sizeof(GaussianSplatField)) / bytesPerSplat)
-    fail("decoded splats exceed the 512 MiB import budget");
+    fail("decoded splats exceed the import budget");
   const auto gpuBytesPerPoint = gaussianSplatGpuBytesPerPoint(field.coefficientCount, relightable);
   if (count > remainingGpuBytes / gpuBytesPerPoint)
     fail("declared splats exceed the GPU payload budget");
@@ -679,7 +678,8 @@ bool GaussianSplatAsset::hasRelightableMaterials() const {
 
 GaussianSplatAsset loadGaussianSplatPly(const std::filesystem::path& path,
                                        uintmax_t maxInputBytes, std::stop_token stop,
-                                       const glm::dvec3& sourceOrigin, size_t maxGpuBytes) {
+                                       const glm::dvec3& sourceOrigin, size_t maxGpuBytes,
+                                       size_t maxDecodedBytes) {
   checkStopped(stop);
   const uintmax_t inputBytes = std::filesystem::file_size(path);
   if (inputBytes > maxInputBytes || inputBytes > static_cast<uintmax_t>(std::numeric_limits<std::streamoff>::max()))
@@ -701,8 +701,7 @@ GaussianSplatAsset loadGaussianSplatPly(const std::filesystem::path& path,
   GaussianSplatAsset asset;
   auto& field = asset.fields.emplace_back();
   field.coefficientCount = attributes.coefficientCount;
-  size_t remainingBytes = kMaximumDecodedBytes;
-  reserveField(field, header.count, remainingBytes, maxGpuBytes, header.relightable);
+  reserveField(field, header.count, maxDecodedBytes, maxGpuBytes, header.relightable);
   std::array<char, 16384> asciiRow{};
   std::array<unsigned char, kMaximumPlyProperties * sizeof(double)> binaryRow{};
   std::array<double, kMaximumPlyProperties> values{};
@@ -731,13 +730,13 @@ GaussianSplatAsset loadGaussianSplatPly(const std::filesystem::path& path,
   return asset;
 }
 
-GaussianSplatAsset loadGaussianSplatGltf(const tinygltf::Model& model, std::stop_token stop, size_t maxGpuBytes) {
+GaussianSplatAsset loadGaussianSplatGltf(const tinygltf::Model& model, std::stop_token stop, size_t maxGpuBytes,
+                                        size_t maxDecodedBytes) {
   checkStopped(stop);
   const std::string extensionKey(kGaussianSplatGltfExtension);
   const auto quantizedPosition = std::ranges::find(model.extensionsUsed, "KHR_mesh_quantization") !=
       model.extensionsUsed.end();
   GaussianSplatAsset asset;
-  size_t remainingBytes = kMaximumDecodedBytes;
   for (size_t meshIndex = 0; meshIndex < model.meshes.size(); ++meshIndex) {
     checkStopped(stop);
     const auto& mesh = model.meshes[meshIndex];
@@ -747,7 +746,7 @@ GaussianSplatAsset loadGaussianSplatGltf(const tinygltf::Model& model, std::stop
       if (extension == primitive.extensions.end())
         continue;
       asset.fields.push_back(readGltfField(model, primitive, extension->second, meshIndex, primitiveIndex,
-                                          quantizedPosition, remainingBytes, maxGpuBytes, stop));
+                                          quantizedPosition, maxDecodedBytes, maxGpuBytes, stop));
     }
   }
   for (const auto& node : model.nodes) {

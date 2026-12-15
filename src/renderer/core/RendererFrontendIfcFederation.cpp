@@ -48,6 +48,8 @@
 #include "Container/utility/SurveySectionExport.h"
 #include "Container/utility/TerrainEarthworksReport.h"
 #include "Container/utility/TextureImageData.h"
+#include "Container/utility/DeviceHeapBudget.h"
+#include "Container/utility/VulkanDevice.h"
 
 #include <algorithm>
 #include <cctype>
@@ -96,7 +98,6 @@ struct LoadedNeuralCapture {
   glm::dmat4 registeredWorldFromTraining{1.0};
   glm::mat4 previewPose{1};
   std::optional<std::array<util::SitePoint, 2>> projectBounds;
-  size_t splatBytes{};
 };
 
 struct SurveyDocument {
@@ -593,7 +594,6 @@ void PlaceNeuralCapture(LoadedNeuralCapture& loaded, const util::SiteFrame& fram
 
 LoadedNeuralCapture LoadNeuralCapture(const FederationDocument& document, const util::SiteFrame& frame,
                                      const util::SiteLayer& layer, bool verify, std::stop_token stop) {
-  constexpr size_t budget = 512ull * 1024 * 1024;
   LoadedNeuralCapture loaded;
   if (verify) util::InspectSiteNeuralCaptureAssets(layer, stop);
   const auto& capture = *layer.neuralCapture;
@@ -604,19 +604,13 @@ LoadedNeuralCapture LoadNeuralCapture(const FederationDocument& document, const 
         glm::dvec4(SitePointTo(capture.sourceOrigin), 1.0);
     if (extension != ".ply" && extension != ".spz")
       throw std::runtime_error("Choose a Graphdeco PLY or SPZ asset for a Gaussian site capture.");
+    // Each registered capture owns separate GPU buffers. Check the exact
+    // registered file size here and the device limits when preparing each upload.
+    const auto inputBytes = layer.fingerprint.byteSize;
+    constexpr auto hostLimit = std::numeric_limits<size_t>::max();
     auto splats = extension == ".ply"
-        ? scene::loadGaussianSplatPly(layer.path, budget, stop, glm::dvec3(rawOrigin))
-        : scene::loadGaussianSplatSpz(layer.path, budget, stop, glm::dvec3(rawOrigin));
-    size_t retainedBytes = 0;
-    for (const auto& [key, capture] : document.neuralCaptures) retainedBytes += capture.splatBytes;
-    for (const auto& field : splats.fields) {
-      const auto bytes = field.splats.size() * scene::gaussianSplatGpuBytesPerPoint(
-          field.coefficientCount, !field.materials.empty());
-      if (bytes > budget - retainedBytes)
-        throw std::runtime_error("Gaussian site captures exceed the 512 MiB workspace GPU limit.");
-      retainedBytes += bytes;
-      loaded.splatBytes += bytes;
-    }
+        ? scene::loadGaussianSplatPly(layer.path, inputBytes, stop, glm::dvec3(rawOrigin), hostLimit, hostLimit)
+        : scene::loadGaussianSplatSpz(layer.path, inputBytes, stop, glm::dvec3(rawOrigin), hostLimit, hostLimit);
     // Detect replacement while the asset was being decoded.
     util::InspectSiteNeuralCaptureAssets(layer, stop);
     loaded.splats = std::make_shared<const scene::GaussianSplatAsset>(std::move(splats));
@@ -2021,6 +2015,14 @@ void RendererFrontend::updateSiteGaussianTileFrame(const FrameRecordParams& fram
       !capturesRawScreenReflectionDiagnostic(frame);
   SiteGaussianTileView view{.extent = {extent.width, extent.height}, .rasterAvailable = raster};
   if (raster) {
+    const auto heap = gpu::deviceHeapBudget(*svc_.ctx.deviceWrapper,
+        svc_.allocationManager.memoryManager()->allocator());
+    view.memory = {heap.capacity, heap.available};
+    const auto assets = svc_.allocationManager.sceneAssetBudget();
+    if (const auto cap = assets.limits.residentBytes) {
+      view.memory.capacity = std::min(view.memory.capacity, cap);
+      view.memory.available = std::min(view.memory.available, cap - std::min(cap, assets.used.residentBytes));
+    }
     view.viewFromWorld = override ? override->view : camera->viewMatrix();
     view.projection = override ? override->projection :
         camera->projectionMatrix(static_cast<float>(extent.width) / extent.height);

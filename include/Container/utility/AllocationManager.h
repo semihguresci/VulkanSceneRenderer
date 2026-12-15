@@ -22,6 +22,8 @@
 
 namespace container::gpu {
 
+struct TextureUploadPlan;
+
 enum class TextureAllocationLifetime : uint32_t {
   Scene = 0,
   Persistent = 1,
@@ -177,7 +179,11 @@ class AllocationManager {
   void setTextureCompressionFeatures(const VkPhysicalDeviceFeatures& enabled) {
     enabledTextureFeatures_ = enabled;
   }
+  // Local textures use host and physical-device limits. Remote imports also
+  // retain the per-image limits of the standalone CPU decoder.
   [[nodiscard]] container::material::TextureDecodeOptions textureDecodeOptions(
+      bool isSrgb, bool strictKhrBasisu = false) const;
+  [[nodiscard]] container::material::TextureDecodeOptions boundedTextureDecodeOptions(
       bool isSrgb, bool strictKhrBasisu = false) const;
   // A nonempty family list includes the graphics upload queue and the other
   // consumers. It must contain at least two distinct queue families.
@@ -284,6 +290,7 @@ class AllocationManager {
 
   [[nodiscard]] uint64_t textureAllocationGroup(
       TextureAllocationLifetime lifetime) const;
+  [[nodiscard]] TextureUploadPlan textureUploadPlan(const container::material::TextureImageData&) const;
   [[nodiscard]] VkDeviceSize textureAllocationBytes(const VkImageCreateInfo&) const;
   [[nodiscard]] TextureAllocationIdentity registerTextureAllocation(TextureAllocation allocation);
   void destroyTextureAllocation(TextureAllocation& allocation) noexcept;
@@ -314,6 +321,8 @@ class AllocationManager {
   uint32_t activeUploadOperations_{};
   std::function<void(bool)> loadProgress_;
   VkPhysicalDeviceFeatures enabledTextureFeatures_{};
+  uint32_t maxTextureDimension_{};
+  VkDeviceSize maxTextureAllocationBytes_{}, maxTextureStagingBytes_{}, textureCopyAlignment_{};
 };
 
 }  // namespace container::gpu

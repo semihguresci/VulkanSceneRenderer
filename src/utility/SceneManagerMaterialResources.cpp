@@ -45,17 +45,20 @@ struct Budget {
     else if(item.IsArray()) for(const auto& child:item.Get<tinygltf::Value::Array>()) value(child,depth+1);
     else if(item.IsObject()) for(const auto& [key,child]:item.Get<tinygltf::Value::Object>()) {add(key.size()+64);value(child,depth+1);}
   }
-  template<class T> void record(const T& item) {
+  template<class T> void recordMetadata(const T& item) {
     if(!values) throw std::length_error("Material resource record traversal exceeds its limit");--values;add(sizeof(T)*2);
     if constexpr(requires{item.name;}) add(item.name.size()*2);
     if constexpr(requires{item.uri;}) add(item.uri.size()*2);
     if constexpr(requires{item.mimeType;}) add(item.mimeType.size()*2);
-    if constexpr(requires{item.data;}) add(item.data.size()*2);
-    if constexpr(requires{item.image;}) add(item.image.size()*2);
     if constexpr(requires{item.extras;}) value(item.extras);
     if constexpr(requires{item.extensions;}) for(const auto& [name,extension]:item.extensions) {add(name.size()+64);value(extension);}
     if constexpr(requires{item.extensions_json_string;}) add(item.extensions_json_string.size());
     if constexpr(requires{item.extras_json_string;}) add(item.extras_json_string.size());
+  }
+  template<class T> void record(const T& item) {
+    recordMetadata(item);
+    if constexpr(requires{item.data;}) add(item.data.size(),2);
+    if constexpr(requires{item.image;}) add(item.image.size(),2);
   }
 };
 }
@@ -64,7 +67,9 @@ void SceneManager::validateMaterialResourceSource(const tinygltf::Model& source)
   Budget budget;
   const auto records=[&](const auto& rows) {
     if(rows.size()>maxSources) throw std::length_error("Material source resource count exceeds its limit");
-    for(const auto& row:rows) budget.record(row);
+    // The loader already owns the binary payloads. Validate declarations
+    // here without charging the entire GLB against the material edit cap.
+    for(const auto& row:rows) budget.recordMetadata(row);
   };
   records(source.buffers);records(source.bufferViews);records(source.images);records(source.samplers);records(source.textures);
   if(source.materials.size()>maxSources) throw std::length_error("Material source definitions exceed their count limit");

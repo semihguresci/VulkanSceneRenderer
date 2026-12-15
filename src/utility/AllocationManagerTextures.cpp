@@ -25,15 +25,6 @@ bool canBlit(VkPhysicalDevice device, VkFormat format) {
   return (properties.optimalTilingFeatures & needed) == needed;
 }
 
-TextureUploadPlan textureUploadPlan(VkPhysicalDevice device,
-    const container::material::TextureImageData& image) {
-  VkPhysicalDeviceProperties properties{};
-  vkGetPhysicalDeviceProperties(device, &properties);
-  return PlanTextureImageUpload(image, properties.limits.maxImageDimension2D,
-      canBlit(device, image.format), 256ull * 1024 * 1024,
-      std::max<VkDeviceSize>(4, properties.limits.optimalBufferCopyOffsetAlignment));
-}
-
 VkImageCreateInfo textureImageInfo(const container::material::TextureImageData& image,
     const TextureUploadPlan& plan, std::span<const uint32_t> queueFamilies = {}) {
   VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -67,18 +58,33 @@ void barrier(VkCommandBuffer command, VkImage image, VkImageLayout before,
 }
 } // namespace
 
+TextureUploadPlan AllocationManager::textureUploadPlan(const container::material::TextureImageData& image) const {
+  return PlanTextureImageUpload(image, maxTextureDimension_, canBlit(physicalDevice_, image.format),
+                                maxTextureStagingBytes_, textureCopyAlignment_);
+}
+
 VkDeviceSize AllocationManager::textureAllocationBytes(const VkImageCreateInfo& info) const {
+  VkImageFormatProperties format{};
+  if (vkGetPhysicalDeviceImageFormatProperties(physicalDevice_, info.format, info.imageType,
+          info.tiling, info.usage, info.flags, &format) != VK_SUCCESS ||
+      info.extent.width > format.maxExtent.width || info.extent.height > format.maxExtent.height ||
+      info.extent.depth > format.maxExtent.depth || info.mipLevels > format.maxMipLevels ||
+      info.arrayLayers > format.maxArrayLayers || !(format.sampleCounts & info.samples))
+    throw std::runtime_error("texture dimensions or usage exceed the device format limits");
   VkDeviceImageMemoryRequirements query{VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS};
   query.pCreateInfo = &info;
   VkMemoryRequirements2 requirements{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
   vkGetDeviceImageMemoryRequirements(device_, &query, &requirements);
+  if (requirements.memoryRequirements.size > format.maxResourceSize ||
+      requirements.memoryRequirements.size > maxTextureAllocationBytes_)
+    throw std::runtime_error("texture allocation exceeds the device resource limits");
   return requirements.memoryRequirements.size;
 }
 
 SceneAssetBytes AllocationManager::textureAssetBytes(
     const container::material::TextureImageData& image,
     std::span<const uint32_t> queueFamilies) const {
-  const auto plan = textureUploadPlan(physicalDevice_, image);
+  const auto plan = textureUploadPlan(image);
   return {textureAllocationBytes(textureImageInfo(image, plan, queueFamilies)),
           memoryManager_->bufferAllocationBytes(plan.stagingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)};
 }
@@ -88,9 +94,9 @@ container::material::TextureDecodeOptions AllocationManager::textureDecodeOption
   if (!physicalDevice_) throw std::runtime_error("texture device is not initialized");
   container::material::TextureDecodeOptions options;
   options.isSrgb = isSrgb; options.strictKhrBasisu = strictKhrBasisu;
-  VkPhysicalDeviceProperties limits{};
-  vkGetPhysicalDeviceProperties(physicalDevice_, &limits);
-  options.maxDimension = std::min(options.maxDimension, limits.limits.maxImageDimension2D);
+  options.maxDimension = maxTextureDimension_;
+  options.maxEncodedBytes = std::vector<std::byte>{}.max_size();
+  options.maxDecodedBytes = std::min(options.maxEncodedBytes, maxTextureAllocationBytes_);
   const auto add = [&](VkFormat format) {
     if (supported(physicalDevice_, format)) options.allowedFormats.push_back(format);
   };
@@ -113,6 +119,16 @@ container::material::TextureDecodeOptions AllocationManager::textureDecodeOption
     for (int format = VK_FORMAT_ASTC_4x4_UNORM_BLOCK; format <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK; ++format)
       add(static_cast<VkFormat>(format));
   if (options.allowedFormats.empty()) throw std::runtime_error("device exposes no supported sampled texture output format");
+  return options;
+}
+
+container::material::TextureDecodeOptions AllocationManager::boundedTextureDecodeOptions(
+    bool isSrgb, bool strictKhrBasisu) const {
+  auto options = textureDecodeOptions(isSrgb, strictKhrBasisu);
+  const container::material::TextureDecodeOptions defaults;
+  options.maxDimension = std::min(options.maxDimension, defaults.maxDimension);
+  options.maxEncodedBytes = std::min(options.maxEncodedBytes, defaults.maxEncodedBytes);
+  options.maxDecodedBytes = std::min(options.maxDecodedBytes, defaults.maxDecodedBytes);
   return options;
 }
 
@@ -140,7 +156,7 @@ container::material::TextureResource AllocationManager::createTextureFromImageDa
       throw std::invalid_argument("Texture fallback does not match its mip source");
     }
   }
-  const auto plan = textureUploadPlan(physicalDevice_, imageData);
+  const auto plan = textureUploadPlan(imageData);
   const auto info = textureImageInfo(imageData, plan, queueFamilies);
   const auto residentBytes = textureAllocationBytes(info);
   mipSource.residentBytes = residentBytes;

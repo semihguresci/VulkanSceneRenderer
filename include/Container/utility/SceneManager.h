@@ -155,6 +155,7 @@ struct SceneMergeGenerationLimits {
   // Detached geometry/runtime payloads, temporary source-ordered bind copies,
   // source plans and prepared images are charged together before GPU uploads.
   uint64_t maxPreparedCpuBytes{2ull * 1024 * 1024 * 1024};
+  bool trustedLocalTextures{false};
 };
 
 struct MaterialGenerationLimits {
@@ -972,7 +973,7 @@ class SceneManager {
   [[nodiscard]] TextureResourceLifecycleView textureResourceLifecycleView() const noexcept;
   [[nodiscard]] bool sourceResourceActive(TextureResourceSelection) const noexcept;
   void refreshTextureResourceLifecycle(container::util::ResourceRetirementPolicy policy=
-      container::util::ResourceRetirementPolicy::BlockPreparations,uint64_t maxCpuBytes=512ull*1024*1024,
+      container::util::ResourceRetirementPolicy::BlockPreparations,std::optional<uint64_t> maxCpuBytes=std::nullopt,
       const container::geometry::gltf::AnimationPlayer* player=nullptr) const;
   struct RuntimeMaterialProvenance;
   struct SourceResourcePhaseTable {
@@ -1081,7 +1082,7 @@ class SceneManager {
   void uploadMaterialBuffer();
   [[nodiscard]] std::span<const uint32_t> materialQueueFamilies() const noexcept;
   [[nodiscard]] container::gpu::AllocatedBuffer createMaterialStorageBuffer(VkDeviceSize bytes) const;
-  void uploadTextureMetadataBuffer(uint64_t maxLogicalCpuBytes=512ull*1024*1024);
+  void uploadTextureMetadataBuffer(std::optional<uint64_t> maxLogicalCpuBytes=std::nullopt);
   static void validateGltfTextureResourceTable(
       const container::material::GltfTextureResources&, size_t sourceTextureCount,
       size_t runtimeResourceCount);

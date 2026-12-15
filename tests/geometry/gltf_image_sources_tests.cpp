@@ -285,6 +285,31 @@ TEST(GltfImageSources, MissingSelectedExternalAndMalformedViewRejectWithImageCon
   value["images"][0]["bufferView"] = 0; value["bufferViews"][0]["byteOffset"] = 3;
   fails([&] { (void)gltf::LoadSourceModel(fixture.save(value).string()); }, "image[0] view byte range");
 }
+TEST(GltfImageSources, RetainedImageLimitAppliesToUriAndBufferViewBeforeDeviceDecode) {
+  Fixture fixture;
+  const auto encoded = embeddedBytes(kPng);
+  for (const bool embeddedView : {false, true}) {
+    auto value = asset();
+    if (embeddedView) {
+      value["buffers"] = {{{"byteLength", encoded.size()}, {"uri", std::string(kPng).replace(
+          0, std::string(kPng).find(','), "data:application/octet-stream;base64")}}};
+      value["bufferViews"] = {{{"buffer", 0}, {"byteLength", encoded.size()}}};
+      value["images"][0] = {{"bufferView", 0}, {"mimeType", "image/png"}};
+    }
+    const auto path = fixture.save(value).string();
+    gltf::LoadOptions options;
+    options.retainEncodedImages = true;
+    options.maxRetainedImageBytes = encoded.size() - 1;
+    fails([&] { (void)gltf::LoadSourceModel(path, options); }, "image[0]");
+    for (const auto limit : {uint64_t(encoded.size()), uint64_t(INT_MAX), uint64_t(UINT64_MAX)}) {
+      options.maxRetainedImageBytes = limit;
+      EXPECT_EQ(gltf::LoadSourceModel(path, options).images[0].image, encoded);
+    }
+    options.retainEncodedImages = false;
+    options.maxRetainedImageBytes = 1;
+    EXPECT_EQ(gltf::LoadSourceModel(path, options).images[0].image.size(), 4u);
+  }
+}
 TEST(GltfImageSources, EncodedCopiesAndDecodedPixelsObserveTheAggregateInputBudget) {
   Fixture fixture; const auto value = asset(); const auto path = fixture.save(value);
   const auto encoded = embeddedBytes(kPng);

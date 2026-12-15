@@ -133,8 +133,8 @@ bool sameImage(const TextureImageData& first, const TextureImageData& second) {
 PreparedGltfTextures PrepareGltfTextures(const tinygltf::Model& model,
     const TextureDecodeOptions& deviceProfile, uint64_t maxPreparedBytes,
     bool enableExperimentalMaterials, uint32_t streamingFallbackExtent, std::stop_token stop) {
-  if (!maxPreparedBytes || maxPreparedBytes > kMaximumGltfTextureMemoryBytes)
-    throw std::invalid_argument("glTF texture preparation budget must be finite and in [1,17179869184] bytes");
+  if (!maxPreparedBytes)
+    throw std::invalid_argument("glTF texture preparation has no bytes available");
   container::util::checkModelImportCancellation(stop);
   const auto plan = container::geometry::gltf::SelectTextureImageSources(model);
   const auto requiredRoles = roles(model, enableExperimentalMaterials);

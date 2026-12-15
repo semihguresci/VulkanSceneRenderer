@@ -20,11 +20,11 @@ def check(exe):
         else:
             assert expected in output and STOP not in output,(arguments,output)
         cases.append(dict(arguments=arguments,valid=expected is None,returnCode=result.returncode,diagnostic=output.strip()))
-    for value in ('1','512','1024','2048','16384'):
+    for value in ('0','1','512','1024','2048','16384','16385','4294967295'):
         invoke(['--texture-memory-mb',value])
     invoke(['--texture-memory-mb','1','--texture-memory-mb','16384'])
-    for value in ('','0','-1','+1','1.0','1junk',' 1','1 ','16385','4294967296','18446744073709551615','nan','inf'):
-        invoke(['--texture-memory-mb',value],'--texture-memory-mb must be an integer in [1,16384] MiB')
+    for value in ('','-1','+1','1.0','1junk',' 1','1 ','4294967296','18446744073709551615','nan','inf'):
+        invoke(['--texture-memory-mb',value],'--texture-memory-mb must be an unsigned 32-bit integer in MiB')
     invoke(['--texture-memory-mb'],'missing value for --texture-memory-mb',stop=False)
     for option in ('--asset-memory-mb', '--asset-upload-mb'):
         for value in ('0', '1', '512', '4294967295'):
@@ -35,10 +35,10 @@ def check(exe):
     invoke(['--asset-memory-mb', '1', '--asset-upload-mb', '2', '--asset-memory-mb', '0'])
     help_result=subprocess.run([str(exe),'--help'],cwd=exe.parent,capture_output=True,text=True,errors='replace',timeout=20,
         creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-    assert help_result.returncode==0 and '[1,16384] MiB (1024)' in help_result.stdout
+    assert help_result.returncode==0 and 'decoded glTF texture cap in MiB (0 = uncapped, default)' in help_result.stdout
     for option in ('--texture-memory-mb', '--asset-memory-mb', '--asset-upload-mb'):
         assert option in help_result.stdout
-    cases.append(dict(arguments=['--help'],valid=True,returnCode=0,defaultBudgetMiB=1024))
+    cases.append(dict(arguments=['--help'],valid=True,returnCode=0,defaultBudgetMiB=0))
     return dict(passed=True,gpuInitialized=False,caseCount=len(cases),cases=cases)
 
 def main():

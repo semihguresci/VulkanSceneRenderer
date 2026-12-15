@@ -46,6 +46,18 @@ TEST(TextureUploadPlan, AlignsEveryMipForNarrowTexelsAndCompressedBlocks) {
   EXPECT_EQ(blocks.copies[1].bufferOffset, 32u); EXPECT_EQ(blocks.copies[2].bufferOffset, 40u);
   EXPECT_EQ(blocks.stagingBytes, 48u);
 }
+TEST(TextureUploadPlan, LargeAlignedOffsetsRespectDeviceAndHostRangesWithoutAllocatingStaging) {
+  const auto data = image(VK_FORMAT_R8G8B8A8_UNORM, 2, 2, 2);
+  // An artificial copy alignment exercises 64-bit offset accounting with 20 bytes of texels.
+  constexpr VkDeviceSize alignment = 1ull << 32;
+  if constexpr (sizeof(std::ptrdiff_t) >= 8) {
+    const auto plan = PlanTextureImageUpload(data, 4096, false, alignment + 4, alignment);
+    EXPECT_EQ(plan.copies.at(1).bufferOffset, alignment);
+    EXPECT_EQ(plan.stagingBytes, alignment + 4);
+  }
+  EXPECT_THROW((void)PlanTextureImageUpload(data, 4096, false, alignment + 3, alignment), std::invalid_argument);
+  EXPECT_THROW((void)PlanTextureImageUpload(data, 4096, false, VK_WHOLE_SIZE, 1ull << 63), std::invalid_argument);
+}
 TEST(TextureUploadPlan, RejectsMalformedChainsAndBudgetOverflowBeforeAllocation) {
   EXPECT_THROW((void)PlanTextureImageUpload({}, 4096, false), std::invalid_argument);
   auto data = image(VK_FORMAT_R8G8B8A8_UNORM, 8, 4, 2);

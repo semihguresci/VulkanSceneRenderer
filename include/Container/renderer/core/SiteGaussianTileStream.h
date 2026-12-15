@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Container/renderer/effects/GaussianSplatPass.h"
+#include "Container/scene/GaussianTileScheduler.h"
 #include "Container/utility/GaussianTileManifest.h"
 
 #include <glm/vec2.hpp>
@@ -24,6 +25,7 @@ struct SiteGaussianTileView {
   glm::dmat4 projection{1.0};
   glm::uvec2 extent{};
   bool rasterAvailable{};
+  scene::GaussianTileMemory memory{};
 };
 
 class SiteGaussianTileStream {

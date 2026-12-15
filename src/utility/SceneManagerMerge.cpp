@@ -12,6 +12,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -83,6 +84,52 @@ uint64_t residentBytes(const tinygltf::Model& model) {
   uint64_t bytes{};
   for(const auto& buffer:model.buffers) bytes=checkedAdd(bytes,buffer.data.size());
   for(const auto& image:model.images) bytes=checkedAdd(bytes,image.image.size());
+  return bytes;
+}
+// A GLB may retain both the encoded image and its original buffer range.
+// Count overlapping or repeated ranges only once, without granting credit for
+// geometry and padding elsewhere in the same buffer.
+uint64_t residentImageBytes(const tinygltf::Model& model,const SceneMergeGenerationLimits& limits) {
+  using Slice=std::tuple<int,size_t,size_t>;
+  if(model.images.size()>limits.source.maxTableEntries ||
+      checkedBytes(model.images.size(),sizeof(Slice))>limits.maxPreparedCpuBytes)
+    mergeFailure("image range preflight exceeds its budget");
+  std::vector<Slice> slices;
+  slices.reserve(model.images.size());
+  uint64_t bytes{};
+  for(const auto& image:model.images) {
+    bytes=checkedAdd(bytes,image.image.size());
+    if(image.bufferView<0) continue;
+    if(size_t(image.bufferView)>=model.bufferViews.size()) mergeFailure("invalid image buffer view");
+    const auto& view=model.bufferViews[size_t(image.bufferView)];
+    if(view.buffer<0 || size_t(view.buffer)>=model.buffers.size()) mergeFailure("invalid image buffer");
+    const auto size=model.buffers[size_t(view.buffer)].data.size();
+    if(view.byteOffset>size || view.byteLength>size-view.byteOffset) mergeFailure("invalid image buffer range");
+    slices.emplace_back(view.buffer,view.byteOffset,view.byteOffset+view.byteLength);
+  }
+  std::sort(slices.begin(),slices.end());
+  int previous=-1;
+  size_t end{};
+  for(const auto& [buffer,first,last]:slices) {
+    if(buffer!=previous) {previous=buffer;end=0;}
+    if(last>end) bytes=checkedAdd(bytes,last-std::max(first,end));
+    end=std::max(end,last);
+  }
+  return bytes;
+}
+
+uint64_t sessionImageBytes(const tinygltf::Model& live,const tinygltf::Model& archive,
+    const tinygltf::Model& incoming,GltfSessionResourcePhases phases,const SceneMergeGenerationLimits& limits) {
+  // Match PlanGltfSessionSources: evaluated input, archive and incoming plus
+  // two outputs, with two copies of any live-only image overlays.
+  const auto sources=checkedAdd(residentImageBytes(archive,limits),residentImageBytes(incoming,limits));
+  auto bytes=checkedAdd(residentImageBytes(live,limits),checkedBytes(sources,3));
+  if(live.images.size()>archive.images.size()) mergeFailure("invalid evaluated image prefix");
+  ValidateGltfSourceResourcePhases(archive,phases.archive);
+  ValidateGltfSourceResourcePhases(live,phases.evaluated);
+  for(size_t i=0;i<live.images.size();++i)
+    if(!phases.archive.imageActive(i) || !phases.evaluated.imageActive(i))
+      bytes=checkedAdd(bytes,checkedBytes(live.images[i].image.size(),2));
   return bytes;
 }
 uint64_t streamBytes(const Model& model) {
@@ -481,10 +528,12 @@ void SceneManager::PreparedMergeGeneration::prepareResourceDependencies(const Sc
       target.materialResourceDependencyMapMatches(target.materialResourceDependencies_,target.textureResourceLifecycle_,targetPlayer)) {
     staged->bytes=budget.bytes-coexistence;resourceDependencies_=std::move(staged);return;
   }
-  TextureResourceLifecycleLimits limits;limits.maxOwnedBytes=budget.limit-budget.bytes;
+  const auto view=target.textureResourceLifecycleView();
+  auto limits=TextureResourceLoadLimits(view);
+  limits.maxOwnedBytes=budget.limit-budget.bytes;
   limits.retirementPolicy=container::util::ResourceRetirementPolicy::InvalidatePreparations;
   staged->published=staged->shared?staged->before:staged->targetBefore;
-  staged->mutation=ReconcileTextureResourceLifecycle(staged->published,target.textureResourceLifecycleView(),limits);
+  staged->mutation=ReconcileTextureResourceLifecycle(staged->published,view,limits);
   const auto sourceBytes=staged->mutation.ownedBytes();budget.add(sourceBytes);
   const auto& outgoing=staged->shared?staged->beforeDependencies:staged->targetBeforeDependencies;
   staged->dependencies=target.stageCurrentMaterialResourceDependencies(staged->mutation,budget.limit-budget.bytes,outgoing,targetPlayer);
@@ -700,10 +749,16 @@ SceneManager::PreparedMergeGeneration SceneManager::prepareMergeGeneration(
   auto sourceLimits=limits.source;
   sourceLimits.maxResidentBytes=std::min(sourceLimits.maxResidentBytes,limits.maxPreparedCpuBytes);
   sourceLimits.maxMetadataBytes=std::min(sourceLimits.maxMetadataBytes,limits.maxPreparedCpuBytes);
+  const GltfSessionResourcePhases phases{{archiveResourcePhases_.images,archiveResourcePhases_.textures},
+                                        {gltfResourcePhases_.images,gltfResourcePhases_.textures}};
+  if(limits.trustedLocalTextures && sourceLimits.maxResidentBytes<limits.maxPreparedCpuBytes) {
+    // Keep the source budget for non-image data. All copies, including the
+    // image bytes, are still charged to the detached CPU transaction below.
+    const auto images=sessionImageBytes(gltfModel_,exportSource_,incoming.gltfModel,phases,limits);
+    sourceLimits.maxResidentBytes+=std::min(images,limits.maxPreparedCpuBytes-sourceLimits.maxResidentBytes);
+  }
   result.sources_=std::make_unique<GltfSessionMergePlan>(
-      PlanGltfSessionSources(gltfModel_,exportSource_,incoming.gltfModel,options,sourceLimits,
-          {{archiveResourcePhases_.images,archiveResourcePhases_.textures},
-           {gltfResourcePhases_.images,gltfResourcePhases_.textures}}));
+      PlanGltfSessionSources(gltfModel_,exportSource_,incoming.gltfModel,options,sourceLimits,phases));
   const auto& plan=result.sources_->merge;
   if(plan.destinationScene<0 || size_t(plan.destinationScene)!=selectedScene_)
     mergeFailure("merge destination must be the currently selected scene");
@@ -776,7 +831,8 @@ SceneManager::PreparedMergeGeneration SceneManager::prepareMergeGeneration(
       2*sizeof(container::material::PreparedGltfTextureBinding)+
       2*sizeof(container::material::PreparedGltfTextureImage)+128));
   auto preparedTextures=container::material::PrepareGltfTextures(incoming.gltfModel,
-      allocationManager_->textureDecodeOptions(false),
+      limits.trustedLocalTextures ? allocationManager_->textureDecodeOptions(false)
+                                  : allocationManager_->boundedTextureDecodeOptions(false),
       std::min(limits.maxPreparedTextureBytes,cpu.limit-cpu.bytes), config_.experimentalGltfMaterials);
   for(const auto& image:preparedTextures.images)
     for(const auto& mip:image.image.mips) cpu.add(mip.bytes.size());

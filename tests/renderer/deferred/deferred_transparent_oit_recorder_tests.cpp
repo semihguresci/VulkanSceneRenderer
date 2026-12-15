@@ -1,4 +1,5 @@
 #include "Container/renderer/deferred/DeferredTransparentOitRecorder.h"
+#include "Container/renderer/effects/OitPoolGrowth.h"
 
 #include "Container/renderer/scene/DrawCommand.h"
 
@@ -79,6 +80,17 @@ TEST(DeferredTransparentOitRecorderTests,
                                       VK_ACCESS_2_HOST_READ_BIT);
   EXPECT_EQ(barrier.srcQueueFamilyIndex, VK_QUEUE_FAMILY_IGNORED);
   EXPECT_EQ(barrier.dstQueueFamilyIndex, VK_QUEUE_FAMILY_IGNORED);
+}
+
+TEST(DeferredTransparentOitRecorderTests, GrowthUsesFreeBytesAcrossEveryImage) {
+  using container::renderer::oitPoolGrowthLimit;
+  EXPECT_EQ(oitPoolGrowthLimit(10, 100, 95, 3, 32), 10u);
+  EXPECT_EQ(oitPoolGrowthLimit(10, 100, 96, 3, 32), 11u);
+  EXPECT_EQ(oitPoolGrowthLimit(10, 100, UINT64_MAX, 3, 32), 100u);
+  EXPECT_EQ(oitPoolGrowthLimit(10, 100, 512, 0, 32), 10u);
+  EXPECT_EQ(oitPoolGrowthLimit(10, 100, 512, 3, 0), 10u);
+  // 512 MiB of headroom permits a larger pool than the former 384 MiB ceiling.
+  EXPECT_EQ(oitPoolGrowthLimit(10, 20000000, 512ull << 20, 2, 32), 8388618u);
 }
 
 TEST(DeferredTransparentOitRecorderTests, OnlyAnOverflowRequestsPoolGrowth) {

@@ -387,7 +387,8 @@ private:
   void appendGltfMergeTelemetry(nlohmann::json& json) const;
   bool mergeSceneModel(const std::string& path,
       const container::geometry::gltf::GltfMergeOptions& options,
-      const container::geometry::GltfLoadResult* prepared = nullptr, uint32_t* projectRoot = nullptr);
+      const container::geometry::GltfLoadResult* prepared = nullptr, uint32_t* projectRoot = nullptr,
+      bool trustedLocal = false);
   bool duplicateSceneNode(uint32_t node, std::optional<std::string> name = std::nullopt, uint32_t* projectRoot = nullptr);
   uint32_t addScenePrimitive(ScenePrimitiveKind kind, std::string name = {},
       std::optional<uint32_t> parent = std::nullopt);

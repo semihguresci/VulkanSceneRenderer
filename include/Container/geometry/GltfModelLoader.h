@@ -75,6 +75,12 @@ struct LoadOptions {
   // fingerprints, with locations relative to the primary source.
   bool inventorySourceFiles{false};
   size_t maxGaussianGpuBytes{std::numeric_limits<size_t>::max()};
+  // Retained containers can be passed directly to a device-specific decoder.
+  // Other callers keep the CPU codec defaults. TinyGLTF uses signed int sizes.
+  std::optional<uint64_t> maxRetainedImageBytes;
+  // Includes packed SPZ streams as well as decoded splats and materials.
+  // Leave unset to use the bounded CPU decoder profile.
+  std::optional<size_t> maxGaussianDecodedBytes;
 };
 
 // Capability policy for consumers of static mesh primitives without materials

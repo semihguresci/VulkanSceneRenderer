@@ -365,6 +365,31 @@ uint64_t generationBytes(const Tables& tables) {
 }
 }
 
+TextureResourceLifecycleLimits TextureResourceLoadLimits(const TextureResourceLifecycleView& view) {
+  TextureResourceLifecycleLimits limits;
+  uint64_t payload = 0;
+  for (const auto* source : {&view.archive, &view.evaluated}) {
+    if (source->images.size() > limits.maxRows) exceeded();
+    uint64_t slices = 0, backing = 0, retained = 0;
+    for (size_t i = 0; i < source->images.size(); ++i) {
+      const auto bytes = imageBytes(*source, i).size();
+      const auto slice = imageSlice(*source, source->images[i]).size();
+      payload = plus(payload, bytes);
+      slices = plus(slices, slice);
+      retained = plus(retained, std::min(bytes, slice));
+    }
+    // Retained GLB aliases each already own a copy of the encoded image.
+    // For bare buffer references bound amplification by the resident buffers.
+    for (const auto& buffer : source->buffers) backing = plus(backing, buffer.data.size());
+    payload = plus(payload, std::max(retained, std::min(slices, backing)));
+  }
+  // Preparation charges the copy and the complete published generation.
+  // Reconciliation can compare, check the unchanged core, then copy.
+  limits.maxOwnedBytes = plus(limits.maxOwnedBytes, times(2, payload));
+  limits.maxWork = plus(limits.maxWork, times(3, payload));
+  return limits;
+}
+
 struct TextureResourceReferenceOwner::State {
   std::vector<std::shared_ptr<Authority>> authorities;
   std::vector<SelectedRow> rows;
