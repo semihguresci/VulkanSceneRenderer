@@ -135,7 +135,26 @@ TEST(IfcTessellatedLoader, RameTowerDisplayHasOneOrMoreMeshesPerProductAndLevell
     EXPECT_NE(warning.reason.find("Retained display surfaces"), std::string::npos);
   }
   std::unordered_set<std::string> meshes, flights;
+  double parapetArea = 0.;
   for (const auto &element : model.elements) {
+    if (element.sourceId == "#220474") {
+      // This clipped parapet wall has the right bounds and volume even
+      // when a paper-thin flange extends across its end face. Check the
+      // total surface area independently of the triangulation.
+      ASSERT_EQ(element.geometryKind, container::geometry::dotbim::GeometryKind::Mesh);
+      const auto range = std::ranges::find(
+          model.meshRanges, element.meshId, &container::geometry::dotbim::MeshRange::meshId);
+      ASSERT_NE(range, model.meshRanges.end());
+      const auto world = [&](size_t i) {
+        return glm::dvec3(glm::dmat4(element.transform) *
+            glm::dvec4(model.vertices.at(model.indices.at(i)).position, 1.));
+      };
+      for (size_t i = range->firstIndex; i < size_t(range->firstIndex) + range->indexCount;
+           i += 3) {
+        const auto a = world(i);
+        parapetArea += .5 * glm::length(glm::cross(world(i + 1) - a, world(i + 2) - a));
+      }
+    }
     if (element.geometryKind != container::geometry::dotbim::GeometryKind::Mesh)
       continue;
     meshes.insert(element.sourceId);
@@ -146,6 +165,7 @@ TEST(IfcTessellatedLoader, RameTowerDisplayHasOneOrMoreMeshesPerProductAndLevell
   }
   EXPECT_EQ(meshes.size(), 1113u);
   EXPECT_EQ(flights.size(), 5u);
+  EXPECT_NEAR(parapetArea, 2.00934, .001);
 }
 
 container::geometry::ifc::detail::CurvedFaceChartLoop
@@ -1432,8 +1452,78 @@ TEST(IfcTessellatedLoader, PreservesPolygonHolesAndPnIndexOnVerticalPlane) {
   }
 }
 
+TEST(IfcTessellatedLoader, DisplayPreservesThe3DVerticesOfTwistedRoadStrips) {
+  using namespace container::geometry::ifc;
+  const auto step = polygonFixture(
+      "((0.,0.,0.),(4.,0.,0.),(4.,2.,0.012),(0.,2.,0.))",
+      "IFCINDEXEDPOLYGONALFACE((1,2,3,4))");
+  EXPECT_TRUE(LoadFromStep(step).elements.empty());
+  const auto model = LoadFromStep(step, 1.f, {}, SurfaceRecovery::Display);
+  ASSERT_EQ(model.elements.size(), 1u);
+  EXPECT_EQ(model.indices.size(), 6u);
+  EXPECT_NEAR(meshArea(model), 8., .001);
+  EXPECT_TRUE(std::ranges::any_of(model.vertices, [](const auto &v) {
+    return v.position == glm::vec3(4.f, 2.f, .012f);
+  }));
+  for (const auto &vertex : model.vertices)
+    EXPECT_GT(vertex.normal.z, .99f);
+  EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Partial);
+  EXPECT_EQ(model.importReport.partialProductCount, 1u);
+  ASSERT_EQ(model.importReport.diagnostics.size(), 1u);
+  const auto &warning = model.importReport.diagnostics.front();
+  EXPECT_EQ(warning.entityId, 21u);
+  EXPECT_NE(warning.reason.find("Retained display surfaces only"), std::string::npos);
+}
+
+TEST(IfcTessellatedLoader, DisplayKeepsPolygonStyleWhenDroppingCollapsedFaces) {
+  using namespace container::geometry::ifc;
+  constexpr auto step = R"ifc(ISO-10303-21; DATA;
+    #20=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(3.,0.,0.),(3.,2.,0.),(0.,2.,0.)));
+    #21=IFCPOLYGONALFACESET(#20,.F.,(#22,#23),$);
+    #22=IFCINDEXEDPOLYGONALFACE((1,2,2,1));
+    #23=IFCINDEXEDPOLYGONALFACE((1,2,2,3,4,1));
+    #24=IFCCOLOURRGBLIST(((1.,0.,0.),(0.,1.,0.)));
+    #25=IFCINDEXEDCOLOURMAP(#21,$,#24,(1,2));
+    #30=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#21));
+    #31=IFCPRODUCTDEFINITIONSHAPE($,$,(#30));
+    #40=IFCBUILDINGELEMENTPROXY('hero',$,'Hero',$,$,$,#31,$,$);
+    ENDSEC; END-ISO-10303-21;)ifc";
+  EXPECT_TRUE(LoadFromStep(step).elements.empty());
+  const auto model = LoadFromStep(step, 1.f, {}, SurfaceRecovery::Display);
+  ASSERT_EQ(model.elements.size(), 1u);
+  EXPECT_NEAR(meshArea(model), 6., 1e-6);
+  EXPECT_FLOAT_EQ(model.elements.front().color.g, 1.f);
+  EXPECT_FLOAT_EQ(model.elements.front().color.r, 0.f);
+  ASSERT_EQ(model.importReport.diagnostics.size(), 1u);
+  EXPECT_NE(model.importReport.diagnostics.front().reason.find("omitted 1"),
+            std::string::npos);
+}
+
+TEST(IfcTessellatedLoader, DisplayRecoveredPolygonsCannotSupplyBooleanSolids) {
+  using namespace container::geometry::ifc;
+  // The repeated vertex can be removed to draw a watertight tetrahedron.
+  // The resulting shell is still unsuitable for a Boolean operation.
+  constexpr auto entities =
+      "#20=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.)));"
+      "#21=IFCPOLYGONALFACESET(#20,.T.,(#22,#23,#24,#25),$);"
+      "#22=IFCINDEXEDPOLYGONALFACE((1,3,3,2));"
+      "#23=IFCINDEXEDPOLYGONALFACE((1,2,4));"
+      "#24=IFCINDEXEDPOLYGONALFACE((2,3,4));"
+      "#25=IFCINDEXEDPOLYGONALFACE((3,1,4));"
+      "#10=IFCBOOLEANRESULT(.UNION.,#21,#21);";
+  const auto load = [&](std::string_view item) {
+    return LoadFromStep(solidFixture(entities, item), 1.f, {}, SurfaceRecovery::Display);
+  };
+  EXPECT_EQ(load("#21").indices.size(), 12u);
+  const auto model = load("#10");
+  EXPECT_TRUE(model.elements.empty());
+  EXPECT_EQ(model.importReport.skippedProductCount, 1u);
+}
+
 TEST(IfcTessellatedLoader, RejectsMalformedPolygonTopologyAndIndices) {
-  const std::array<std::string, 4> fixtures{
+  const std::array<std::string, 5> fixtures{
+      polygonFixture("((0.,0.,0.),(4.,0.,0.),(4.,2.,3.),(0.,2.,0.))",
+                     "IFCINDEXEDPOLYGONALFACE((1,2,3,4))"),
       polygonFixture("((0.,0.,0.),(4.,0.,0.),(4.,4.,0.),(0.,4.,0.),"
                      "(5.,1.,0.),(5.,2.,0.),(6.,2.,0.),(6.,1.,0.))",
                      "IFCINDEXEDPOLYGONALFACEWITHVOIDS((1,2,3,4),((5,6,7,8)))"),
@@ -1444,6 +1534,8 @@ TEST(IfcTessellatedLoader, RejectsMalformedPolygonTopologyAndIndices) {
       polygonFixture("((0.,0.,0.),(1.,$ ,0.),(1.,0.,0.),(0.,1.,0.))",
                      "IFCINDEXEDPOLYGONALFACE((1,2,3))")};
   for (const auto &fixture : fixtures) {
+    EXPECT_TRUE(container::geometry::ifc::LoadFromStep(
+        fixture, 1.f, {}, container::geometry::ifc::SurfaceRecovery::Display).elements.empty());
     const auto model = container::geometry::ifc::LoadFromStep(fixture);
     EXPECT_TRUE(model.elements.empty());
     EXPECT_TRUE(model.vertices.empty());
@@ -1502,6 +1594,181 @@ TEST(IfcTessellatedLoader,
   ASSERT_EQ(model.importReport.diagnostics.size(), 2u);
   EXPECT_EQ(model.importReport.representationWarnings.at("IFCSWEPTDISKSOLID"),
             2u);
+}
+
+TEST(IfcTessellatedLoader, DisplayKeepsDraftingCurvesOnlyWithoutAMeshBody) {
+  using namespace container::geometry::ifc;
+  const std::string source = R"ifc(ISO-10303-21; DATA;
+    #1=IFCCARTESIANPOINT((0.,0.)); #2=IFCCARTESIANPOINT((2.,0.));
+    #3=IFCPOLYLINE((#1,#2)); #4=IFCGEOMETRICCURVESET((#3));
+    #5=IFCSHAPEREPRESENTATION($,'Profile','GeometricCurveSet',(#4));
+    #6=IFCSHAPEREPRESENTATION($,'FootPrint','GeometricCurveSet',(#4));
+    #7=IFCSHAPEREPRESENTATION($,'Axis','Curve2D',(#3));
+    #8=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(0.,0.,1.)));
+    #9=IFCTRIANGULATEDFACESET(#8,$,.F.,((1,2,3)),$);
+    #10=IFCSHAPEREPRESENTATION($,'Body','Tessellation',(#9));
+    #11=IFCPRODUCTDEFINITIONSHAPE($,$,(#5,#10,#6,#7));
+    #12=IFCWALL('wall',$,$,$,$,$,#11,$);
+    #13=IFCPRODUCTDEFINITIONSHAPE($,$,(#5));
+    #14=IFCANNOTATION('drawing',$,$,$,$,$,#13);
+    ENDSEC; END-ISO-10303-21;)ifc";
+  EXPECT_EQ(LoadFromStep(source).elements.size(), 5u);
+  const auto display = LoadFromStep(source, 1.f, {}, SurfaceRecovery::Display);
+  ASSERT_EQ(display.elements.size(), 2u);
+  using container::geometry::dotbim::GeometryKind;
+  EXPECT_EQ(display.elements[0].geometryKind, GeometryKind::Mesh);
+  EXPECT_EQ(display.elements[1].sourceId, "#14");
+  EXPECT_EQ(display.elements[1].geometryKind, GeometryKind::Curves);
+}
+
+TEST(IfcTessellatedLoader, TinOmitsVoidsAndHolesWithoutShiftingFaceColours) {
+  using namespace container::geometry::ifc;
+  const auto tin = [](std::string flags) {
+    return LoadFromStep(solidFixture(
+        "#2=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(2.,0.,0.),(2.,2.,0.),"
+        "(0.,2.,0.),(-2.,0.,0.)));"
+        "#10=IFCTRIANGULATEDIRREGULARNETWORK(#2,$,.F.,"
+        "((1,2,3),(1,3,4),(1,4,5)),$," + flags + ");"
+        "#11=IFCCOLOURRGBLIST(((1.,0.,0.),(0.,1.,0.)));"
+        "#12=IFCINDEXEDCOLOURMAP(#10,$,#11,(1,1,2));"));
+  };
+  const auto model = tin("(-1,-2,7)");
+  ASSERT_EQ(model.elements.size(), 1u);
+  EXPECT_EQ(model.elements.front().color, glm::vec4(0, 1, 0, 1));
+  EXPECT_NEAR(meshArea(model), 2., 1e-6);
+  EXPECT_TRUE(tin("(0,1)").elements.empty());
+  EXPECT_TRUE(tin("(0,1.5,2)").elements.empty());
+}
+
+TEST(IfcTessellatedLoader, ProjectedTinRetainsSubmetreEdgesAndSourcePlacement) {
+  using namespace container::geometry::ifc;
+  constexpr auto terrain =
+      "#2=IFCCARTESIANPOINTLIST3D(((256504.,7011526.,33.25),"
+      "(256505.,7011526.,33.25),(256504.,7011526.125,33.25)));"
+      "#10=IFCTRIANGULATEDIRREGULARNETWORK(#2,$,.F.,((1,2,3)),$,(0));";
+  RevisionSourceEvidence revision;
+  const auto model = LoadRevisionFromStep(solidFixture(terrain), revision);
+  ASSERT_EQ(model.elements.size(), 1u);
+  ASSERT_EQ(model.indices.size(), 3u);
+  EXPECT_NEAR(meshArea(model), .0625, 1e-7);
+  const auto &element = model.elements.front();
+  const auto first = model.vertices.at(model.indices.front()).position;
+  EXPECT_EQ(element.transform * glm::vec4(first, 1), glm::vec4(256504, 33.25, -7011526, 1));
+  ASSERT_EQ(revision.productFromDrawable.size(), 1u);
+  const auto last = model.vertices.at(model.indices.back()).position;
+  const auto project = glm::dmat4(revision.productFromDrawable.front()) * glm::dvec4(last, 1);
+  EXPECT_DOUBLE_EQ(project.y, 7011526.125);
+  const auto display = LoadFromStep(solidFixture(terrain), 1.f, {}, SurfaceRecovery::Display);
+  ASSERT_EQ(display.elements.size(), 1u);
+  ASSERT_TRUE(display.georeferenceMetadata.hasCoordinateOffset);
+  EXPECT_EQ(display.georeferenceMetadata.coordinateOffset, glm::dvec3(256504., 7011526., 0.));
+  const auto transform = display.elements.front().transform;
+  const auto a = transform * glm::vec4(display.vertices.at(display.indices.front()).position, 1);
+  const auto b = transform * glm::vec4(display.vertices.at(display.indices.back()).position, 1);
+  EXPECT_EQ(a, glm::vec4(0.f, 33.25f, 0.f, 1.f));
+  EXPECT_FLOAT_EQ(glm::distance(a, b), .125f);
+
+  const auto placed = [&](std::string_view position) {
+    auto step = solidFixture(std::string(terrain) + "#11=IFCCARTESIANPOINT((" +
+                             std::string(position) + "));#12=IFCAXIS2PLACEMENT3D(#11,$,$);"
+                             "#13=IFCLOCALPLACEMENT($,#12);");
+    step.replace(step.find("$,#91"), 1, "#13");
+    return LoadFromStep(step, 1.f, {}, SurfaceRecovery::Display);
+  };
+  const auto shifted = placed("0.,0.125,0.");
+  ASSERT_EQ(shifted.elements.size(), 1u);
+  EXPECT_FLOAT_EQ(shifted.elements.front().transform[3].z, -.125f);
+  const auto local = placed("-256504.,-7011526.,0.");
+  ASSERT_EQ(local.elements.size(), 1u);
+  EXPECT_FALSE(local.georeferenceMetadata.hasCoordinateOffset);
+  EXPECT_EQ(local.elements.front().transform[3], glm::vec4(0.f, 33.25f, 0.f, 1.f));
+  const auto raw = LoadFromStep(std::string("ISO-10303-21;DATA;") + terrain +
+                                "ENDSEC;END-ISO-10303-21;");
+  ASSERT_EQ(raw.elements.size(), 1u);
+  EXPECT_EQ(raw.elements.front().transform, element.transform);
+}
+
+TEST(IfcTessellatedLoader, LegacyNormalIndexTriplesDoNotRemapFaceCoordinates) {
+  using namespace container::geometry::ifc;
+  const auto load = [](std::string indices) {
+    return LoadFromStep(solidFixture(
+        "#2=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(2.,0.,0.),(0.,3.,0.)));"
+        "#10=IFCTRIANGULATEDFACESET(#2,((0.,0.,2.),(0.,1.,0.)),.F.,((1,2,3))," +
+        indices + ");"));
+  };
+  const auto model = load("((1,2,1))");
+  ASSERT_EQ(model.indices.size(), 3u);
+  EXPECT_NEAR(meshArea(model), 3., 1e-7);
+  EXPECT_EQ(model.vertices[model.indices[0]].normal, glm::vec3(0, 0, 1));
+  EXPECT_EQ(model.vertices[model.indices[1]].normal, glm::vec3(0, 1, 0));
+  EXPECT_TRUE(load("((1,2,3))").elements.empty());
+  EXPECT_TRUE(load("((1,2))").elements.empty());
+  EXPECT_TRUE(load("((1,2,1),(1,2,1))").elements.empty());
+}
+
+TEST(IfcTessellatedLoader, StructuralTopologyUsesNativePointsAndEdges) {
+  const auto model = container::geometry::ifc::LoadFromStep(R"ifc(
+    ISO-10303-21; DATA;
+    #1=IFCCARTESIANPOINT((4.,2.,3.));#2=IFCCARTESIANPOINT((6.,2.,3.));
+    #3=IFCVERTEXPOINT(#1);#4=IFCVERTEXPOINT(#2);#5=IFCEDGE(#3,#4);
+    #6=IFCTOPOLOGYREPRESENTATION($,'Reference','Edge',(#5));
+    #7=IFCPRODUCTDEFINITIONSHAPE($,$,(#6));
+    #8=IFCSTRUCTURALCURVEMEMBER('beam',$,$,$,$,$,#7,.RIGID_JOINED_MEMBER.,$);
+    #9=IFCTOPOLOGYREPRESENTATION($,'Reference','Vertex',(#3));
+    #10=IFCPRODUCTDEFINITIONSHAPE($,$,(#9));
+    #11=IFCSTRUCTURALPOINTCONNECTION('joint',$,$,$,$,$,#10,$,$);
+    ENDSEC; END-ISO-10303-21;)ifc");
+  ASSERT_EQ(model.elements.size(), 2u);
+  EXPECT_EQ(model.nativeCurveRanges.size(), 1u);
+  EXPECT_EQ(model.nativePointRanges.size(), 1u);
+  EXPECT_EQ(model.elements.front().geometryKind,
+            container::geometry::dotbim::GeometryKind::Curves);
+  EXPECT_EQ(model.elements.back().geometryKind,
+            container::geometry::dotbim::GeometryKind::Points);
+  EXPECT_EQ(glm::vec3(model.elements.front().transform[3]), glm::vec3(4, 3, -2));
+  EXPECT_EQ(model.elements.front().transform, model.elements.back().transform);
+}
+
+TEST(IfcTessellatedLoader, OpenShellIsASurfaceAndNeverASolidOperand) {
+  using namespace container::geometry::ifc;
+  const std::string shell =
+      "#2=IFCCARTESIANPOINT((0.,0.,0.));#3=IFCCARTESIANPOINT((3.,0.,0.));"
+      "#4=IFCCARTESIANPOINT((0.,2.,0.));#5=IFCPOLYLOOP((#2,#3,#4));"
+      "#6=IFCFACEOUTERBOUND(#5,.T.);#7=IFCFACE((#6));"
+      "#8=IFCOPENSHELL((#7));#10=IFCSHELLBASEDSURFACEMODEL((#8));";
+  const auto model = LoadFromStep(solidFixture(shell));
+  ASSERT_EQ(model.elements.size(), 1u);
+  EXPECT_NEAR(meshArea(model), 3., 1e-6);
+  const auto cut = LoadFromStep(solidFixture(
+      shell + "#11=IFCBOOLEANRESULT(.DIFFERENCE.,#10,#10);", "#11"));
+  EXPECT_TRUE(cut.elements.empty());
+}
+
+TEST(IfcTessellatedLoader, CsgPrimitivePlacementAndBooleanTreePreserveVolume) {
+  using namespace container::geometry::ifc;
+  const std::string frame =
+      "#2=IFCCARTESIANPOINT((2.,3.,4.));#3=IFCAXIS2PLACEMENT3D(#2,$,$);";
+  const auto model = LoadFromStep(solidFixture(
+      frame + "#4=IFCBLOCK(#3,2.,3.,4.);#5=IFCBLOCK(#3,1.,1.,1.);"
+              "#6=IFCBOOLEANRESULT(.DIFFERENCE.,#4,#5);#10=IFCCSGSOLID(#6);"));
+  ASSERT_EQ(model.importReport.importedProductCount, 1u);
+  EXPECT_NEAR(signedMeshVolume(model), 23., 1e-5);
+  for (const auto &vertex : model.vertices) {
+    EXPECT_GE(vertex.position.x, 2.f);
+    EXPECT_GE(vertex.position.y, 3.f);
+    EXPECT_GE(vertex.position.z, 4.f);
+  }
+  const auto primitive = [&](std::string value) {
+    return LoadFromStep(solidFixture(frame + "#4=" + value + ";#10=IFCCSGSOLID(#4);"));
+  };
+  EXPECT_NEAR(signedMeshVolume(primitive("IFCRIGHTCIRCULARCONE(#3,3.,1.)")),
+              std::numbers::pi, .01);
+  EXPECT_NEAR(signedMeshVolume(primitive("IFCRIGHTCIRCULARCYLINDER(#3,3.,1.)")),
+              3 * std::numbers::pi, .02);
+  EXPECT_NEAR(signedMeshVolume(primitive("IFCSPHERE(#3,1.)")),
+              4 * std::numbers::pi / 3, .04);
+  EXPECT_TRUE(primitive("IFCBLOCK(#3,1.,-1.,1.)").elements.empty());
+  EXPECT_TRUE(primitive("IFCSPHERE(#99,1.)").elements.empty());
 }
 
 TEST(IfcTessellatedLoader,

@@ -456,6 +456,204 @@ const std::string gradientFixture =
     "IFCLENGTHMEASURE(0.),#20);"
     "#30=IFCGRADIENTCURVE((#21,#24),.F.,#12,$);";
 
+std::string placedCurveFixture(std::string_view definitions,
+                               std::string_view placement) {
+  std::string step = fixture(definitions);
+  const auto pos = step.find("$,#900002");
+  step.replace(pos, 1, placement);
+  return step;
+}
+
+TEST(IfcCurveFamilies, LinearProductPlacementComposesParentAxesAndChild) {
+  const auto model = container::geometry::ifc::LoadFromStep(placedCurveFixture(
+      "#2=IFCCARTESIANPOINT((1.,2.)); #3=IFCCARTESIANPOINT((1.,12.));"
+      "#4=IFCPOLYLINE((#2,#3));"
+      "#5=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(4.),2.,3.,1.,#4);"
+      "#6=IFCDIRECTION((0.,0.,1.)); #7=IFCDIRECTION((1.,0.,0.));"
+      "#8=IFCAXIS2PLACEMENTLINEAR(#5,#6,#7);"
+      "#9=IFCLINEARPLACEMENT(#13,#8,#12); #10=IFCPOLYLINE((#2,#3));"
+      "#11=IFCCARTESIANPOINT((100.,200.,7.));"
+      "#12=IFCAXIS2PLACEMENT3D(#11,$,$); #13=IFCLOCALPLACEMENT($,#12);"
+      "#14=IFCCARTESIANPOINT((1.,0.,0.));"
+      "#15=IFCAXIS2PLACEMENT3D(#14,$,$); #16=IFCLOCALPLACEMENT(#9,#15);",
+      "#16"));
+  complete(model);
+  ASSERT_EQ(model.elements.size(), 1u);
+  ASSERT_EQ(model.semanticProducts.size(), 1u);
+  const auto &product = model.semanticProducts.front();
+  ASSERT_TRUE(product.hasPlacement);
+  EXPECT_LT(glm::distance(glm::dvec3(product.transform[3]),
+                          glm::dvec3(100, 10, -207)), 1e-6);
+  EXPECT_EQ(glm::dvec3(product.transform[0]), glm::dvec3(1, 0, 0));
+  EXPECT_EQ(model.elements.front().transform, glm::mat4(product.transform));
+}
+
+TEST(IfcCurveFamilies, LinearProductOnGradeUsesHorizontalStation) {
+  const auto model = container::geometry::ifc::LoadFromStep(placedCurveFixture(
+      gradientFixture +
+      "#10=IFCPOLYLINE((#2,#11));"
+      "#31=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(8.),$,$,$,#30);"
+      "#32=IFCAXIS2PLACEMENTLINEAR(#31,$,$); #33=IFCLINEARPLACEMENT($,#32,$);",
+      "#33"));
+  complete(model);
+  ASSERT_EQ(model.semanticProducts.size(), 1u);
+  const auto &product = model.semanticProducts.front();
+  ASSERT_TRUE(product.hasPlacement);
+  EXPECT_NEAR(product.transform[3].x, 8, 1e-6);
+  EXPECT_NEAR(product.transform[3].y, .64, 1e-6);
+  EXPECT_NEAR(product.transform[0].y / product.transform[0].x, .16, 1e-6);
+}
+
+TEST(IfcCurveFamilies, LegacyAlignmentStationsUseSignedArcAndPlanOffsets) {
+  const auto model = container::geometry::ifc::LoadFromStep(placedCurveFixture(
+      "#2=IFCCARTESIANPOINT((0.,0.)); #3=IFCCARTESIANPOINT((0.,1000.));"
+      "#10=IFCPOLYLINE((#2,#3));"
+      "#20=IFCALIGNMENTCURVE(#21,$,$); #21=IFCALIGNMENT2DHORIZONTAL(123.,(#25,#28));"
+      "#23=IFCLINESEGMENT2D(#2,1.5707963267948966,1000.);"
+      "#25=IFCALIGNMENT2DHORIZONTALSEGMENT($,$,$,#23);"
+      "#26=IFCCIRCULARARCSEGMENT2D(#3,1.5707963267948966,785.3981634,500.,.F.);"
+      "#28=IFCALIGNMENT2DHORIZONTALSEGMENT($,$,$,#26);"
+      "#31=IFCLINEARPLACEMENT($,#20,#32,$,$);"
+      "#32=IFCDISTANCEEXPRESSION(1623.,-14.,0.,0.,.T.);",
+      "#31"));
+  complete(model);
+  ASSERT_EQ(model.semanticProducts.size(), 1u);
+  const auto &p = model.semanticProducts.front().transform;
+  // 500 m into a 500 m radius clockwise arc, 14 m inside its radius.
+  EXPECT_NEAR(p[3].x, 500. - 486. * std::cos(1.), 1e-8);
+  EXPECT_NEAR(p[3].z, -1000. - 486. * std::sin(1.), 1e-8);
+  EXPECT_NEAR(p[0].x, std::sin(1.), 1e-8);
+}
+
+TEST(IfcCurveFamilies, FourFieldLinearPlacementAppliesGradeAndOrientation) {
+  const auto model = container::geometry::ifc::LoadFromStep(placedCurveFixture(
+      placement2D +
+      "#4=IFCCARTESIANPOINT((1.,0.)); #10=IFCPOLYLINE((#2,#4));"
+      "#20=IFCALIGNMENTCURVE(#21,#22,$); #21=IFCALIGNMENT2DHORIZONTAL($,(#25));"
+      "#22=IFCALIGNMENT2DVERTICAL((#26)); #23=IFCLINESEGMENT2D(#2,0.,10.);"
+      "#25=IFCALIGNMENT2DHORIZONTALSEGMENT($,$,$,#23);"
+      "#26=IFCALIGNMENT2DVERSEGLINE($,$,$,0.,10.,1.,0.1);"
+      "#33=IFCDISTANCEEXPRESSION(9.,0.,-0.2,0.,.T.);"
+      "#34=IFCDIRECTION((0.,0.6,0.8)); #35=IFCDIRECTION((1.,0.,0.));"
+      "#36=IFCORIENTATIONEXPRESSION(#35,#34); #37=IFCLINEARPLACEMENT(#20,#33,#36,$);",
+      "#37"));
+  complete(model);
+  ASSERT_EQ(model.semanticProducts.size(), 1u);
+  const auto &p = model.semanticProducts.front().transform;
+  EXPECT_DOUBLE_EQ(p[3].x, 9.);
+  EXPECT_NEAR(p[3].y, 1.7, 1e-8);
+  EXPECT_NEAR(p[2].y, .8, 1e-8);
+  EXPECT_NEAR(p[2].z, -.6, 1e-8);
+}
+
+TEST(IfcCurveFamilies, DraftLinearAxisUsesBoundedSpatialGradientSegment) {
+  const auto definitions = placement2D +
+      "#4=IFCCARTESIANPOINT((1.,0.)); #10=IFCPOLYLINE((#2,#4));"
+      "#20=IFCGRADIENTCURVE(#21,(#30),$); #21=IFCCOMPOSITECURVE((#22),.F.);"
+      "#22=IFCCURVESEGMENT(.DISCONTINUOUS.,#27,IFCPARAMETERVALUE(0.),"
+      "IFCPARAMETERVALUE(1.),#23); #23=IFCLINE(#24,#25);"
+      "#24=IFCCARTESIANPOINT((0.,0.,0.)); #25=IFCVECTOR(#26,10.);"
+      "#26=IFCDIRECTION((1.,0.,0.)); #27=IFCAXIS2PLACEMENT2D(#24,#26);"
+      "#29=IFCDIRECTION((0.,0.,1.));"
+      "#30=IFCCURVESEGMENT(.DISCONTINUOUS.,#31,IFCPARAMETERVALUE(0.),"
+      "IFCPARAMETERVALUE(1.),#22); #31=IFCAXIS2PLACEMENTLINEAR(#32,#29,#26);"
+      "#32=IFCPOINTBYDISTANCEEXPRESSION(IFCPARAMETERVALUE(0.),$,$,$,#22);"
+      "#33=IFCPOINTBYDISTANCEEXPRESSION(IFCNONNEGATIVELENGTHMEASURE(7.),0.,-0.2,0.,#20);"
+      "#36=IFCAXIS2PLACEMENTLINEAR(#33,#29,#26); #37=IFCLINEARPLACEMENT($,$,$,#36,$);";
+  auto step = placedCurveFixture(definitions, "#37");
+  const auto model = container::geometry::ifc::LoadFromStep(step);
+  complete(model);
+  ASSERT_EQ(model.semanticProducts.size(), 1u);
+  const auto &p = model.semanticProducts.front().transform;
+  EXPECT_NEAR(p[3].x, 7., 1e-6);
+  EXPECT_NEAR(p[3].y, -.2, 1e-6);
+  step.replace(step.find("MEASURE(7.)"), 11, "MEASURE(11.)");
+  const auto invalid = container::geometry::ifc::LoadFromStep(step);
+  EXPECT_TRUE(invalid.elements.empty());
+  EXPECT_EQ(invalid.importReport.skippedProductCount, 1u);
+}
+
+TEST(IfcCurveFamilies, UnresolvedLinearStationUsesCartesianFallback) {
+  const auto model = container::geometry::ifc::LoadFromStep(placedCurveFixture(
+      placement2D +
+      "#4=IFCCARTESIANPOINT((1.,0.)); #10=IFCPOLYLINE((#2,#4));"
+      "#5=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(2.),$,$,$,#10);"
+      "#6=IFCAXIS2PLACEMENTLINEAR(#5,$,$);"
+      "#7=IFCCARTESIANPOINT((4.,5.,6.)); #8=IFCAXIS2PLACEMENT3D(#7,$,$);"
+      "#9=IFCLINEARPLACEMENT($,#6,#8);",
+      "#9"));
+  complete(model);
+  ASSERT_EQ(model.elements.size(), 1u);
+  EXPECT_EQ(glm::vec3(model.elements.front().transform[3]), glm::vec3(4, 6, -5));
+}
+
+TEST(IfcCurveFamilies, SurveyedLinearPlacementPreservesDisplayPrecision) {
+  auto definitions = gradientFixture;
+  definitions.replace(definitions.find("(#2,#11)"), 8, "(#40,#41)");
+  const auto step = placedCurveFixture(
+      definitions +
+      "#40=IFCCARTESIANPOINT((452000.01,4539400.125));"
+      "#41=IFCCARTESIANPOINT((452010.01,4539400.125));"
+      "#42=IFCSHAPEREPRESENTATION($,'Axis','Curve3D',(#30));"
+      "#43=IFCPRODUCTDEFINITIONSHAPE($,$,(#42));"
+      "#44=IFCALIGNMENT('axis',$,'Track',$,$,$,#43,$);"
+      "#49=IFCPIPESEGMENT('pipe',$,'Pipe',$,$,$,#43,$,.RIGIDSEGMENT.);"
+      "#45=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(10.000007),$,$,$,#30);"
+      "#46=IFCAXIS2PLACEMENTLINEAR(#45,$,$); #47=IFCLINEARPLACEMENT($,#46,$);"
+      "#48=IFCCARTESIANPOINT((0.,0.01)); #10=IFCPOLYLINE((#2,#48));",
+      "#47");
+  using namespace container::geometry::ifc;
+  const auto model = LoadFromStep(step, 1.f, {}, SurfaceRecovery::Display);
+  complete(model);
+  ASSERT_EQ(model.elements.size(), 3u);
+  const auto &geo = model.georeferenceMetadata;
+  ASSERT_TRUE(geo.hasCoordinateOffset);
+  EXPECT_EQ(geo.sourceUpAxis, "Z");
+  const auto &signal = model.elements.back();
+  EXPECT_NEAR(geo.coordinateOffset.x + signal.transform[3].x, 452010.01, 1e-5);
+  EXPECT_NEAR(geo.coordinateOffset.y - signal.transform[3].z, 4539400.125, 1e-5);
+  EXPECT_NEAR(signal.transform[3].y, 1., 1e-5);
+  const auto points = vertices(model);
+  ASSERT_GE(points.size(), 4u);
+  EXPECT_LT(glm::length(points.front()), 11.);
+  const auto &route = model.elements[1].authoredServiceRouteSegmentPoints;
+  ASSERT_FALSE(route.empty());
+  EXPECT_EQ(route.front(), glm::vec3(points.front()));
+  const auto a = signal.transform * glm::vec4(glm::vec3(points[points.size() - 2]), 1);
+  const auto b = signal.transform * glm::vec4(glm::vec3(points.back()), 1);
+  EXPECT_NEAR(glm::distance(a, b), .01, 1e-6);
+  const auto strict = LoadFromStep(step);
+  EXPECT_FALSE(strict.georeferenceMetadata.hasCoordinateOffset);
+  ASSERT_EQ(strict.semanticProducts.size(), 3u);
+  EXPECT_NEAR(strict.semanticProducts.back().transform[3].x, 452010.01, 1e-5);
+}
+
+TEST(IfcCurveFamilies, AlignmentProfilesAndEndMarkersStaySemantic) {
+  auto step = fixture(
+      gradientFixture +
+      "#40=IFCSHAPEREPRESENTATION($,'Axis','Segment',(#21));"
+      "#41=IFCPRODUCTDEFINITIONSHAPE($,$,(#40));"
+      "#42=IFCALIGNMENTVERTICALSEGMENT($,$,0.,10.,0.,0.,0.2,$,.PARABOLICARC.);"
+      "#43=IFCALIGNMENTSEGMENT('vertical',$,'Grade',$,$,$,#41,#42);"
+      "#44=IFCSHAPEREPRESENTATION($,'Axis','Segment',(#24));"
+      "#45=IFCPRODUCTDEFINITIONSHAPE($,$,(#44));"
+      "#46=IFCALIGNMENTSEGMENT('end',$,'End marker',$,$,$,#45,$);",
+      "#30");
+  constexpr std::string_view proxy = "IFCBUILDINGELEMENTPROXY";
+  step.replace(step.find(proxy), proxy.size(), "IFCALIGNMENT");
+  const auto model = container::geometry::ifc::LoadFromStep(step);
+  complete(model);
+  EXPECT_EQ(model.semanticProducts.size(), 3u);
+  EXPECT_EQ(model.elements.size(), 1u);
+  EXPECT_EQ(model.importReport.skippedProductCount, 0u);
+
+  // An unrelated segment still needs a drawable or an import diagnostic.
+  step.replace(step.find("Segment',(#24)"), 14, "Segment',(#99)");
+  const auto broken = container::geometry::ifc::LoadFromStep(step);
+  EXPECT_EQ(broken.importReport.skippedProductCount, 1u);
+  EXPECT_FALSE(broken.importReport.diagnostics.empty());
+}
+
 TEST(IfcCurveFamilies, GradientAndCantKeepBaseParameterAndAddElevation) {
   const auto gradient =
       container::geometry::ifc::LoadFromStep(fixture(gradientFixture, "#30"));

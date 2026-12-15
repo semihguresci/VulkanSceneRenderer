@@ -3,12 +3,14 @@
 #include "BimImportInput.h"
 #include "BimServiceRoutes.h"
 #include "Container/geometry/CoordinateSystem.h"
+#include "Container/geometry/IfcxLoader.h"
 #include "Container/geometry/PolylineGeometry.h"
 #include "Container/geometry/SweptDiskGeometry.h"
 #include "Container/utility/ContentFingerprint.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/SiteReferenceLabel.h"
 #include "IfcAreaProfileGeometry.h"
+#include "IfcBooleanDisplay.h"
 #include "IfcBrepFaceGeometry.h"
 #include "IfcBrepPcurveLift.h"
 #include "IfcBrepTrimPlacement.h"
@@ -64,6 +66,7 @@ struct MeshGroup {
   dotbim::GeometryKind geometryKind{dotbim::GeometryKind::Mesh};
   bool hasAuthoredCurveWidth{};
   bool surfaceOnly{};
+  glm::vec3 localOrigin{0.f};
 };
 
 struct BoxSolid {
@@ -79,6 +82,7 @@ struct GeometryInstance {
   // Sectioned surfaces and their pcurves can vary with the product's guides.
   const MeshGroup *contextualGroup{};
   bool authoredServiceAxis{};
+  bool draftingCurve{};
 };
 
 struct CurveStrokeStyles {
@@ -922,9 +926,13 @@ public:
         importScale_(sanitizeImportScale(importScale)), stop_(stop), profileSchema_(schema),
         recovery_(recovery), revision_(revision) {
     sortedEntityIds_.reserve(entities_.size());
-    for (const auto &[id, _] : entities_) {
+    for (const auto &[id, source] : entities_) {
       checkCancellation();
       sortedEntityIds_.push_back(id);
+      if (source.type == "IFCALIGNMENT")
+        alignmentIds_.push_back(id);
+      if (source.type == "IFCTRIANGULATEDIRREGULARNETWORK")
+        hasTerrain_ = true;
     }
     size_t comparisons = 0;
     std::ranges::sort(sortedEntityIds_, [&](uint32_t left, uint32_t right) {
@@ -963,9 +971,11 @@ public:
     cacheHierarchyRelations();
     cacheTypeRelations();
     {
-      const auto precision = shapePrecisions();
+      auto precision = shapePrecisions();
       appendTessellatedGeometry(precision);
       appendSweptSolidGeometry(precision);
+      if (recovery_ == SurfaceRecovery::Display)
+        displayPrecisions_ = std::move(precision);
     }
     appendProductElements();
     appendFallbackElements();
@@ -2006,7 +2016,8 @@ private:
     return loop;
   }
 
-  std::vector<glm::vec3> readPointList3D(uint32_t ref) const {
+  std::vector<glm::vec3> readPointList3D(uint32_t ref,
+                                         glm::vec3 *terrainOrigin = nullptr) const {
     const Entity *pointList = entity(ref);
     if (pointList == nullptr || pointList->type != "IFCCARTESIANPOINTLIST3D") {
       return {};
@@ -2018,9 +2029,15 @@ private:
       // Never shift subsequent one-based indices by dropping an invalid row.
       if (coords.size() != 3u || asList(&tuple).size() != 3u)
         return {};
-      points.emplace_back(static_cast<float>(coords[0]),
-                          static_cast<float>(coords[1]),
-                          static_cast<float>(coords[2]));
+      const glm::dvec3 point(coords[0], coords[1], coords[2]);
+      // A projected northing can round distinct TIN vertices to the same
+      // float. Subtract a float-exact anchor before conversion when spacing
+      // at this site exceeds one millimetre in the project's length unit.
+      if (terrainOrigin && points.empty() &&
+          std::max({std::abs(point.x), std::abs(point.y), std::abs(point.z)}) *
+                  std::numeric_limits<float>::epsilon() * unitScale_ > .001)
+        *terrainOrigin = glm::vec3(point);
+      points.emplace_back(terrainOrigin ? point - glm::dvec3(*terrainOrigin) : point);
     }
     return points;
   }
@@ -2458,7 +2475,7 @@ private:
     return result;
   }
 
-  glm::mat4 localPlacement(uint32_t ref) const {
+  std::optional<glm::mat4> localPlacement(uint32_t ref) const {
     std::vector<const Entity *> chain;
     std::unordered_set<uint32_t> visiting;
     glm::mat4 result(1.0f);
@@ -2470,6 +2487,15 @@ private:
         break;
       }
       const Entity *placement = entity(ref);
+      if (placement && placement->type == "IFCLINEARPLACEMENT") {
+        // Resolve the complete parent chain in double precision before
+        // converting the shared semantic frame to a drawable transform.
+        const auto linear = semanticLocalPlacement(ref);
+        if (!linear)
+          return std::nullopt;
+        result = glm::mat4(*linear);
+        break;
+      }
       if (placement == nullptr || placement->type != "IFCLOCALPLACEMENT")
         break;
       if (!visiting.insert(ref).second) {
@@ -2564,7 +2590,24 @@ private:
            std::isfinite(transform[3].z);
   }
 
-  std::optional<glm::dmat4> semanticLocalPlacement(uint32_t ref) {
+  std::optional<glm::dmat4> relativePlacement(const Entity &placement) const {
+    const auto relative = firstRef(placement, 1);
+    if (placement.type == "IFCLOCALPLACEMENT")
+      return relative ? semanticAxisPlacement(*relative) : std::nullopt;
+    if (placement.type != "IFCLINEARPLACEMENT")
+      return std::nullopt;
+    if (const auto frame = detail::readIfcLinearPlacement(
+            entities_, placement.id, unitScale_, projectPlaneAngleScale(), stop_))
+      return glm::dmat4(glm::dvec4(frame->x, 0), glm::dvec4(frame->y, 0),
+                        glm::dvec4(frame->z, 0), glm::dvec4(frame->origin, 1));
+    // CartesianPosition is the last field in the IFC4.1 and IFC4.3 layouts.
+    const auto count = placement.args.list.size();
+    const auto fallback = count >= 3 && count <= 5 ? firstRef(placement, count - 1)
+                                                   : std::nullopt;
+    return fallback ? semanticAxisPlacement(*fallback) : std::nullopt;
+  }
+
+  std::optional<glm::dmat4> semanticLocalPlacement(uint32_t ref) const {
     const uint32_t originalRef = ref;
     std::vector<std::pair<uint32_t, glm::dmat4>> chain;
     std::unordered_set<uint32_t> visiting;
@@ -2577,14 +2620,15 @@ private:
         break;
       }
       const auto *placement = entity(ref);
-      if (!placement || placement->type != "IFCLOCALPLACEMENT")
+      if (!placement)
         break;
-      const auto relative = firstRef(*placement, 1);
-      const auto transform = relative ? semanticAxisPlacement(*relative) : std::nullopt;
+      const auto transform = relativePlacement(*placement);
       if (!transform)
         break;
       chain.emplace_back(ref, *transform);
-      const auto *parent = argAt(*placement, 0);
+      // IFC4.1 starts with PlacementMeasuredAlong, without PlacementRelTo.
+      const auto *parent = placement->type == "IFCLINEARPLACEMENT" &&
+                           placement->args.list.size() == 4 ? nullptr : argAt(*placement, 0);
       if (!parent || parent->kind == StepValue::Kind::Omitted) {
         result = glm::dmat4(1.0);
         break;
@@ -4090,7 +4134,9 @@ private:
       for (const auto &item : asList(argAt(rep, 3))) {
         const auto *shape = item.kind == StepValue::Kind::Ref ? entity(item.ref) : nullptr;
         if (shape && (shape->type == "IFCFACETEDBREP" ||
-                      shape->type == "IFCEXTRUDEDAREASOLID")) {
+                      shape->type == "IFCEXTRUDEDAREASOLID" ||
+                      shape->type == "IFCBOOLEANCLIPPINGRESULT" ||
+                      shape->type == "IFCBOOLEANRESULT")) {
           auto [entry, added] = shapePrecision.try_emplace(shape->id, precision);
           if (!added)
             entry->second = std::min(entry->second, precision);
@@ -4107,12 +4153,18 @@ private:
       if (faceSet == nullptr)
         continue;
       std::vector<MeshGroup> groups;
-      if (faceSet->type == "IFCTRIANGULATEDFACESET") {
+      if (faceSet->type == "IFCTRIANGULATEDFACESET" ||
+          faceSet->type == "IFCTRIANGULATEDIRREGULARNETWORK") {
         groups = appendFaceSetGeometry(*faceSet);
       } else if (faceSet->type == "IFCPOLYGONALFACESET") {
         groups = appendPolygonalFaceSetGeometry(*faceSet);
       } else if (faceSet->type == "IFCFACEBASEDSURFACEMODEL") {
         groups = appendFaceBasedSurfaceGeometry(*faceSet);
+      } else if (faceSet->type == "IFCSHELLBASEDSURFACEMODEL") {
+        groups = appendBrepGeometry(*faceSet, 0.);
+        if (const auto error = conversionErrors_.find(id);
+            groups.empty() && error != conversionErrors_.end())
+          faceBasedSurfaceErrors_[id] = error->second;
       } else if (faceSet->type == "IFCFACETEDBREP" ||
                  faceSet->type == "IFCFACETEDBREPWITHVOIDS" ||
                  faceSet->type == "IFCADVANCEDBREP" ||
@@ -4150,7 +4202,8 @@ private:
   // onto their dominant plane for Earcut, then restore the 3D orientation.
   std::optional<std::vector<TriangleVertices>>
   triangulatePlanarLoops(std::vector<std::vector<glm::vec3>> loops,
-                         bool allowProfileContacts = false) const {
+                         bool allowProfileContacts = false,
+                         bool *displayProjection = nullptr) const {
     checkCancellation();
     if (loops.empty() || loops.front().size() < 3u)
       return std::nullopt;
@@ -4188,8 +4241,15 @@ private:
       auto &projected = polygon.emplace_back();
       for (const auto &p : loops[ring]) {
         const auto delta = glm::dvec3(p) - origin;
-        if (std::abs(glm::dot(delta, normal)) > std::max(1e-7, extent * 1e-5))
-          return std::nullopt;
+        const double distance = std::abs(glm::dot(delta, normal));
+        if (distance > std::max(1e-7, extent * 1e-5)) {
+          // Road and rail strips can twist slightly between stations. Only
+          // project for display, within 2.5% of the face extent and 2 cm.
+          // Earcut still indexes the original 3D points, including holes.
+          if (!displayProjection || distance > std::min(extent * .025, .02 / unitScale_))
+            return std::nullopt;
+          *displayProjection = true;
+        }
         projected.push_back({delta[axisA], delta[axisB]});
         flattened.push_back(p);
       }
@@ -4384,17 +4444,15 @@ private:
       }
       return loop;
     };
-    struct FaceGroup {
-      glm::vec4 color;
-      std::vector<TriangleVertices> triangles;
-    };
-    std::map<uint32_t, FaceGroup> groups;
+    std::map<uint32_t, StyledFaceGroup> groups;
     const auto colorIt = faceColorsByFaceSet_.find(faceSet.id);
-    size_t faceIndex = 0;
+    const bool display = recovery_ == SurfaceRecovery::Display;
+    size_t recovered = 0, rejected = 0;
     const auto faces = refList(argAt(faceSet, 2));
     if (faces.size() != asList(argAt(faceSet, 2)).size())
       return {};
-    for (uint32_t faceRef : faces) {
+    for (size_t faceIndex = 0; faceIndex < faces.size(); ++faceIndex) {
+      const uint32_t faceRef = faces[faceIndex];
       const Entity *face = entity(faceRef);
       if (!face || (face->type != "IFCINDEXEDPOLYGONALFACE" &&
                     face->type != "IFCINDEXEDPOLYGONALFACEWITHVOIDS"))
@@ -4404,9 +4462,27 @@ private:
       if (face->type == "IFCINDEXEDPOLYGONALFACEWITHVOIDS")
         for (const auto &inner : asList(argAt(*face, 1)))
           loops.push_back(readLoop(&inner));
-      auto triangles = triangulatePlanarLoops(std::move(loops));
-      if (!triangles)
-        return {};
+      bool repaired = false;
+      for (auto &loop : loops) {
+        // A bad reference invalidates the set. Never drop a malformed hole
+        // and then triangulate its exterior as a filled polygon.
+        if (loop.size() < 3u)
+          return {};
+        if (display) {
+          const auto end = std::unique(loop.begin(), loop.end());
+          repaired |= end != loop.end();
+          loop.erase(end, loop.end());
+        }
+      }
+      auto triangles = triangulatePlanarLoops(std::move(loops), false,
+                                               display ? &repaired : nullptr);
+      if (!triangles || !std::ranges::all_of(*triangles, validMeshTriangle)) {
+        if (!display)
+          return {};
+        ++rejected;
+        continue;
+      }
+      recovered += repaired;
       for (auto &triangle : *triangles) {
         for (size_t corner = 0; corner < 3; ++corner) {
           const auto &p = triangle.positions[corner];
@@ -4424,15 +4500,13 @@ private:
       group.color = color;
       group.triangles.insert(group.triangles.end(), triangles->begin(),
                              triangles->end());
-      ++faceIndex;
     }
-    std::vector<MeshGroup> result;
-    std::unordered_map<uint32_t, uint32_t> sourceVertexMap;
-    for (const auto &[_, group] : groups)
-      if (auto mesh = appendTriangleMesh(group.triangles, group.color, std::nullopt,
-                                         &sourceVertexMap))
-        result.push_back(*mesh);
-    return result;
+    const bool surfaceOnly = recovered || rejected;
+    if (surfaceOnly && !groups.empty())
+      faceBasedSurfaceErrors_[faceSet.id] =
+          "Retained display surfaces only. Recovered " + std::to_string(recovered) +
+          " polygonal faces, omitted " + std::to_string(rejected) + ".";
+    return appendStyledFaceGroups(groups, surfaceOnly);
   }
 
   std::optional<glm::dvec3> readBrepPoint(uint32_t ref) const {
@@ -4869,6 +4943,7 @@ private:
                                       const BrepEdgeFeatures &features,
                                       const BrepSurfaceCharts &charts,
                                       std::optional<double> angle,
+                                      bool &explicitCurveRecovery,
                                       std::string &error) const {
     const auto *edge = entity(ref);
     if (!edge || edge->type != "IFCEDGECURVE") {
@@ -4884,12 +4959,25 @@ private:
       return pointRef ? readBrepPoint(*pointRef) : std::nullopt;
     };
     const auto a = vertexPoint(start), b = vertexPoint(end);
-    const auto geometry = firstRef(*edge, 2);
+    auto geometry = firstRef(*edge, 2);
     const auto sense = enumValue(argAt(*edge, 3)).value_or("");
     if (!a || !b || !geometry || (sense != "T" && sense != "F")) {
       error = "Invalid vertices, geometry or SameSense on edge #" +
               std::to_string(ref);
       return std::nullopt;
+    }
+    // Some archived NURBS exports omit AssociatedGeometry while explicitly
+    // selecting Curve3D. Use only that declared master, and still check the
+    // endpoints, surface trims, winding and shell topology below.
+    const auto *wrapper = entity(*geometry);
+    if (recovery_ == SurfaceRecovery::Display && wrapper &&
+        (wrapper->type == "IFCINTERSECTIONCURVE" || wrapper->type == "IFCSURFACECURVE") &&
+        argAt(*wrapper, 1) && argAt(*wrapper, 1)->kind == StepValue::Kind::Omitted &&
+        enumValue(argAt(*wrapper, 2)) == "CURVE3D") {
+      if (const auto explicitCurve = firstRef(*wrapper, 0)) {
+        geometry = explicitCurve;
+        explicitCurveRecovery = true;
+      }
     }
     auto curve = detail::readIfcEdgeCurve(entities_, *geometry, unitScale_,
                                           angle, *a, *b, error);
@@ -5858,14 +5946,23 @@ private:
       conversionErrors_[item.id] = std::move(reason);
       return {};
     };
-    const bool advanced = item.type == "IFCADVANCEDBREP" ||
-                          item.type == "IFCADVANCEDBREPWITHVOIDS";
+    const bool surfaceModel = item.type == "IFCSHELLBASEDSURFACEMODEL";
+    const bool advancedBrep = item.type == "IFCADVANCEDBREP" ||
+                              item.type == "IFCADVANCEDBREPWITHVOIDS";
     const bool hasVoids = item.type == "IFCFACETEDBREPWITHVOIDS" ||
                           item.type == "IFCADVANCEDBREPWITHVOIDS";
-    const auto outer = firstRef(item, 0);
-    if (!outer)
-      return fail("Missing B-rep outer shell");
-    std::vector<uint32_t> shells{*outer};
+    std::vector<uint32_t> shells;
+    if (surfaceModel) {
+      shells = refList(argAt(item, 0));
+      if (shells.empty() || shells.size() > 65536 ||
+          shells.size() != asList(argAt(item, 0)).size())
+        return fail("Invalid or excessive surface shells");
+    } else {
+      const auto outer = firstRef(item, 0);
+      if (!outer)
+        return fail("Missing B-rep outer shell");
+      shells.push_back(*outer);
+    }
     if (hasVoids) {
       const auto voids = refList(argAt(item, 1));
       if (voids.empty() || voids.size() > 128 ||
@@ -5880,22 +5977,29 @@ private:
     BrepSurfaceCharts surfaceCharts;
     std::unordered_set<uint32_t> shellIds, faceIds;
     std::vector<manifold::Manifold> solids;
-    const auto angle = advanced ? projectPlaneAngleScale() : std::nullopt;
+    const auto angle = (surfaceModel || advancedBrep)
+                           ? projectPlaneAngleScale()
+                           : std::nullopt;
     size_t triangleCount = 0, edgeSampleCount = 0;
+    bool explicitCurveRecovery = false;
     uint32_t nextShellVertexId = 1;
     for (size_t shellIndex = 0; shellIndex < shells.size(); ++shellIndex) {
       checkCancellation();
       const uint32_t shellRef = shells[shellIndex];
       const auto *shell = entity(shellRef);
-      if (!shell || shell->type != "IFCCLOSEDSHELL" ||
+      if (!shell || (shell->type != "IFCCLOSEDSHELL" &&
+                     !(surfaceModel && shell->type == "IFCOPENSHELL")) ||
           !shellIds.insert(shellRef).second)
-        return fail("Invalid or repeated closed shell #" +
+        return fail("Invalid or repeated shell #" +
                     std::to_string(shellRef));
       const auto faces = refList(argAt(*shell, 0));
       if (faces.empty() || faces.size() > 65536 ||
           faces.size() != asList(argAt(*shell, 0)).size())
         return fail("Invalid or excessive faces in shell #" +
                     std::to_string(shellRef));
+      const auto *firstFace = entity(faces.front());
+      const bool advanced = advancedBrep ||
+          (surfaceModel && firstFace && firstFace->type == "IFCADVANCEDFACE");
       std::map<std::array<float, 3>, uint32_t> shellVertexIds;
       BrepEdgeFeatureMap edgeFeatures;
       if (advanced) {
@@ -5996,7 +6100,7 @@ private:
               const auto candidates =
                   features != edgeFeatures.end() ? &features->second : &empty;
               auto edge = readBrepEdge(*edgeRef, *candidates, surfaceCharts,
-                                       angle, error);
+                                       angle, explicitCurveRecovery, error);
               if (!edge)
                 return faceFail("Edge #" + std::to_string(*edgeRef) + ": " +
                                 error);
@@ -6234,6 +6338,10 @@ private:
         group.triangles.insert(group.triangles.end(), triangles->begin(),
                                triangles->end());
       }
+      // Shell surface models share the B-rep face and trim rules but do
+      // not enclose a volume. Never feed their triangles to a solid cutter.
+      if (surfaceModel)
+        continue;
       for (const auto &[edge, use] : edgeUses)
         if (use.first != 2 || use.second != 0)
           return fail("Shell edge #" + std::to_string(edge) +
@@ -6312,7 +6420,10 @@ private:
                 "Void shells must be disjoint and cannot contain one another");
       }
     }
-    return appendStyledFaceGroups(groups, false);
+    if (explicitCurveRecovery)
+      faceBasedSurfaceErrors_[item.id] =
+          "Missing associated geometry. Retained display surfaces using explicit 3D edges.";
+    return appendStyledFaceGroups(groups, surfaceModel || explicitCurveRecovery);
   }
 
   static bool validMeshTriangle(const TriangleVertices &triangle) {
@@ -6405,15 +6516,38 @@ private:
     if (!pointsRef.has_value()) {
       return {};
     }
-    const auto points = readPointList3D(*pointsRef);
+    const bool terrain = faceSet.type == "IFCTRIANGULATEDIRREGULARNETWORK";
+    glm::vec3 origin(0.f);
+    const auto points = readPointList3D(*pointsRef, terrain ? &origin : nullptr);
     if (points.empty()) {
       return {};
     }
-    const auto pnIndex = readPositiveIndexList(argAt(faceSet, 4));
-    const bool hasPnIndex =
-        argAt(faceSet, 4) && argAt(faceSet, 4)->kind == StepValue::Kind::List;
-    if (hasPnIndex && pnIndex.size() != asList(argAt(faceSet, 4)).size())
+    const auto faces = asList(argAt(faceSet, 3));
+    const auto *indexArg = argAt(faceSet, 4);
+    const auto indexRows = asList(indexArg);
+    // Early IFC4 exports used triples of NormalIndex here. Modern PnIndex
+    // is a flat list remapping coordinates, not a per-face normal table.
+    const bool normalIndex = !terrain && !indexRows.empty() &&
+                             indexRows.front().kind == StepValue::Kind::List;
+    const bool hasPnIndex = !normalIndex && indexArg && indexArg->kind == StepValue::Kind::List;
+    const auto pnIndex = readPositiveIndexList(hasPnIndex ? indexArg : nullptr);
+    if (hasPnIndex && pnIndex.size() != indexRows.size())
       return {};
+    std::vector<glm::vec3> normals;
+    if (normalIndex) {
+      if (indexRows.size() != faces.size())
+        return {};
+      for (const auto &row : asList(argAt(faceSet, 1))) {
+        const auto values = readNumberList(&row);
+        if (values.size() != 3u || asList(&row).size() != 3u)
+          return {};
+        const glm::dvec3 n(values[0], values[1], values[2]);
+        const double length = glm::length(n);
+        if (!(length > 0) || !std::isfinite(length))
+          return {};
+        normals.emplace_back(n / length);
+      }
+    }
 
     const auto faceColorsIt = faceColorsByFaceSet_.find(faceSet.id);
     const std::vector<glm::vec4> *faceColors =
@@ -6429,11 +6563,15 @@ private:
     struct Group {
       glm::vec4 color{defaultColor()};
       std::vector<Triangle> triangles{};
+      std::vector<std::array<glm::vec3, 3>> cornerNormals{};
     };
     std::map<uint32_t, Group> groups;
 
-    size_t faceIndex = 0;
-    for (const StepValue &faceValue : asList(argAt(faceSet, 3))) {
+    const auto flags = asList(argAt(faceSet, 5));
+    if (terrain && flags.size() != faces.size())
+      return {};
+    for (size_t faceIndex = 0; faceIndex < faces.size(); ++faceIndex) {
+      const auto &faceValue = faces[faceIndex];
       auto indices = readPositiveIndexList(&faceValue);
       if (indices.size() != 3u || asList(&faceValue).size() != 3u)
         return {};
@@ -6446,7 +6584,16 @@ private:
         if (index > points.size())
           return {};
       }
-      // Validate every face before creating any color groups.
+      if (terrain) {
+        const auto flag = numberValue(&flags[faceIndex]);
+        if (!flag || !std::isfinite(*flag) || std::trunc(*flag) != *flag)
+          return {};
+        // Negative IFC4.3 TIN flags mark invisible holes and voids. Keep
+        // the original face index for indexed colours on the visible faces.
+        if (*flag < 0)
+          continue;
+      }
+      // Validate every visible face before creating any color groups.
       const auto cross =
           glm::cross(points[indices[1] - 1u] - points[indices[0] - 1u],
                      points[indices[2] - 1u] - points[indices[0] - 1u]);
@@ -6460,11 +6607,19 @@ private:
       const uint32_t colorKey = packColor(color);
       auto &group = groups[colorKey];
       group.color = color;
-      for (size_t i = 1; i + 1u < indices.size(); ++i) {
-        group.triangles.push_back(
-            Triangle{{indices[0], indices[i], indices[i + 1u]}});
+      group.triangles.push_back(Triangle{{indices[0], indices[1], indices[2]}});
+      if (normalIndex) {
+        const auto &row = indexRows[faceIndex];
+        const auto ids = readPositiveIndexList(&row);
+        if (ids.size() != 3u || asList(&row).size() != 3u)
+          return {};
+        auto &corners = group.cornerNormals.emplace_back();
+        for (size_t i = 0; i < 3u; ++i) {
+          if (ids[i] > normals.size())
+            return {};
+          corners[i] = normals[ids[i] - 1u];
+        }
       }
-      ++faceIndex;
     }
 
     std::vector<MeshGroup> meshGroups;
@@ -6491,12 +6646,16 @@ private:
           continue;
         }
         triangles.push_back({positions, std::nullopt, triangle.indices});
+        if (normalIndex)
+          triangles.back().normals = group.cornerNormals[triangles.size() - 1u];
       }
 
       auto meshGroup = appendTriangleMesh(triangles, group.color, std::nullopt, &sourceVertexMap);
       if (!meshGroup.has_value()) {
         continue;
       }
+      meshGroup->surfaceOnly = terrain;
+      meshGroup->localOrigin = origin;
       meshGroups.push_back(*meshGroup);
     }
 
@@ -6929,7 +7088,8 @@ private:
   readRenderCurve(uint32_t ref, std::string &error, size_t limit = 65536,
                   double samplingScale = 1,
                   std::span<const uint32_t> guides = {},
-                  std::span<const uint32_t> differentFrame = {}) const {
+                  std::span<const uint32_t> differentFrame = {},
+                  glm::vec3 *localOrigin = nullptr) const {
     const auto *source = entity(ref);
     const bool scaledArcs =
         source && source->type == "IFCINDEXEDPOLYCURVE" && samplingScale != 1 &&
@@ -6963,10 +7123,19 @@ private:
               "point, or exceeds its tessellation budget";
       return {};
     }
+    glm::dvec3 origin(0.0);
+    if (localOrigin && model_.georeferenceMetadata.hasCoordinateOffset) {
+      const auto &offset = model_.georeferenceMetadata.coordinateOffset;
+      const auto &p = samples.front().point;
+      if (glm::length(p - offset) < glm::length(p)) {
+        origin = offset;
+        *localOrigin = glm::vec3(origin);
+      }
+    }
     std::vector<glm::vec3> points;
     points.reserve(samples.size());
     for (const auto &sample : samples) {
-      const glm::vec3 p(sample.point);
+      const glm::vec3 p(sample.point - origin);
       if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
         error = "Curve point exceeds renderer coordinate precision";
         return {};
@@ -7569,6 +7738,46 @@ private:
     return std::nullopt;
   }
 
+  static bool isCsgPrimitive(std::string_view type) {
+    return type == "IFCBLOCK" || type == "IFCRIGHTCIRCULARCONE" ||
+           type == "IFCRIGHTCIRCULARCYLINDER" || type == "IFCSPHERE";
+  }
+
+  std::optional<manifold::Manifold> csgPrimitive(const Entity &item) const {
+    const auto position = firstRef(item, 0);
+    const auto *axis = position ? entity(*position) : nullptr;
+    if (!axis || axis->type != "IFCAXIS2PLACEMENT3D")
+      return std::nullopt;
+    const auto frame = semanticAxisPlacement(*position);
+    const size_t count = item.type == "IFCBLOCK" ? 3u : item.type == "IFCSPHERE" ? 1u : 2u;
+    if (!frame || item.args.list.size() != count + 1)
+      return std::nullopt;
+    std::array<double, 3> sizes{};
+    for (size_t i = 0; i < count; ++i) {
+      const auto size = numberValue(argAt(item, i + 1));
+      if (!size || !std::isfinite(*size) || *size <= 0)
+        return std::nullopt;
+      sizes[i] = *size;
+    }
+
+    // Blocks start at the placement origin. The axial primitives start at
+    // the centre of their base and extend along the local positive Z axis.
+    manifold::Manifold solid;
+    if (item.type == "IFCBLOCK")
+      solid = manifold::Manifold::Cube({sizes[0], sizes[1], sizes[2]});
+    else if (item.type == "IFCSPHERE")
+      solid = manifold::Manifold::Sphere(sizes[0], 64);
+    else
+      solid = manifold::Manifold::Cylinder(
+          sizes[0], sizes[1], item.type == "IFCRIGHTCIRCULARCONE" ? 0. : sizes[1], 64);
+    const auto column = [&](int i) {
+      const auto &p = (*frame)[i];
+      return manifold::vec3(p.x, p.y, p.z);
+    };
+    return solid.Transform(manifold::mat3x4(
+        manifold::mat3(column(0), column(1), column(2)), column(3)));
+  }
+
   // Return the next dependency without a solid, or finish this node by
   // caching its solid or failure.
   std::optional<uint32_t> evaluateSolidNode(uint32_t ref) {
@@ -7580,7 +7789,35 @@ private:
     const auto *item = entity(ref);
     if (!item)
       return fail("Missing solid operand #" + std::to_string(ref));
-    if (item->type == "IFCFACEBASEDSURFACEMODEL")
+    if (item->type == "IFCCSGSOLID" || isCsgPrimitive(item->type)) {
+      std::optional<manifold::Manifold> result;
+      if (item->type == "IFCCSGSOLID") {
+        const auto root = firstRef(*item, 0);
+        const auto *node = root ? entity(*root) : nullptr;
+        if (!node || (!isCsgPrimitive(node->type) &&
+                      node->type != "IFCBOOLEANRESULT" &&
+                      node->type != "IFCBOOLEANCLIPPINGRESULT"))
+          return fail("Missing or invalid CSG tree root");
+        const auto found = solidCache_.find(*root);
+        if (found == solidCache_.end())
+          return root;
+        result = found->second;
+      } else {
+        result = csgPrimitive(*item);
+      }
+      if (!result || result->Status() != manifold::Manifold::Error::NoError)
+        return fail("Invalid CSG solid #" + std::to_string(ref));
+      if (styleColorByItem_.contains(ref)) {
+        *result = result->AsOriginal();
+        solidColors_[static_cast<uint32_t>(result->OriginalID())] =
+            styleColorByItem_.at(ref);
+      }
+      solidCache_.emplace(ref, *result);
+      return std::nullopt;
+    }
+    if (item->type == "IFCFACEBASEDSURFACEMODEL" ||
+        item->type == "IFCSHELLBASEDSURFACEMODEL" ||
+        item->type == "IFCTRIANGULATEDIRREGULARNETWORK")
       return fail("Surface model cannot be used as a solid operand #" +
                   std::to_string(ref));
     if (item->type != "IFCBOOLEANRESULT" &&
@@ -7788,14 +8025,23 @@ private:
     return std::nullopt;
   }
 
+  double displayCutTolerance(uint32_t item) const {
+    // At most a tenth of the tightest declared precision, capped at 10 µm
+    // by shapePrecisions(). No declared precision or strict import means
+    // no near-coincident face cancellation.
+    const auto found = displayPrecisions_.find(item);
+    return found == displayPrecisions_.end() ? 0. : found->second * .1;
+  }
+
   std::vector<MeshGroup>
-  appendSolidMesh(const manifold::Manifold &solid,
+  appendSolidMesh(const manifold::Manifold &solid, double tolerance,
                   std::optional<glm::vec4> overrideColor = std::nullopt,
                   const std::unordered_set<uint32_t> *cutOrigins = nullptr,
                   std::optional<glm::vec4> cutColor = std::nullopt) {
     checkCancellation();
     const auto mesh = solid.GetMeshGL64();
     checkCancellation();
+    const detail::IfcBooleanDisplay display(mesh, tolerance, stop_);
     std::map<uint32_t, std::pair<glm::vec4, std::vector<TriangleVertices>>>
         groups;
     for (size_t run = 0; run < mesh.runOriginalID.size(); ++run) {
@@ -7810,22 +8056,17 @@ private:
       for (size_t i = mesh.runIndex[run]; i < mesh.runIndex[run + 1]; i += 3) {
         if ((i - mesh.runIndex[run]) % 3072u == 0u)
           checkCancellation();
-        TriangleVertices triangle;
-        for (size_t j = 0; j < 3; ++j) {
-          const size_t vertex = size_t(mesh.triVerts[i + j]) * mesh.numProp;
-          triangle.positions[j] = {mesh.vertProperties[vertex],
-                                   mesh.vertProperties[vertex + 1],
-                                   mesh.vertProperties[vertex + 2]};
-        }
-        // Boolean intersections can leave sliver faces that collapse to a
-        // line at renderer float precision. They have no drawable surface.
-        const auto cross = glm::cross(glm::dvec3(triangle.positions[1]) -
-                                          glm::dvec3(triangle.positions[0]),
-                                      glm::dvec3(triangle.positions[2]) -
-                                          glm::dvec3(triangle.positions[0]));
-        if (glm::dot(cross, cross) == 0)
-          continue;
-        group.second.push_back(triangle);
+        display.emit(i, original, [&](const auto &points) {
+          TriangleVertices triangle;
+          triangle.positions = {points[0], points[1], points[2]};
+          // A sliver that collapses to a line at renderer float precision
+          // has no drawable surface.
+          const auto &p = triangle.positions;
+          const auto cross = glm::cross(glm::dvec3(p[1]) - glm::dvec3(p[0]),
+                                        glm::dvec3(p[2]) - glm::dvec3(p[0]));
+          if (glm::dot(cross, cross) > 0)
+            group.second.push_back(triangle);
+        });
       }
     }
     std::vector<MeshGroup> result;
@@ -8164,6 +8405,7 @@ private:
     RepresentationUse use{RepresentationUse::Drawable};
     bool incompleteFacetedCutter{};
     bool hasDrawableBody{};
+    bool hasMeshBody{};
     std::vector<uint32_t> boundingBoxes;
     struct Guide {
       uint32_t id, context;
@@ -8373,7 +8615,10 @@ private:
     // Sample the authored geometry before curve display styles split dashes or
     // expand a metric stroke into triangles.
     std::string error;
-    const auto points = readRenderCurve(id, error);
+    // The element transform restores the curve's local origin. Keep route
+    // endpoints in the same frame as the rendered stroke.
+    glm::vec3 origin(0.f);
+    const auto points = readRenderCurve(id, error, 65536, 1, {}, {}, &origin);
     std::vector<glm::vec3> segments;
     if (points.size() < 2)
       return segments;
@@ -8421,9 +8666,12 @@ private:
               "Sectioned surface collapses at renderer coordinate precision";
       }
     } else {
+      glm::vec3 origin(0.f);
       const auto points =
-          readRenderCurve(id, reason, 65536, 1, sameFrame, differentFrame);
+          readRenderCurve(id, reason, 65536, 1, sameFrame, differentFrame, &origin);
       group = appendRenderCurve(id, points, strokeId);
+      if (group)
+        group->localOrigin = origin;
       if (!group && reason.empty())
         reason = "Invalid or excessive curve tessellation";
     }
@@ -8431,7 +8679,7 @@ private:
     return group ? &*group : nullptr;
   }
 
-  void collectGeometryInstances(uint32_t ref, const glm::mat4 &transform,
+  bool collectGeometryInstances(uint32_t ref, const glm::mat4 &transform,
                                 std::vector<GeometryInstance> &instances,
                                 const Entity *product = nullptr,
                                 RepresentationUse use = RepresentationUse::Drawable) {
@@ -8453,6 +8701,7 @@ private:
       for (const auto box : walk.boundingBoxes)
         reportGeometryIssue(box, product, "Bounding box without a drawable Body representation");
     }
+    return walk.hasMeshBody && instances.size() > originalSize;
   }
 
   void
@@ -8528,8 +8777,10 @@ private:
       }
       if (!groupsByItem_.contains(ref) && !conversionErrors_.contains(ref)) {
         std::string error;
-        const auto points = readRenderCurve(ref, error);
+        glm::vec3 origin(0.f);
+        const auto points = readRenderCurve(ref, error, 65536, 1, {}, {}, &origin);
         if (auto group = appendRenderCurve(ref, points, {})) {
+          group->localOrigin = origin;
           groupsByItem_[ref] = {*group};
         } else {
           conversionErrors_[ref] =
@@ -8543,6 +8794,54 @@ private:
                              presentation.authoredServiceAxis});
       else
         reportGeometryIssue(ref, product, conversionErrors_.at(ref));
+      return;
+    }
+
+    if (source->type == "IFCVERTEXPOINT" || source->type == "IFCCARTESIANPOINT" ||
+        source->type == "IFCEDGE") {
+      if (walk.use == RepresentationUse::OpeningCutter)
+        return;
+      const auto vertex = [&](const Entity *item) -> std::optional<glm::dvec3> {
+        if (!item)
+          return std::nullopt;
+        if (item->type == "IFCVERTEXPOINT") {
+          const auto point = firstRef(*item, 0);
+          item = point ? entity(*point) : nullptr;
+        }
+        return item ? semanticCoordinates(item->id, "IFCCARTESIANPOINT", 3)
+                    : std::nullopt;
+      };
+      if (!groupsByItem_.contains(ref)) {
+        if (source->type == "IFCEDGE") {
+          const auto start = firstRef(*source, 0), end = firstRef(*source, 1);
+          const auto a = vertex(start ? entity(*start) : nullptr);
+          const auto b = vertex(end ? entity(*end) : nullptr);
+          if (a && b && *a != *b) {
+            const glm::vec3 origin(*a);
+            const std::array<glm::vec3, 2> line{
+                glm::vec3(*a - glm::dvec3(origin)),
+                glm::vec3(*b - glm::dvec3(origin))};
+            if (auto group = appendRenderCurve(ref, line, stroke)) {
+              group->localOrigin = origin;
+              groupsByItem_[ref] = {*group};
+            }
+          }
+        } else if (const auto p = vertex(source)) {
+          // Use the native BIM point path. Keep its pick proxy near the
+          // origin even for large survey coordinates.
+          const glm::vec3 origin(*p);
+          const std::array<glm::vec3, 1> point{glm::vec3(*p - glm::dvec3(origin))};
+          if (std::isfinite(glm::length(origin)) &&
+              ifcx::AppendReviewPointCloud(model_, point, {}, nextMeshId_, stop_)) {
+            groupsByItem_[ref] = {{nextMeshId_++, defaultColor(),
+                                   dotbim::GeometryKind::Points, false, true, origin}};
+          }
+        }
+      }
+      if (groupsByItem_.contains(ref))
+        instances.push_back({ref, transform, curveColor});
+      else
+        reportGeometryIssue(ref, product, "Invalid 3D point or topological edge");
       return;
     }
 
@@ -8568,12 +8867,13 @@ private:
       }
       return;
     }
-    if (source->type == "IFCBOOLEANRESULT" ||
+    if (source->type == "IFCCSGSOLID" || isCsgPrimitive(source->type) ||
+        source->type == "IFCBOOLEANRESULT" ||
         source->type == "IFCBOOLEANCLIPPINGRESULT") {
       if (!groupsByItem_.contains(ref)) {
         if (auto solid = evaluateSolid(ref)) {
           auto groups = appendSolidMesh(
-              *solid, styleColorByItem_.contains(ref)
+              *solid, displayCutTolerance(ref), styleColorByItem_.contains(ref)
                           ? std::optional(styleColorByItem_.at(ref))
                           : std::nullopt);
           if (!groups.empty())
@@ -8646,7 +8946,8 @@ private:
         reportGeometryIssue(ref, product, conversionErrors_.at(ref));
       return;
     }
-    if (source->type == "IFCFACETEDBREP") {
+    if (source->type == "IFCFACETEDBREP" || source->type == "IFCPOLYGONALFACESET" ||
+        source->type == "IFCADVANCEDBREP" || source->type == "IFCADVANCEDBREPWITHVOIDS") {
       const auto recovery = faceBasedSurfaceErrors_.find(ref);
       if (walk.use == RepresentationUse::OpeningCutter &&
           (!groupsByItem_.contains(ref) || recovery != faceBasedSurfaceErrors_.end()))
@@ -8658,7 +8959,8 @@ private:
         return;
       }
     }
-    if (source->type == "IFCFACEBASEDSURFACEMODEL") {
+    if (source->type == "IFCFACEBASEDSURFACEMODEL" ||
+        source->type == "IFCSHELLBASEDSURFACEMODEL") {
       if (walk.use == RepresentationUse::OpeningCutter)
         return;
       const bool drawable = groupsByItem_.contains(ref);
@@ -8672,6 +8974,7 @@ private:
       return;
     }
     if (source->type == "IFCTRIANGULATEDFACESET" ||
+        source->type == "IFCTRIANGULATEDIRREGULARNETWORK" ||
         source->type == "IFCPOLYGONALFACESET" ||
         source->type == "IFCFACETEDBREP" ||
         source->type == "IFCFACETEDBREPWITHVOIDS" ||
@@ -8714,7 +9017,8 @@ private:
       return;
     }
 
-    if (source->type == "IFCSHAPEREPRESENTATION") {
+    if (source->type == "IFCSHAPEREPRESENTATION" ||
+        source->type == "IFCTOPOLOGYREPRESENTATION") {
       if (!context)
         context = representationContext(*source);
       const auto identifier = stringValue(argAt(*source, 1)).value_or("");
@@ -8752,8 +9056,26 @@ private:
           reportGeometryIssue(ref, product,
                               "Invalid representation item reference");
       }
-      if (instances.size() > before && serviceRouteTokenEquals(identifier, "Body"))
+      const bool body = serviceRouteTokenEquals(identifier, "Body");
+      if (instances.size() > before && body)
         walk.hasDrawableBody = true;
+      const bool drafting =
+          serviceRouteTokenEquals(identifier, "Profile") ||
+          serviceRouteTokenEquals(identifier, "FootPrint") ||
+          (serviceRouteTokenEquals(identifier, "Axis") &&
+           serviceRouteTokenEquals(representationType, "Curve2D"));
+      if (body || drafting) {
+        for (size_t i = before; i < instances.size(); ++i) {
+          auto &instance = instances[i];
+          const auto &group = instance.contextualGroup
+                                  ? *instance.contextualGroup
+                                  : groupsByItem_.at(instance.geometryId).front();
+          if (body && group.geometryKind == dotbim::GeometryKind::Mesh)
+            walk.hasMeshBody = true;
+          if (drafting && group.geometryKind == dotbim::GeometryKind::Curves)
+            instance.draftingCurve = true;
+        }
+      }
       return;
     }
 
@@ -8815,7 +9137,12 @@ private:
     // Raw geometry fixtures have no products; color groups are not products.
   }
 
-  void appendDrawable(dotbim::Element element, const glm::mat4 &productFromDrawable) {
+  void appendDrawable(dotbim::Element element, glm::mat4 productFromDrawable,
+                      glm::vec3 localOrigin = glm::vec3(0.f)) {
+    if (localOrigin != glm::vec3(0.f)) {
+      element.transform = glm::translate(element.transform, localOrigin);
+      productFromDrawable = glm::translate(productFromDrawable, localOrigin);
+    }
     model_.elements.push_back(std::move(element));
     if (revision_)
       revision_->productFromDrawable.push_back(productFromDrawable);
@@ -8890,12 +9217,14 @@ private:
         return false;
       }
 
-      const glm::mat4 openingPlacement =
+      const auto openingPlacement =
           openingPlacementRef.has_value() ? localPlacement(*openingPlacementRef)
                                           : glm::mat4(1.0f);
+      if (!openingPlacement)
+        return false;
       glm::mat4 openingToHostGeometry =
           glm::inverse(hostInstance.transform) * glm::inverse(placement) *
-          openingPlacement * openingInstances.front().transform;
+          *openingPlacement * openingInstances.front().transform;
       if (revision_) {
         const auto relative = preciseOpeningPlacement(product, *opening);
         if (!relative)
@@ -8985,6 +9314,8 @@ private:
         return false;
       const auto openingPlacement =
           location ? localPlacement(*location) : glm::mat4(1);
+      if (!openingPlacement)
+        return false;
       std::optional<glm::mat4> relative;
       if (revision_) {
         relative = preciseOpeningPlacement(product, *opening);
@@ -8994,7 +9325,7 @@ private:
       for (const auto &instance : openingInstances) {
         auto cut = evaluateSolid(instance.geometryId);
         const auto transform = solidTransform(
-            (relative ? *relative : inverseHost * openingPlacement) * instance.transform);
+            (relative ? *relative : inverseHost * *openingPlacement) * instance.transform);
         if (!cut || !transform)
           return false;
         for (auto original : cut->GetMeshGL64().runOriginalID)
@@ -9022,9 +9353,11 @@ private:
     const size_t start = model_.elements.size();
     // Append only after every cut succeeds so failed operations retain the
     // original host atomically. New cut surfaces inherit the host material.
-    for (const auto &[solid, color] : results)
+    for (size_t i = 0; i < results.size(); ++i) {
+      const auto &[solid, color] = results[i];
       for (const auto &group :
-           appendSolidMesh(solid, std::nullopt, &cutOrigins, color)) {
+           appendSolidMesh(solid, displayCutTolerance(instances[i].geometryId),
+                           std::nullopt, &cutOrigins, color)) {
         dotbim::Element element{};
         element.meshId = group.meshId;
         element.color = group.color;
@@ -9033,6 +9366,7 @@ private:
         applyProductMetadata(element, metadata);
         appendDrawable(std::move(element), glm::mat4(1.0f));
       }
+    }
     if (model_.elements.size() == start)
       reportGeometryIssue(
           product.id, &product,
@@ -9040,12 +9374,136 @@ private:
     return true;
   }
 
+  // Only fold segments that participate in an alignment representation.
+  // Its gradient/cant profiles live in station coordinates, and its final
+  // zero-length segment is an end marker. The parent curve evaluates both.
+  std::unordered_set<uint32_t> alignmentDesignSegments() const {
+    std::unordered_set<uint32_t> result;
+    std::unordered_set<uint32_t> visited;
+    for (const auto id : alignmentIds_) {
+      checkCancellation();
+      const auto &product = entities_.at(id);
+      const auto shapeId = firstRef(product, 6);
+      const auto *shape = shapeId ? entity(*shapeId) : nullptr;
+      if (!shape || shape->type != "IFCPRODUCTDEFINITIONSHAPE")
+        continue;
+      for (const auto rep : refList(argAt(*shape, 2))) {
+        const auto *source = entity(rep);
+        if (!source || source->type != "IFCSHAPEREPRESENTATION")
+          continue;
+        for (const auto item : refList(argAt(*source, 3))) {
+          auto *curve = entity(item);
+          while (curve && visited.insert(curve->id).second) {
+            const bool profile = curve->type == "IFCGRADIENTCURVE" ||
+                                 curve->type == "IFCSEGMENTEDREFERENCECURVE";
+            if (!profile && curve->type != "IFCCOMPOSITECURVE")
+              break;
+            const auto segments = refList(argAt(*curve, 0));
+            for (const auto segmentId : segments) {
+              const auto *segment = entity(segmentId);
+              if (!segment || segment->type != "IFCCURVESEGMENT")
+                continue;
+              const auto length = asList(argAt(*segment, 3));
+              if (profile || (segmentId == segments.back() && length.size() == 1 &&
+                              numberValue(&length.front()) == 0.0))
+                result.insert(segmentId);
+            }
+            const auto base = profile ? firstRef(*curve, 2) : std::nullopt;
+            curve = base ? entity(*base) : nullptr;
+          }
+        }
+      }
+    }
+    return result;
+  }
+
+  bool isAlignmentDesignOnly(const Entity &shape,
+                             const std::unordered_set<uint32_t> &segments) const {
+    const auto reps = asList(argAt(shape, 2));
+    if (reps.empty())
+      return false;
+    for (const auto &rep : reps) {
+      const auto *source = rep.kind == StepValue::Kind::Ref ? entity(rep.ref) : nullptr;
+      if (!source || source->type != "IFCSHAPEREPRESENTATION" ||
+          upperAscii(stringValue(argAt(*source, 2)).value_or("")) != "SEGMENT")
+        return false;
+      const auto items = asList(argAt(*source, 3));
+      if (items.empty())
+        return false;
+      for (const auto &item : items) {
+        if (item.kind != StepValue::Kind::Ref || !segments.contains(item.ref))
+          return false;
+      }
+    }
+    return true;
+  }
+
+  std::optional<glm::dvec3> directTerrainAnchor(const Entity &shape) const {
+    for (const auto rep : refList(argAt(shape, 2))) {
+      const auto *source = entity(rep);
+      if (!source || source->type != "IFCSHAPEREPRESENTATION")
+        continue;
+      for (const auto id : refList(argAt(*source, 3))) {
+        const auto group = groupsByItem_.find(id);
+        if (group != groupsByItem_.end() && !group->second.empty() &&
+            entity(id)->type == "IFCTRIANGULATEDIRREGULARNETWORK")
+          return glm::dvec3(group->second.front().localOrigin);
+      }
+    }
+    return std::nullopt;
+  }
+
+  // Keep the survey offset in project coordinates for the BIM readout. A
+  // float world transform at a multi-million-metre northing can collapse an
+  // entire signal head. Revision/federation imports require the source frame.
+  void chooseSurveyDisplayOrigin(bool hasAlignment) {
+    if (revision_ || recovery_ != SurfaceRecovery::Display)
+      return;
+    if (!hasAlignment && !hasTerrain_)
+      return;
+    for (const auto id : sortedEntityIds_) {
+      checkCancellation();
+      const auto &product = entities_.at(id);
+      const auto shapeId = firstRef(product, 6);
+      const auto *shape = shapeId ? entity(*shapeId) : nullptr;
+      if (!shape || shape->type != "IFCPRODUCTDEFINITIONSHAPE")
+        continue;
+      const auto placementId = firstRef(product, 5);
+      const auto *placement = placementId ? entity(*placementId) : nullptr;
+      const auto anchor = hasTerrain_ ? directTerrainAnchor(*shape) : std::nullopt;
+      if (!anchor && (!hasAlignment || !placement || placement->type != "IFCLINEARPLACEMENT"))
+        continue;
+      const auto transform = placementId ? semanticLocalPlacement(*placementId)
+                                         : std::optional{glm::dmat4(1.0)};
+      if (!transform)
+        continue;
+      // The product placement can already cancel a projected local origin.
+      const auto p = *transform * glm::dvec4(anchor.value_or(glm::dvec3(0)), 1.0);
+      const auto extent = std::max(std::abs(p.x), std::abs(p.y));
+      if (!std::isfinite(extent) ||
+          extent * unitScale_ * std::numeric_limits<float>::epsilon() < .001 ||
+          extent > std::numeric_limits<float>::max())
+        continue;
+      auto &metadata = model_.georeferenceMetadata;
+      metadata.hasSourceUpAxis = true;
+      metadata.sourceUpAxis = "Z";
+      metadata.hasCoordinateOffset = true;
+      metadata.coordinateOffset = glm::vec3(p.x, p.y, 0.f);
+      metadata.coordinateOffsetSource = anchor ? "IFC terrain display origin"
+                                               : "IFC alignment display origin";
+      return;
+    }
+  }
+
   void appendProductElements() {
-    const glm::mat4 unitTransform = importUnitTransform();
+    const auto designSegments = alignmentDesignSegments();
+    chooseSurveyDisplayOrigin(!designSegments.empty());
     const double scale = model_.unitMetadata.effectiveImportScale;
     const glm::dmat4 semanticUnitTransform =
         glm::dmat4(container::geometry::zUpForwardYToRendererAxes()) *
-        glm::scale(glm::dmat4(1.0), glm::dvec3(scale));
+        glm::scale(glm::dmat4(1.0), glm::dvec3(scale)) *
+        glm::translate(glm::dmat4(1.0), -model_.georeferenceMetadata.coordinateOffset);
+    const glm::mat4 unitTransform(semanticUnitTransform);
     for (const auto id : sortedEntityIds_) {
       checkCancellation();
       const Entity *product = entity(id);
@@ -9076,9 +9534,9 @@ private:
         continue;
       }
 
-      const glm::mat4 placement = placementRef.has_value()
-                                      ? localPlacement(*placementRef)
-                                      : glm::mat4(1.0f);
+      if (product->type == "IFCALIGNMENTSEGMENT" &&
+          isAlignmentDesignOnly(*representation, designSegments))
+        continue;
       std::vector<GeometryInstance> instances;
       const ProductMetadata metadata = productMetadata(*product);
       if (product->type == "IFCOPENINGELEMENT") {
@@ -9086,11 +9544,21 @@ private:
       }
       auto &report = model_.importReport;
       ++report.sourceProductCount;
+      const auto resolved = placementRef ? localPlacement(*placementRef) : glm::mat4(1);
+      if (!resolved) {
+        ++report.skippedProductCount;
+        reportGeometryIssue(*placementRef, product,
+                            "Cannot resolve linear placement or its Cartesian fallback");
+        continue;
+      }
+      const glm::mat4 placement = *resolved;
+      const auto precise = model_.georeferenceMetadata.hasCoordinateOffset && placementRef
+                               ? semanticLocalPlacement(*placementRef) : std::nullopt;
       const size_t warningStart = report.diagnostics.size();
       // Traverse with product identity so unsupported mapped shapes stay
       // attributable.
-      collectGeometryInstances(*representationRef, glm::mat4(1.0f), instances,
-                               product);
+      const bool meshBody = collectGeometryInstances(
+          *representationRef, glm::mat4(1.0f), instances, product);
       const size_t elementStart = model_.elements.size();
       auto solidInstances = instances;
       std::erase_if(solidInstances, [&](const auto &instance) {
@@ -9105,7 +9573,14 @@ private:
         reportGeometryIssue(
             product->id, product,
             "Opening subtraction is unsupported for this host or opening");
+      // Drawing a 2D wall profile as a horizontal polyline projects it
+      // outside the wall. Keep standalone drawings, 3D service axes and
+      // fallback linework if an opening removed the entire body.
+      const bool hideDraftingCurves = recovery_ == SurfaceRecovery::Display &&
+          meshBody && (!voided || model_.elements.size() != elementStart);
       for (const auto &instance : instances) {
+        if (hideDraftingCurves && instance.draftingCurve)
+          continue;
         const auto groups = instance.contextualGroup
                                 ? std::span(instance.contextualGroup, 1)
                                 : std::span<const MeshGroup>(
@@ -9119,10 +9594,19 @@ private:
           element.geometryKind = group.geometryKind;
           element.surfaceOccurrenceId = surfaceOccurrence;
           element.hasAuthoredCurveWidth = group.hasAuthoredCurveWidth;
-          element.transform = unitTransform * placement * instance.transform;
-          element.color = group.geometryKind == dotbim::GeometryKind::Curves
-                              ? instance.curveColor.value_or(group.color)
-                              : group.color;
+          auto origin = group.localOrigin;
+          if (model_.georeferenceMetadata.hasCoordinateOffset) {
+            // Cancel both the survey and mesh origins before float conversion.
+            const auto frame = semanticUnitTransform *
+                precise.value_or(glm::dmat4(placement)) * glm::dmat4(instance.transform);
+            element.transform = glm::mat4(glm::translate(frame, glm::dvec3(origin)));
+            origin = glm::vec3(0.f);
+          } else {
+            element.transform = unitTransform * placement * instance.transform;
+          }
+          element.color = group.geometryKind == dotbim::GeometryKind::Mesh
+                              ? group.color
+                              : instance.curveColor.value_or(group.color);
           element.type = product->type;
           applyProductMetadata(element, metadata);
           if (element.serviceRouteDiscipline != dotbim::ServiceRouteDiscipline::None &&
@@ -9131,7 +9615,7 @@ private:
             element.authoredServiceRouteSegmentPoints =
                 authoredServiceAxisSegments(instance.geometryId);
           }
-          appendDrawable(std::move(element), instance.transform);
+          appendDrawable(std::move(element), instance.transform, origin);
         }
       }
       if (model_.elements.size() == elementStart) {
@@ -9363,13 +9847,15 @@ private:
         element.type = entity(id)->type;
         element.sourceId = "#" + std::to_string(id);
         element.isRepresentationOnly = true;
-        appendDrawable(std::move(element), glm::mat4(1.0f));
+        appendDrawable(std::move(element), glm::mat4(1.0f), group.localOrigin);
       }
     }
   }
 
   std::unordered_map<uint32_t, Entity> entities_;
   std::vector<uint32_t> sortedEntityIds_{};
+  std::vector<uint32_t> alignmentIds_{};
+  bool hasTerrain_{};
   float importScale_{1.0f};
   std::stop_token stop_;
   ProfileSchema profileSchema_{};
@@ -9384,7 +9870,7 @@ private:
   mutable std::unordered_map<uint32_t, glm::vec3> directionCache_{};
   mutable std::unordered_map<uint32_t, glm::mat4> axisPlacementCache_{};
   mutable std::unordered_map<uint32_t, glm::mat4> localPlacementCache_{};
-  std::unordered_map<uint32_t, std::optional<glm::dmat4>> semanticPlacementCache_;
+  mutable std::unordered_map<uint32_t, std::optional<glm::dmat4>> semanticPlacementCache_;
   std::unordered_set<uint32_t> semanticRelationshipProducts_;
   std::unordered_map<uint32_t, glm::vec4> styleColorByItem_{};
   std::unordered_map<uint32_t, std::optional<glm::vec4>>
@@ -9401,6 +9887,7 @@ private:
       contextualGeometry_{};
   std::unordered_map<uint32_t, bool> sectionedCurveDependencies_{};
   std::unordered_map<uint32_t, manifold::Manifold> solidCache_{};
+  std::unordered_map<uint32_t, double> displayPrecisions_{};
   // A shape can fail as a solid yet still have its own drawable diagnostics.
   std::unordered_map<uint32_t, std::shared_ptr<const std::string>> solidErrors_{};
   std::unordered_map<uint32_t, std::string> conversionErrors_{};

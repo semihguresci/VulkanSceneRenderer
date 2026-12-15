@@ -140,7 +140,7 @@
       "id": "buildingsmart_tessellated_item_ifc_renderable",
       "format": "ifc",
       "root": "assetModelRoot",
-      "asset": "buildingSMART-Sample-Test-Files/IFC 4.0.2.1 (IFC 4)/ISO Spec - ReferenceView_V1.2/tessellated-item.ifc",
+      "asset": "buildingSMART-Sample-Test-Files/IFC 4.0.2.1 (IFC 4)/ISO Spec archive/tessellated-item.ifc",
       "checks": [
         {
           "kind": "renderableAuxiliaryModel",
