@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ids xmlns="http://standards.buildingsmart.org/IDS" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <info><title>Malformed minimum height</title></info>
+  <specifications>
+    <specification name="Malformed minimum height" identifier="invalid-height" ifcVersion="IFC4">
+      <applicability minOccurs="1" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCWALL</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <property dataType="IFCLENGTHMEASURE">
+          <propertySet><simpleValue>WallReview</simpleValue></propertySet>
+          <baseName><simpleValue>ClearHeight</simpleValue></baseName>
+          <value>
+            <xs:restriction base="xs:double">
+              <xs:minInclusive value="2.0m"/>
+            </xs:restriction>
+          </value>
+        </property>
+      </requirements>
+    </specification>
+  </specifications>
+</ids>

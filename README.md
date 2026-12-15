@@ -107,6 +107,8 @@ streams a separate 0.5 m ground layer with 8,736,795 full-resolution splats.
   spatial browsing, clipping, measurement, schedules and coordination tools.
   [IFC quantity takeoff](docs/ifc-quantity-takeoff.md) traces authored totals
   to individual products and exports CSV and JSON reports.
+  [IDS validation](docs/bim-ids-validation.md#check-a-two-metre-wall)
+  checks numeric requirements across IFC units and exports failed elements as BCF viewpoints.
 - **Inspection:** material, normal, depth and lighting views; renderer telemetry;
   shader reload; display grading; viewport PNG and raw scene-linear EXR export.
 

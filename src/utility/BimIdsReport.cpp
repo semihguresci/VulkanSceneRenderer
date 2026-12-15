@@ -87,12 +87,27 @@ std::string SerializeReport(const ValidationRun& run) {
       Json element = nullptr;
       if (!finding.guid.empty() || !finding.sourceId.empty())
         element = {{"guid", finding.guid}, {"sourceId", finding.sourceId}, {"name", finding.elementName}};
-      specification["findings"].push_back({
+      Json row{
           {"outcome", OutcomeCode(finding.outcome)}, {"facet", finding.facet}, {"reason", finding.reason},
           {"message", finding.message}, {"expected", finding.expected}, {"observed", finding.observed},
           {"element", std::move(element)},
           {"requirementId", finding.requirementIndex
-              ? Json(RequirementIdentifier(spec, *finding.requirementIndex)) : Json(nullptr)}});
+              ? Json(RequirementIdentifier(spec, *finding.requirementIndex)) : Json(nullptr)}};
+      if (const auto& evidence = finding.numeric) {
+        const auto& measure = evidence->measure;
+        auto& numeric = row["numeric"];
+        numeric = {{"rawValue", evidence->rawValue}, {"dataType", evidence->dataType},
+                   {"rawUnit", measure.rawUnit}, {"unitSource", measure.unitSource},
+                   {"canonicalUnit", measure.canonicalUnit}, {"diagnostic", measure.diagnostic},
+                   {"factor", measure.factor ? Json(*measure.factor) : Json(nullptr)},
+                   {"canonicalValue", measure.canonicalValue ? Json(*measure.canonicalValue) : Json(nullptr)}};
+        const auto addBound = [&](const char* key, const std::optional<NumericBound>& bound) {
+          if (bound) numeric[key] = {{"value", bound->value}, {"inclusive", bound->inclusive}};
+        };
+        addBound("lower", evidence->lower);
+        addBound("upper", evidence->upper);
+      }
+      specification["findings"].push_back(std::move(row));
     }
     report["specifications"].push_back(std::move(specification));
   }

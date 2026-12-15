@@ -22,6 +22,7 @@ and follow the [installation guide](windows-package-quick-start.md#install-or-ex
 | Task | Start here | Next step |
 | --- | --- | --- |
 | Coordinate IFC models | [Load several disciplines](ifc-import.md#review-several-ifc-disciplines-together) | [Track a clash across revisions](bim-coordination.md#save-and-rerun-a-check) or [compare wall quantities](ifc-quantity-takeoff.md#try-two-walls-with-the-same-globalid) |
+| Validate model information | [Check a two-metre wall](bim-ids-validation.md#check-a-two-metre-wall) | [Compare numeric requirements across IFC units](bim-ids-validation.md#numeric-comparisons) |
 | Inspect surveyed terrain | [Open the bundled Belval section](belval-site-section.md#open-the-example-offline) | [Explore the district](belval-district-map.md) or [check scan alignment](scan-to-bim-replay.md#measure-image-and-placement-agreement) |
 | Walk through Belval | [Open the textured campus](belval-district-map.md#walk-through-the-campus) | [Compare the streamed terrain flight](gaussian-tile-manifest.md#reproduce-the-belval-flight) |
 | Evaluate a neural capture | [Inspect visibility and clipping](neural-site-captures.md) | [Compare the baked grid with direct inference](neural-radiance-fields.md) |

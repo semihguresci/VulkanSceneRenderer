@@ -194,6 +194,105 @@ TEST(BimIdsValidationTests, PropertyFacetsConstrainApplicabilityBeforeRequiremen
   EXPECT_EQ(result.specifications[0].findings[0].sourceId, "#43");
 }
 
+std::string range(std::string_view type, std::string_view facets) {
+  return "<value><xs:restriction base=\"xs:" + std::string(type) + "\">" +
+         std::string(facets) + "</xs:restriction></value>";
+}
+
+TEST(BimIdsValidationTests, KeepsIntegerOrderingWithoutConvertingThroughDouble) {
+  const auto interval = range("integer", R"(<xs:minExclusive value="-9007199254740993"/>
+      <xs:maxInclusive value="9007199254740992"/>)");
+  const auto document = ids(property("dataType=\"IFCINTEGER\"", interval));
+  for (const auto* inside : {"-9007199254740992", "-0", "+0009007199254740992"})
+    EXPECT_EQ(Validate(document, model({fire(inside, "IFCINTEGER")})).outcome, Outcome::Pass);
+  for (const auto* outside : {"-9007199254740993", "9007199254740993", "1234567890123456789012345"})
+    EXPECT_EQ(Validate(document, model({fire(outside, "IFCINTEGER")})).outcome, Outcome::Fail);
+  EXPECT_EQ(Validate(document, model({fire("1.0", "IFCINTEGER")})).outcome, Outcome::Unsupported);
+}
+
+TEST(BimIdsValidationTests, ComparesExactDecimalEdgesAndScientificNotation) {
+  auto test = [](const char* rule, std::string value) {
+    const auto doc = ids(property("dataType=\"IFCREAL\"", range("double", rule)));
+    return Validate(doc, model({fire(std::move(value), "IFCREAL")})).outcome;
+  };
+  constexpr auto low = R"(<xs:minInclusive value="-1e6"/>)";
+  EXPECT_EQ(test(low, "-1000001.000001"), Outcome::Pass);
+  EXPECT_EQ(test(low, "-1000001.00000100001"), Outcome::Fail);
+  constexpr auto high = R"(<xs:maxExclusive value="+1.0E-7"/>)";
+  EXPECT_EQ(test(high, "-9.000001e-7"), Outcome::Pass);
+  EXPECT_EQ(test(high, "-9.0e-7"), Outcome::Fail);
+  constexpr auto zero = R"(<xs:minExclusive value="0.0"/>)";
+  EXPECT_EQ(test(zero, "0.000001"), Outcome::Pass);
+  EXPECT_EQ(test(zero, "0.00000099999999999999"), Outcome::Fail);
+  EXPECT_EQ(test(zero, "nan"), Outcome::Unsupported);
+}
+
+TEST(BimIdsValidationTests, ValidatesBothEndsAndConjoinsEnumerations) {
+  const auto source = model({fire("2", "IFCINTEGER")});
+  const auto evaluate = [&](std::string_view facets) {
+    return Validate(ids(property("dataType=\"IFCINTEGER\"", range("integer", facets))), source);
+  };
+  for (const auto* bad : {
+      R"(<xs:minInclusive value="2"/><xs:minExclusive value="1"/>)",
+      R"(<xs:maxInclusive value="3"/><xs:maxInclusive value="4"/>)",
+      R"(<xs:minInclusive value="2"/><xs:maxExclusive value="2"/>)",
+      R"(<xs:minExclusive value="2"/><xs:maxInclusive value="2"/>)",
+      R"(<xs:maxInclusive value="2.1"/>)", R"(<xs:minExclusive value=""/>)"}) {
+    const auto result = evaluate(bad);
+    ASSERT_EQ(result.outcome, Outcome::InvalidIds) << bad;
+    ASSERT_FALSE(result.diagnostics.empty());
+    EXPECT_TRUE(result.diagnostics.front().message.contains("REQ-01/requirement-1"));
+  }
+  EXPECT_EQ(evaluate(R"(<xs:minExclusive value="2"/><xs:maxExclusive value="2"/>)").outcome, Outcome::Fail);
+  EXPECT_EQ(evaluate(R"(<xs:minInclusive value="2"/><xs:maxInclusive value="2"/>)").outcome, Outcome::Pass);
+  EXPECT_EQ(evaluate(R"(<xs:enumeration value="3"/><xs:maxInclusive value="3"/>)").outcome, Outcome::Fail);
+  EXPECT_EQ(evaluate(R"(<xs:enumeration value="2"/><xs:maxInclusive value="1"/>)").outcome, Outcome::Fail);
+  EXPECT_EQ(evaluate(R"(<xs:enumeration value="2"/><xs:minInclusive value="1"/>)").outcome, Outcome::Pass);
+  EXPECT_EQ(Validate(ids(property({}, range("string", R"(<xs:minInclusive value="2"/>)"))),
+                     source).outcome, Outcome::InvalidIds);
+  EXPECT_EQ(Validate(ids(property("dataType=\"IFCLENGTHMEASURE\"",
+      range("integer", R"(<xs:minInclusive value="2"/>)"))), source).outcome, Outcome::InvalidIds);
+}
+
+TEST(BimIdsValidationTests, MissingMeasureCannotPassByComparingUnscaledValue) {
+  const auto requirements = property("dataType=\"IFCLENGTHMEASURE\"",
+      range("double", R"(<xs:minInclusive value="2"/>)"));
+  auto source = model({fire("1500.0", "IFCLENGTHMEASURE")});
+  const auto unresolved = Validate(ids(requirements), source);
+  ASSERT_EQ(unresolved.outcome, Outcome::Unsupported);
+  const auto& row = unresolved.specifications.at(0).findings.at(0);
+  ASSERT_TRUE(row.numeric);
+  EXPECT_FALSE(row.numeric->measure.canonicalValue);
+  EXPECT_FALSE(row.numeric->measure.diagnostic.empty());
+  source.elements.front().properties.front().measure =
+      MeasureEvidence{"mm", "project", "m", .001, 1.5, {}};
+  const auto failure = Validate(ids(requirements), source);
+  ASSERT_EQ(failure.outcome, Outcome::Fail);
+  const auto& evidence = failure.specifications.at(0).findings.at(0).numeric;
+  ASSERT_TRUE(evidence);
+  EXPECT_EQ(evidence->rawValue, "1500.0");
+  EXPECT_EQ(evidence->measure.canonicalValue, 1.5);
+  ASSERT_TRUE(evidence->lower);
+  EXPECT_TRUE(evidence->lower->inclusive);
+}
+
+TEST(BimIdsValidationTests, ConvertsBeforeRoundingAtAnExactToleranceBoundary) {
+  const auto evaluate = [](const char* value, double factor, const char* rule) {
+    auto area = fire(value, "IFCAREAMEASURE");
+    area.measure = MeasureEvidence{"mm2", "explicit", "m2", factor, 2., {}};
+    return Validate(ids(property({}, range("double", rule))), model({area}));
+  };
+  constexpr auto inclusive = R"(<xs:minInclusive value="2"/>)";
+  constexpr auto exclusive = R"(<xs:minExclusive value="2"/>)";
+  auto area = evaluate("1999997", 1e-6, inclusive);
+  ASSERT_EQ(area.outcome, Outcome::Pass);
+  EXPECT_EQ(area.specifications.at(0).findings.at(0).numeric->measure.canonicalValue, 1.999997);
+  EXPECT_EQ(evaluate("2000002.99999999999", 1e-6, exclusive).outcome, Outcome::Fail);
+  EXPECT_EQ(evaluate("2.000003E+6", 1e-6, exclusive).outcome, Outcome::Pass);
+  EXPECT_EQ(evaluate("19.99997", .1, inclusive).outcome, Outcome::Pass);
+  EXPECT_EQ(evaluate("0.9999985", 2., inclusive).outcome, Outcome::Pass);
+}
+
 TEST(BimIdsValidationTests, TypedScalarComparisonsUseCanonicalLexicalSemantics) {
   constexpr std::string_view value42 = "<value><simpleValue>42</simpleValue></value>";
   EXPECT_EQ(Validate(ids(property("dataType=\"IFCREAL\"", value42)),

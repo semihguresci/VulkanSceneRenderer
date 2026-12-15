@@ -1,10 +1,11 @@
 #include "Container/utility/BimIdsIfcModel.h"
 
 #include "Container/utility/ModelImportCancellation.h"
-#include "IfcSemanticValues.h"
+#include "IfcMeasureUnits.h"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <istream>
 #include <map>
 #include <stdexcept>
@@ -14,6 +15,7 @@
 namespace container::util::ids {
 namespace {
 
+namespace measures = geometry::ifc::detail::measures;
 using geometry::ifc::detail::Entity;
 using geometry::ifc::detail::IdsEntityLayout;
 using geometry::ifc::detail::SemanticStep;
@@ -39,7 +41,14 @@ bool retainEntity(std::string_view schema, std::string_view entity) {
   return entityLayout(entity, *index) || entity.starts_with("IFCPROPERTY") ||
          entity.starts_with("IFCQUANTITY") || entity == "IFCELEMENTQUANTITY" ||
          entity == "IFCPHYSICALCOMPLEXQUANTITY" || entity == "IFCRELDEFINESBYTYPE" ||
-         entity == "IFCRELDEFINESBYPROPERTIES";
+         entity == "IFCRELDEFINESBYPROPERTIES" || measures::retainUnit(entity);
+}
+
+size_t textBytes(const ModelProperty& property) {
+  const auto& evidence = property.measure;
+  return property.propertySet.size() + property.name.size() + property.value.size() + property.dataType.size() +
+      (evidence ? evidence->rawUnit.size() + evidence->unitSource.size() + evidence->canonicalUnit.size() +
+                      evidence->diagnostic.size() : 0);
 }
 
 struct PredefinedType {
@@ -72,7 +81,7 @@ PredefinedType predefinedType(const Entity& entity, const IdsEntityLayout& layou
 }
 
 void scalarProperty(ModelProperty& property, const StepValue* nominal, const StepValue* unit) {
-  if (omitted(nominal)) {
+  if (measures::unsetOptional(nominal)) {
     property.presence = PropertyPresence::Empty;
     return;
   }
@@ -82,25 +91,27 @@ void scalarProperty(ModelProperty& property, const StepValue* nominal, const Ste
   property.dataType = nominal->text;
   const auto& value = nominal->list.front();
   const bool logical = property.dataType == "IFCBOOLEAN" || property.dataType == "IFCLOGICAL";
-  const bool numeric = property.dataType == "IFCINTEGER" || property.dataType == "IFCREAL" ||
-                       property.dataType == "IFCNUMBER" || property.dataType.ends_with("MEASURE");
+  const bool integer = property.dataType == "IFCINTEGER" || property.dataType == "IFCPOSITIVEINTEGER";
+  const bool numeric = integer || property.dataType == "IFCREAL" || property.dataType == "IFCNUMBER" ||
+                       property.dataType.ends_with("MEASURE");
   const bool textual = property.dataType == "IFCLABEL" || property.dataType == "IFCTEXT" ||
                        property.dataType == "IFCIDENTIFIER" || property.dataType == "IFCDATE" ||
                        property.dataType == "IFCDATETIME" || property.dataType == "IFCTIME" ||
                        property.dataType == "IFCDURATION";
-  if (value.kind == Kind::Omitted) {
-    property.presence = PropertyPresence::Empty;
-    return;
-  }
-  if (value.kind == Kind::String && !numeric && !logical) {
+  if (numeric && value.kind == Kind::Text && value.text.size() <= 128 &&
+      geometry::ifc::detail::semantic::validUtf8(value.text)) {
+    property.value = value.text;
+  } else if (value.kind == Kind::String && !numeric && !logical) {
     if (const auto text = stringValue(&value)) {
       property.value = *text;
       property.presence = text->empty() ? PropertyPresence::Empty : PropertyPresence::Value;
     }
-  } else if (value.kind == Kind::Number && !textual && !logical && value.text.size() <= 128 &&
-             (property.dataType != "IFCINTEGER" || value.text.find_first_of(".Ee") == std::string::npos) &&
-             (omitted(unit) || unit == nullptr)) {
+  } else if (value.kind == Kind::Number && !textual && !logical && value.text.size() <= 128) {
     property.value = value.text;
+    if (!measures::unsetOptional(unit) || !measures::scalar(&value, true) ||
+        (integer && value.text.find_first_of(".Ee") != std::string::npos) ||
+        (property.dataType == "IFCPOSITIVEINTEGER" && value.number <= 0))
+      return;
     property.presence = PropertyPresence::Value;
   } else if (value.kind == Kind::Enum && logical) {
     if (value.text == "T" || value.text == "F") {
@@ -136,6 +147,7 @@ public:
     std::vector<uint32_t> products;
     for (const auto& [id, entity] : source_.entities) {
       checkModelImportCancellation(stop_);
+      units_.observe(entity);
       if (entityLayout(entity.type, schema_))
         products.push_back(id);
       else if (entity.type == "IFCRELDEFINESBYTYPE" || entity.type == "IFCRELDEFINESBYPROPERTIES")
@@ -194,13 +206,108 @@ private:
     return true;
   }
 
+  void visitUnit() {
+    checkModelImportCancellation(stop_);
+    visitProperties(1);
+  }
+
+  void measure(ModelProperty& property, const measures::Dimension& dimension, const StepValue* value,
+               const StepValue* reference, bool quantity) {
+    auto unit = units_.resolve(source_, reference, dimension, [this] { visitUnit(); });
+    auto& evidence = property.measure.emplace();
+    evidence.rawUnit = std::move(unit.name);
+    evidence.unitSource = measures::unsetOptional(reference) ? "project" : "explicit";
+    evidence.canonicalUnit = dimension.canonicalUnit;
+    if (unit.diagnostic.empty())
+      evidence.factor = unit.factor;
+
+    if (value && value->text.size() <= 128 && (value->kind == Kind::Number ||
+        (value->kind == Kind::Text && geometry::ifc::detail::semantic::validUtf8(value->text))))
+      property.value = value->text;
+    const auto number = property.value.empty() ? std::nullopt : measures::scalar(value, !quantity);
+    if (!number || (property.dataType == "IFCPOSITIVELENGTHMEASURE" && *number <= 0.) ||
+        (property.dataType == "IFCNONNEGATIVELENGTHMEASURE" && *number < 0.)) {
+      evidence.diagnostic = "Invalid or missing " + property.dataType + " value";
+      return;
+    }
+
+    // A valid typed value remains usable for presence and datatype checks
+    // when the source provides insufficient evidence for a comparison.
+    property.presence = PropertyPresence::Value;
+    if (!unit.diagnostic.empty())
+      evidence.diagnostic = std::move(unit.diagnostic);
+    else if (const double canonical = *number * unit.factor;
+             !std::isfinite(canonical) || (canonical == 0 && *number != 0))
+      evidence.diagnostic = "Canonical IFC measure is out of range";
+    else
+      evidence.canonicalValue = canonical;
+  }
+
+  void typedProperty(ModelProperty& property, const StepValue* nominal, const StepValue* reference,
+                     bool enumeration = false) {
+    if (!nominal || (schema_ == 0 &&
+        (nominal->text == "IFCPOSITIVEINTEGER" || nominal->text == "IFCNONNEGATIVELENGTHMEASURE")))
+      return;
+    if (enumeration && !measures::unsetOptional(reference)) {
+      // Only a single selected value is scalar. Its optional unit belongs
+      // to the referenced enumeration, never the selected value itself.
+      visitUnit();
+      const auto* row = measures::lookup(source_, reference);
+      if (!row || row->type != "IFCPROPERTYENUMERATION" || row->args.list.size() != 3)
+        return;
+      const auto* choices = arg(*row, 1);
+      if (!choices || choices->kind != Kind::List || !choices->text.empty() || choices->list.empty())
+        return;
+      const bool integer = nominal->text == "IFCINTEGER" || nominal->text == "IFCPOSITIVEINTEGER";
+      const bool numeric = integer || nominal->text == "IFCREAL" || measures::geometricDimension(nominal->text);
+      if (numeric && (nominal->kind != Kind::List || nominal->list.size() != 1)) return;
+      bool listed = false;
+      for (const auto& choice : choices->list) {
+        visitUnit();
+        if (choice.kind != Kind::List || choice.list.size() != 1 || choice.text != nominal->text)
+          return;
+        if (numeric) {
+          const auto& candidate = choice.list.front();
+          const auto number = measures::scalar(&candidate, true);
+          if (!number || (integer && candidate.text.find_first_of(".Ee") != std::string::npos))
+            return;
+          const auto& selected = nominal->list.front();
+          // Avoid aliasing two different large integer identifiers in binary64.
+          if (integer) {
+            const auto digits = [](std::string_view token) {
+              const bool negative = token.starts_with('-');
+              if (negative || token.starts_with('+')) token.remove_prefix(1);
+              while (token.starts_with('0')) token.remove_prefix(1);
+              return std::pair{negative && !token.empty(), token};
+            };
+            listed |= digits(candidate.text) == digits(selected.text);
+          } else {
+            listed |= *number == selected.number;
+          }
+        }
+      }
+      if (numeric && !listed) return;
+      reference = arg(*row, 2);
+    }
+    const auto* dimension = nominal->kind == Kind::List
+        ? measures::geometricDimension(nominal->text) : nullptr;
+    if (!dimension) {
+      scalarProperty(property, nominal, reference);
+      return;
+    }
+    property.dataType = nominal->text;
+    measure(property, *dimension, nominal->list.size() == 1 ? &nominal->list.front() : nullptr, reference, false);
+  }
+
   const PropertySet& propertySet(uint32_t id) {
     auto [it, inserted] = propertySets_.try_emplace(id);
     auto& set = it->second;
     if (!inserted)
       return set;
     const auto* definition = entity(id);
-    if (!definition || (definition->type != "IFCPROPERTYSET" && definition->type != "IFCELEMENTQUANTITY")) {
+    const bool quantities = definition && definition->type == "IFCELEMENTQUANTITY";
+    if (!definition || (!quantities && definition->type != "IFCPROPERTYSET") ||
+        definition->args.list.size() != (quantities ? 6u : 5u)) {
       set.complete = false;
       return set;
     }
@@ -210,7 +317,7 @@ private:
       return set;
     }
     std::vector<uint32_t> refs;
-    appendRefs(arg(*definition, definition->type == "IFCPROPERTYSET" ? 4 : 5), refs, set.complete);
+    appendRefs(arg(*definition, quantities ? 5 : 4), refs, set.complete);
     for (auto ref : refs) {
       checkModelImportCancellation(stop_);
       const auto* leaf = entity(ref);
@@ -220,22 +327,27 @@ private:
         continue;
       }
       ModelProperty property{.propertySet = *name, .name = *leafName, .presence = PropertyPresence::Unsupported};
-      if (leaf->type == "IFCPROPERTYSINGLEVALUE") {
-        scalarProperty(property, arg(*leaf, 2), arg(*leaf, 3));
-      } else if (leaf->type == "IFCPROPERTYENUMERATEDVALUE") {
+      const auto arity = leaf->args.list.size();
+      if (!quantities && leaf->type == "IFCPROPERTYSINGLEVALUE" && arity == 4) {
+        typedProperty(property, arg(*leaf, 2), arg(*leaf, 3));
+      } else if (!quantities && leaf->type == "IFCPROPERTYENUMERATEDVALUE" && arity == 4) {
         const auto* values = arg(*leaf, 2);
-        if (omitted(values) || (values && values->kind == Kind::List && values->list.empty()))
+        if (measures::unsetOptional(values))
           property.presence = PropertyPresence::Empty;
-        else if (values && values->kind == Kind::List && values->list.size() == 1)
-          scalarProperty(property, &values->list.front(), nullptr);
-      } else if (const auto type = quantityDataType(leaf->type); !type.empty()) {
+        else if (values && values->kind == Kind::List && values->text.empty() && values->list.size() == 1)
+          typedProperty(property, &values->list.front(), arg(*leaf, 3), true);
+      } else if (const auto type = quantityDataType(leaf->type);
+                 quantities && !type.empty() && arity == (schema_ == 0 ? 4u : 5u)) {
         property.dataType = type;
-        if (const auto* value = arg(*leaf, 3); value && value->kind == Kind::Number && value->text.size() <= 128) {
+        const auto* value = arg(*leaf, 3);
+        if (const auto* dimension = measures::geometricDimension(type)) {
+          measure(property, *dimension, value, arg(*leaf, 2), true);
+        } else if (value && value->kind == Kind::Number && value->text.size() <= 128) {
           property.value = value->text;
           property.presence = PropertyPresence::Value;
         }
       }
-      consumeText(property.propertySet.size() + property.name.size() + property.value.size() + property.dataType.size());
+      consumeText(textBytes(property));
       set.properties.push_back(std::move(property));
     }
     return set;
@@ -255,7 +367,7 @@ private:
         auto [it, inserted] = result.emplace(key, &property);
         if (!inserted && it->second &&
             (it->second->value != property.value || it->second->dataType != property.dataType ||
-             it->second->presence != property.presence))
+             it->second->presence != property.presence || it->second->measure != property.measure))
           it->second = nullptr;
       }
     }
@@ -317,7 +429,7 @@ private:
     for (const auto& [key, property] : properties) {
       checkModelImportCancellation(stop_);
       if (property) {
-        consumeText(property->propertySet.size() + property->name.size() + property->value.size() + property->dataType.size());
+        consumeText(textBytes(*property));
         result.properties.push_back(*property);
       } else {
         consumeText(key.first.size() + key.second.size());
@@ -338,6 +450,7 @@ private:
   const SemanticStep& source_;
   size_t schema_{};
   std::stop_token stop_;
+  measures::ProjectUnits units_;
   std::unordered_map<uint32_t, Relations> relations_;
   std::unordered_map<uint32_t, PropertySet> propertySets_;
   size_t propertyCount_{};
@@ -357,15 +470,22 @@ ModelSource LoadIfcModel(const std::filesystem::path& path,
   const auto fingerprint = FingerprintFileWhileReading(path, [&](std::istream& input) {
     input.exceptions(std::ios::badbit);
     std::array<char, 64 * 1024> buffer;
+    size_t bytesRead{};
     do {
       checkModelImportCancellation(stop);
       input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
       const auto count = static_cast<size_t>(input.gcount());
-      if (count > kMaxIfcBytes - step.size())
+      if (count > kMaxIfcBytes - bytesRead)
         throw std::runtime_error("The IFC source exceeds the 128 MiB IDS input limit");
-      if (expected && step.size() + count > expected->byteSize)
+      bytesRead += count;
+      if (expected && bytesRead > expected->byteSize)
         throw std::runtime_error("The IFC source changed since it was loaded");
-      step.append(buffer.data(), count);
+      // ISO 10303-21 §5.2 ignores control codes, including SYN in published
+      // IDS tolerance fixtures. Filter only the parser's copy of the input.
+      const auto end = std::remove_if(buffer.begin(), buffer.begin() + count, [](unsigned char c) {
+        return c == 0x7f || (c < 0x20 && (c < '\t' || c > '\r'));
+      });
+      step.append(buffer.begin(), end);
     } while (input);
   }, stop);
   if (expected && fingerprint != *expected)

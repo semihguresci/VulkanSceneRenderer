@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ids xmlns="http://standards.buildingsmart.org/IDS" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <info><title>Check two-metre walls and their measured quantities</title></info>
+  <specifications>
+    <specification name="Check two-metre walls and their measured quantities" identifier="wall-measures" ifcVersion="IFC4">
+      <applicability minOccurs="1" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCWALL</simpleValue></name></entity>
+        <property dataType="IFCLENGTHMEASURE">
+          <propertySet><simpleValue>WallReview</simpleValue></propertySet>
+          <baseName><simpleValue>ClearHeight</simpleValue></baseName>
+          <value>
+            <xs:restriction base="xs:double">
+              <xs:minInclusive value="2.0"/>
+              <xs:maxExclusive value="2.5"/>
+            </xs:restriction>
+          </value>
+        </property>
+      </applicability>
+      <requirements>
+        <property dataType="IFCLENGTHMEASURE">
+          <propertySet><simpleValue>WallReview</simpleValue></propertySet>
+          <baseName><simpleValue>ClearHeight</simpleValue></baseName>
+          <value>
+            <xs:restriction base="xs:double">
+              <xs:minInclusive value="2.0"/>
+              <xs:maxExclusive value="2.5"/>
+            </xs:restriction>
+          </value>
+        </property>
+        <property dataType="IFCLENGTHMEASURE">
+          <propertySet><simpleValue>WallReview</simpleValue></propertySet>
+          <baseName><simpleValue>DesignHeight</simpleValue></baseName>
+          <value><simpleValue>2.0</simpleValue></value>
+        </property>
+        <property dataType="IFCLENGTHMEASURE">
+          <propertySet><simpleValue>WallReview</simpleValue></propertySet>
+          <baseName><simpleValue>ExplicitHeight</simpleValue></baseName>
+          <value><simpleValue>2.0</simpleValue></value>
+        </property>
+        <property dataType="IFCLENGTHMEASURE">
+          <propertySet><simpleValue>Qto_WallBaseQuantities</simpleValue></propertySet>
+          <baseName><simpleValue>Length</simpleValue></baseName>
+          <value>
+            <xs:restriction base="xs:double">
+              <xs:minExclusive value="1.5"/>
+              <xs:maxInclusive value="2.0"/>
+            </xs:restriction>
+          </value>
+        </property>
+        <property dataType="IFCAREAMEASURE">
+          <propertySet><simpleValue>Qto_WallBaseQuantities</simpleValue></propertySet>
+          <baseName><simpleValue>NetSideArea</simpleValue></baseName>
+          <value>
+            <xs:restriction base="xs:double">
+              <xs:minExclusive value="3.5"/>
+              <xs:maxInclusive value="4.0"/>
+            </xs:restriction>
+          </value>
+        </property>
+        <property dataType="IFCVOLUMEMEASURE">
+          <propertySet><simpleValue>Qto_WallBaseQuantities</simpleValue></propertySet>
+          <baseName><simpleValue>GrossVolume</simpleValue></baseName>
+          <value>
+            <xs:restriction base="xs:double">
+              <xs:minInclusive value="1.0"/>
+              <xs:maxExclusive value="1.5"/>
+            </xs:restriction>
+          </value>
+        </property>
+        <property dataType="IFCINTEGER">
+          <propertySet><simpleValue>WallReview</simpleValue></propertySet>
+          <baseName><simpleValue>Layers</simpleValue></baseName>
+          <value>
+            <xs:restriction base="xs:integer">
+              <xs:minExclusive value="1"/>
+              <xs:maxExclusive value="3"/>
+            </xs:restriction>
+          </value>
+        </property>
+      </requirements>
+    </specification>
+  </specifications>
+</ids>

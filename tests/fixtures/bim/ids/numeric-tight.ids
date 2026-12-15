@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ids xmlns="http://standards.buildingsmart.org/IDS" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <info><title>Require a clear height over two metres</title></info>
+  <specifications>
+    <specification name="Require a clear height over two metres" identifier="clear-height" ifcVersion="IFC4">
+      <applicability minOccurs="1" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCWALL</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <property dataType="IFCLENGTHMEASURE">
+          <propertySet><simpleValue>WallReview</simpleValue></propertySet>
+          <baseName><simpleValue>ClearHeight</simpleValue></baseName>
+          <value>
+            <xs:restriction base="xs:double">
+              <xs:minExclusive value="2.0"/>
+              <xs:maxInclusive value="2.5"/>
+            </xs:restriction>
+          </value>
+        </property>
+      </requirements>
+    </specification>
+  </specifications>
+</ids>
