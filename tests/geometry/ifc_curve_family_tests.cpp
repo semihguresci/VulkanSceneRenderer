@@ -735,7 +735,8 @@ TEST(IfcCurveFamilies, PeriodicPcurvesDoNotAliasAwayMultipleTurns) {
 }
 
 TEST(IfcCurveFamilies, NestedParentsHaveBoundedStorageAndDepth) {
-  for (unsigned count : {60u, 70u}) {
+  // The polyline itself accounts for the last level of the 64-node path.
+  for (unsigned count : {60u, 63u, 64u, 70u}) {
     std::string definitions =
         "#2=IFCCARTESIANPOINT((0.,0.)); #3=IFCCARTESIANPOINT((1.,0.)); "
         "#4=IFCPOLYLINE((#2,#3));";
@@ -750,7 +751,7 @@ TEST(IfcCurveFamilies, NestedParentsHaveBoundedStorageAndDepth) {
     }
     const auto model = container::geometry::ifc::LoadFromStep(
         fixture(definitions, "#" + std::to_string(parent)));
-    if (count == 60) {
+    if (count <= 63) {
       complete(model);
       EXPECT_EQ(vertices(model).size(), 2u);
     } else {
@@ -760,6 +761,68 @@ TEST(IfcCurveFamilies, NestedParentsHaveBoundedStorageAndDepth) {
                 std::string::npos);
     }
   }
+}
+
+TEST(IfcCurveFamilies, DeepCompositeSegmentAndOffsetParentsReportDepth) {
+  for (const std::string kind : {"composite", "segment", "offset"}) {
+    SCOPED_TRACE(kind);
+    std::string definitions =
+        placement2D + "#4=IFCCARTESIANPOINT((1.,0.)); #5=IFCPOLYLINE((#2,#4));";
+    std::string parent = "#5";
+    for (unsigned i = 0; i < 70; ++i) {
+      const auto child = "#" + std::to_string(100 + i);
+      if (kind == "composite") {
+        const auto piece = "#" + std::to_string(400 + i);
+        definitions += child + "=IFCCOMPOSITECURVE((" + piece + "),.F.);" +
+                       piece + "=IFCCOMPOSITECURVESEGMENT(.DISCONTINUOUS.,.T.," +
+                       parent + ");";
+      } else if (kind == "segment") {
+        definitions += child + "=IFCCURVESEGMENT(.DISCONTINUOUS.,#3,"
+                               "IFCLENGTHMEASURE(0.),IFCLENGTHMEASURE(1.)," +
+                       parent + ");";
+      } else {
+        definitions += child + "=IFCOFFSETCURVE2D(" + parent + ",1.,.F.);";
+      }
+      parent = child;
+    }
+    const auto model =
+        container::geometry::ifc::LoadFromStep(fixture(definitions, parent));
+    EXPECT_TRUE(model.vertices.empty());
+    ASSERT_EQ(model.importReport.diagnostics.size(), 1u);
+    EXPECT_NE(model.importReport.diagnostics.front().reason.find("depth"),
+              std::string::npos);
+  }
+}
+
+TEST(IfcCurveFamilies, NestedTrimsRespectReversedAndShiftedParentDomains) {
+  const auto model = container::geometry::ifc::LoadFromStep(fixture(
+      "#2=IFCCARTESIANPOINT((0.,0.)); #3=IFCCARTESIANPOINT((8.,0.));"
+      "#4=IFCPOLYLINE((#2,#3));"
+      "#5=IFCTRIMMEDCURVE(#4,(IFCPARAMETERVALUE(0.875)),"
+      "(IFCPARAMETERVALUE(0.125)),.F.,.PARAMETER.);"
+      "#10=IFCTRIMMEDCURVE(#5,(IFCPARAMETERVALUE(0.25)),"
+      "(IFCPARAMETERVALUE(0.625)),.T.,.PARAMETER.);"));
+  complete(model);
+  const auto p = vertices(model);
+  ASSERT_EQ(p.size(), 2u);
+  EXPECT_EQ(p.front(), glm::dvec3(5, 0, 0));
+  EXPECT_EQ(p.back(), glm::dvec3(2, 0, 0));
+}
+
+TEST(IfcCurveFamilies, NestedTrimCycleReportsItsSourceAndKeepsSibling) {
+  const auto model = container::geometry::ifc::LoadFromStep(fixture(
+      "#2=IFCCARTESIANPOINT((0.,0.)); #3=IFCCARTESIANPOINT((1.,0.));"
+      "#4=IFCPOLYLINE((#2,#3));"
+      "#10=IFCTRIMMEDCURVE(#11,(IFCPARAMETERVALUE(0.)),"
+      "(IFCPARAMETERVALUE(1.)),.T.,.PARAMETER.);"
+      "#11=IFCTRIMMEDCURVE(#10,(IFCPARAMETERVALUE(0.)),"
+      "(IFCPARAMETERVALUE(1.)),.T.,.PARAMETER.);",
+      "#10,#4"));
+  EXPECT_EQ(vertices(model).size(), 2u);
+  ASSERT_EQ(model.importReport.diagnostics.size(), 1u);
+  const auto &reason = model.importReport.diagnostics.front().reason;
+  EXPECT_NE(reason.find("IFCTRIMMEDCURVE #11"), std::string::npos);
+  EXPECT_NE(reason.find("Cyclic curve reference #10"), std::string::npos);
 }
 
 TEST(IfcCurveFamilies, VerticalPolynomialPreservesAuthoredInitialGrade) {

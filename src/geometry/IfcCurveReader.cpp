@@ -589,8 +589,6 @@ public:
         differentFrameGuides_(differentFrameGuides) {}
   ParametricCurve read(uint32_t id, double spiralLength = 0,
                        CurveWitness witness = {});
-  ParametricCurve readImpl(uint32_t id, double spiralLength,
-                           CurveWitness witness);
   std::vector<std::array<glm::dvec3, 3>> sectionedMesh(uint32_t id);
   Surface surface(uint32_t id);
   std::vector<Surface> surfaceCharts(uint32_t id);
@@ -635,7 +633,11 @@ private:
                           std::vector<IfcCenterLineSegment> *centerLine = nullptr,
                           IndexedSectionTags *sectionTags = nullptr);
   ParametricCurve spline(const Entity &);
-  ParametricCurve trimmed(const Entity &);
+  ParametricCurve readImpl(uint32_t id, double spiralLength,
+                           CurveWitness witness);
+  const Entity &enterCurve(uint32_t id);
+  void leaveCurve();
+  ParametricCurve applyTrim(const Entity &, ParametricCurve basis);
   ParametricCurve segment(const Entity &, bool polynomialProfile = false);
   ParametricCurve composite(const Entity &,
                             std::optional<uint32_t> uvBasis = {},
@@ -675,6 +677,7 @@ private:
   std::stop_token stop_;
   std::span<const uint32_t> guides_, differentFrameGuides_;
   std::unordered_set<uint32_t> visiting_;
+  std::vector<const Entity *> curvePath_;
   size_t nodes_{0};
   size_t sourcePoints_{0};
   bool meshing_{false};
@@ -1123,19 +1126,12 @@ ParametricCurve Reader::polyline(
   return r;
 }
 
-ParametricCurve Reader::trimmed(const Entity &e) {
+ParametricCurve Reader::applyTrim(const Entity &e, ParametricCurve basis) {
   const bool sense = boolean(arg(e, 3));
   const auto preference = enumeration(arg(e, 4));
   if (preference != "PARAMETER" && preference != "CARTESIAN" &&
       preference != "UNSPECIFIED")
     throw std::runtime_error("Invalid trimming preference");
-  double spiralLength = 0;
-  // Trims provide the finite extent required by sine/cosine spiral definitions.
-  for (size_t i : {size_t(1), size_t(2)})
-    for (const auto &v : list(arg(e, i), 2))
-      if (v.text == "IFCPARAMETERVALUE" && v.list.size() == 1)
-        spiralLength += i == 1 ? -number(&v.list[0]) : number(&v.list[0]);
-  auto basis = read(reference(arg(e, 0)), std::abs(spiralLength));
   const auto trim = [&](const StepValue *values) {
     std::optional<double> parameter, cartesian;
     std::optional<glm::dvec3> cartesianPoint;
@@ -1223,7 +1219,7 @@ ParametricCurve Reader::centerLineCurve(
     const auto &basis = referenced(e, 0);
     if (basis.type != "IFCLINE" && basis.type != "IFCCIRCLE")
       throw std::runtime_error("Centerline trim must use a line or a circle");
-    auto curve = trimmed(e);
+    auto curve = applyTrim(e, read(basis.id));
     if (curve.dimension != 2 || !curve.domain)
       throw std::runtime_error("Centerline curve must be bounded and two dimensional");
     const auto [first, last] = *curve.domain;
@@ -4774,30 +4770,63 @@ ParametricCurve Reader::alignment(const Entity &e) {
 
 ParametricCurve Reader::read(uint32_t id, double spiralLength,
                              CurveWitness witness) {
-  return sharedCurve(readImpl(id, spiralLength, witness));
+  // Format the path only once. Rethrowing from a handler at every level can
+  // exhaust the Windows stack before a depth error reaches the importer.
+  if (!curvePath_.empty())
+    return readImpl(id, spiralLength, witness);
+  try {
+    return readImpl(id, spiralLength, witness);
+  } catch (const std::runtime_error &error) {
+    std::string context;
+    for (const auto *e : curvePath_)
+      context += e->type + " #" + std::to_string(e->id) + ": ";
+    while (!curvePath_.empty())
+      leaveCurve();
+    throw std::runtime_error(context + error.what());
+  }
+}
+
+const Entity &Reader::enterCurve(uint32_t id) {
+  container::util::checkModelImportCancellation(stop_);
+  if (++nodes_ > 4096 || visiting_.size() >= 64)
+    throw std::runtime_error(
+        "Excessive curve reference depth or component count");
+  const auto &e = get(id);
+  if (!visiting_.insert(id).second)
+    throw std::runtime_error("Cyclic curve reference #" + std::to_string(id));
+  curvePath_.push_back(&e);
+  return e;
+}
+
+void Reader::leaveCurve() {
+  visiting_.erase(curvePath_.back()->id);
+  curvePath_.pop_back();
 }
 
 ParametricCurve Reader::readImpl(uint32_t id, double spiralLength,
                                  CurveWitness witness) {
-  if (++nodes_ > 4096 || visiting_.size() >= 64)
-    throw std::runtime_error(
-        "Excessive curve reference depth or component count");
-  if (!visiting_.insert(id).second)
-    throw std::runtime_error("Cyclic curve reference #" + std::to_string(id));
-  struct Visit {
-    std::unordered_set<uint32_t> &set;
-    uint32_t id;
-    ~Visit() { set.erase(id); }
-  } visit{visiting_, id};
-  const auto &e = get(id);
-  try {
+  // Walk trim parents iteratively and apply their parameter intervals from
+  // the inside out. Every parent still counts toward the graph limits.
+  const size_t start = curvePath_.size();
+  const Entity *base = &enterCurve(id);
+  while (base->type == "IFCTRIMMEDCURVE") {
+    const auto &trim = *base;
+    base = &enterCurve(reference(arg(trim, 0)));
+    witness = {};
+    // The innermost trim supplies the finite extent of a sine/cosine spiral.
+    spiralLength = 0;
+    for (size_t i : {size_t(1), size_t(2)})
+      for (const auto &v : list(arg(trim, i), 2))
+        if (v.text == "IFCPARAMETERVALUE" && v.list.size() == 1)
+          spiralLength += i == 1 ? -number(&v.list[0]) : number(&v.list[0]);
+    spiralLength = std::abs(spiralLength);
+  }
+  const auto evaluate = [&](const Entity &e) -> ParametricCurve {
     if (e.type == "IFCPOLYLINE" || e.type == "IFCINDEXEDPOLYCURVE")
       return polyline(e);
     if (e.type == "IFCBSPLINECURVEWITHKNOTS" ||
         e.type == "IFCRATIONALBSPLINECURVEWITHKNOTS")
       return spline(e);
-    if (e.type == "IFCTRIMMEDCURVE")
-      return trimmed(e);
     if (e.type == "IFCCURVESEGMENT")
       return segment(e);
     if (e.type == "IFCCOMPOSITECURVE" ||
@@ -5024,10 +5053,14 @@ ParametricCurve Reader::readImpl(uint32_t id, double spiralLength,
       return read(pc.id, 0, {&c, witness.endpoints});
     }
     throw std::runtime_error("Unsupported curve family " + e.type);
-  } catch (const std::runtime_error &error) {
-    throw std::runtime_error(e.type + " #" + std::to_string(id) + ": " +
-                             error.what());
+  };
+  auto curve = sharedCurve(evaluate(*base));
+  leaveCurve();
+  while (curvePath_.size() > start) {
+    curve = applyTrim(*curvePath_.back(), std::move(curve));
+    leaveCurve();
   }
+  return curve;
 }
 
 } // namespace
