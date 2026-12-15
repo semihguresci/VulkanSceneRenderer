@@ -4,7 +4,16 @@ The streamed Belval capture uses the 2024 ACT bare-earth elevations and 2025
 ACT orthophoto colors. Its district bounds are E 63,381–64,881 m and N
 62,567–64,067 m in EPSG:2169. The 2024 terrain heights use EPSG:9895. The
 checks below keep the project's placement fixed and use data from two separate
-acquisition years.
+acquisition years. These measurements use the original 1.5 m ground grid.
+For a direct visual comparison with the newer 0.5 m layer, see the
+[dense Belval flight](gaussian-tile-manifest.md#reproduce-the-belval-flight).
+
+![Belval terrain splats and independently loaded IFC shells in the district replay](images/gaussian/district-visible.png)
+
+The overview shows where the IFC shells cover the ground. For the image
+comparison below, hide those shells and use the nearly vertical camera.
+Otherwise a roof could be scored against the color of the ground beneath it.
+See the [matched visibility test](scan-to-bim-replay.md#move-and-inspect-the-workspace).
 
 | Data | Role | SHA-256 |
 | --- | --- | --- |

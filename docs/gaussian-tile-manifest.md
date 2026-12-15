@@ -56,32 +56,92 @@ parent visible for the affected region. Once the source files have been
 restored, **Retry failed tiles** rechecks their fingerprints.
 
 Tile requests are prioritized by visible screen-space error and respect
-separate resident, pending, and in-flight retirement accounting. The renderer
-allows 48 MiB per streamed layer and 96 MiB across streamed layers. These
-reservations include a Vulkan allocation allowance for each pending tile.
+separate resident, pending and in-flight retirement accounting. The renderer
+queries the largest device-local heap before admitting new tiles. When
+available, `VK_EXT_memory_budget` supplies the current budget and usage.
+Otherwise the Vulkan Memory Allocator provides an estimate. All layers share
+the available space and respect a user-selected scene asset cap. Pending
+requests reserve space for their payload and Vulkan allocation overhead.
 At most two tiles decode concurrently and at most one uploads per frame.
-Coarse coverage stays in the draw list until the visible children can replace
-it together. Evicted allocations continue counting toward the limit until
-the frame fences retire. These limits cover tiled Gaussian assets alongside
-the renderer's other allocation budgets.
+The screen-space error target is two pixels. Coarse coverage stays in the
+draw list until the visible children can replace it together. Evicted
+allocations continue counting until the frame fences retire. In telemetry,
+`drawTileSplats` counts the points in tiles submitted for drawing and
+`residentSplats` includes cached tiles. A point can still be occluded or
+culled before it contributes color to the viewport.
 
-Frames containing Gaussian draws also limit growth of the shared OIT node
-pool to 384 MiB across swapchain images, or the renderer's ordinary viewport
-baseline if it is larger. The renderer reports dropped transparent fragments
-if that capacity is exhausted. Before projection, the splat shader rejects
-ellipsoids whose entire three-sigma support is outside a lateral clip plane.
+If the shared transparency pool overflows, the renderer samples the heap
+backing its existing node buffers. It accounts for the extra nodes across
+all swapchain images and the device's storage buffer range. If the pool
+cannot grow, the renderer reports dropped transparent fragments.
+
+The shader reserves nodes with a single atomic addition when the maximum
+number of fragments per counter fits in 32 bits. For dense views, each
+splat gets a smaller screen region where that bound still holds. Fragments
+outside it use the slower saturating counter. Both paths use the same
+depth ordering, color and opacity.
 
 ## Reproduce the Belval flight
 
 The fixture uses the 1.5 km Belval district crop of ACT's 2024 LiDAR and
-2025 orthophoto. It has 85 SPZ tiles at four sampling levels and a separate
+2025 orthophoto. It has 163 SPZ tiles at four sampling levels and a separate
 full-resolution SPZ reference using the same leaf sample values. The district
 IFC workspace gives the views real authored context. The Gaussians represent
 the measured ground surface and its aerial color. The independent IFC geometry
 represents buildings. [Belval site sources](belval-site-section.md)
 
+| Grid spacing | Nonempty tiles | Gaussian count |
+| --- | ---: | ---: |
+| 6 m | 1 | 60,710 |
+| 3 m | 4 | 242,739 |
+| 1.5 m | 16 | 970,755 |
+| 0.5 m | 142 | 8,736,795 |
+
+The finest level has nine times as many samples as the historical flight.
+Each uses a distinct orthophoto pixel. The baker uses the
+[0.5 m campus survey](../examples/belval/belval-dtm2024.tif) in the central
+500 m and the district's 1.5 m survey elsewhere. There are 1,859,199 measured
+heights and 6,877,596 bilinearly interpolated heights. Survey gaps stay
+empty. The full-resolution GPU payload is 524,207,700 bytes. Parent levels
+provide replacements and are excluded from that count.
+
+| Original 1.5 m ground layer · 970,755 splats | Dense 0.5 m ground layer · 8,736,795 splats |
+| --- | --- |
+| ![Original parking rows with blurred vehicle outlines](images/gaussian/belval-original.png) | ![Denser parking lot showing individual cars, markings and the crossing](images/gaussian/belval-dense.png) |
+
+Both stills use the same camera at stop 8 and the full static SPZ for each
+resolution. Compare the cars and lane markings in the foreground. The white
+buildings are the same IFC shells in both images. For textured buildings
+at eye level, [walk through the campus](belval-district-map.md#walk-through-the-campus).
+
+![A flight from the district overview toward white IFC blocks on the surveyed terrain and back](images/gaussian/belval-flight.gif)
+
+These 17 camera stops from the dense Deferred raster replay play at 4 fps
+for inspection. Follow the road junctions as the camera descends. Parent
+tiles stay visible until the finer tiles can replace them.
+
+On an RTX 2080 SUPER at 640 × 360, the first terrain appeared in 53.2 ms.
+The flight peaked at 6,760,999 resident splats and 3,259,316 submitted for
+drawing. At stop 8 the renderer submitted 3,111,795 splats. The resulting
+image matched the full 8,736,795-splat reference pixel for pixel.
+Forward raster also matched its own reference at stop 8, with a peak of
+3,486,795 submitted splats during its flight. Its 95th-percentile GPU
+times were 19.3 ms streamed and 29.7 ms static.
+
+| Deferred GPU graphics time, 95th percentile | Before the shader change | With bounded reservations |
+| --- | ---: | ---: |
+| Streamed, dense | 725.4 ms | 18.7 ms |
+| Static, dense | 461.4 ms | 24.4 ms |
+
+Both runs used the same route and dense input. All 17 static images were
+identical across the two runs. No sampled pose reported an OIT overflow.
+These timings include the frames recorded by the validation replay. Use
+`gaussian-tile-flight.json` for the timings, per-pose tile counts and
+streamed image differences on another GPU.
+
 Use the [fixture baker](../tests/validation/bake_belval_gaussian_tiles.py)
-with NumPy, Pillow and Rasterio. Pass the district source folder containing
+with NumPy, Pillow and Rasterio. Append `--legacy` to the bake command to
+reproduce the previous 85-tile hierarchy. Pass the district source folder containing
 `belval-district-dtm2024.tif` and `belval-district-ortho2025.png`.
 
 ```powershell

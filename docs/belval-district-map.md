@@ -4,8 +4,7 @@ The prepared Belval district dataset covers the university campus, the former
 steelworks and surrounding neighbourhoods in Esch-sur-Alzette and Sanem.
 It is available locally under `F:/data/site-datasets/belval-district` on the
 demo system. The repository bundles the smaller [entrance section](belval-site-section.md)
-for offline testing. The district assets and screenshots are in the separate
-data directory.
+for offline testing. The full district assets live outside the repository.
 
 | Path-traced district workspace | ACT aerial photomesh |
 | --- | --- |
@@ -79,6 +78,64 @@ coordinate, the mesh gives 308.488 m and the DTM gives 308.550 m.
 
 The corresponding captures are `screenshots/04-belval-aerial-photomesh.png`
 and `screenshots/05-belval-aerial-photomesh-detail.png`.
+
+## Walk through the campus
+
+Open `street-level/belval-campus-street.glb` with **File → Open file…**.
+Choose **Forward raster**, **Lit** and a model scale of 1. The textures
+already contain sunlight and shadows, so the GLB uses `KHR_materials_unlit`.
+
+![Campus overview looking toward the red buildings and the former steelworks](images/belval/overview.png)
+
+Find the red tower at the right and the blast furnace at the left. The
+three cameras below stand 1.65 m above the reconstructed pavement at each
+location. Their positions use the same local east, up and south axes as
+the aerial map. Open an image to inspect a full-size viewport.
+
+| [Tower approach](images/belval/tower.png) | [Furnace and red façade](images/belval/furnace.png) | [Industrial hall](images/belval/hall.png) |
+| --- | --- | --- |
+| ![Red tower between two campus buildings](images/belval/tower.png) | ![Steelwork above the street next to a red striped building](images/belval/furnace.png) | ![Painted lettering across the industrial hall](images/belval/hall.png) |
+| X −86, Y 10.1483, Z −50 m | X −25, Y 10.1140, Z 116 m | X 111, Y 10.0488, Z 38 m |
+
+These are views through the [ACT summer 2020 aerial reconstruction](https://data.public.lu/en/datasets/maquette-3d-du-grand-duche-de-luxembourg/).
+The camera is at street height, while the photographs came from above.
+Overhangs, trees, ground-floor windows and street furniture sometimes merge
+into the pavement or adjacent walls. Use the images to review the skyline
+and façade colors. Use survey controls or IFC geometry for measurements.
+
+### Recreate these views
+
+The [converter](../tools/prepare_belval_streets.py) reads the four ACT tile
+groups around the campus. It keeps all 370 leaf tiles, 374 mesh primitives,
+6,185,005 triangles and 370 distinct JPEG atlases. It verifies the local
+frame and writes source fingerprints and output statistics to
+`street-mesh.json`. The conversion requires Python 3.11+, NumPy, Pillow,
+pyproj and curl. Allow about 650 MB for the cache and output. Running it
+again reuses cached tiles. Skip conversion if you have the prepared GLB.
+
+```powershell
+$data = 'F:/data/site-datasets/belval-district/street-level'
+python tools/prepare_belval_streets.py build/belval-act-cache $data
+$cameras = (Resolve-Path docs/images/belval/campus-cameras.json).Path
+$output = (New-Item -ItemType Directory -Force build/belval-street-views).FullName
+.\out\build\windows-release\VulkanSceneRenderer.exe `
+  --model "$data/belval-campus-street.glb" --import-scale 1 `
+  --render-technique forward-raster --display-mode lit --msaa 4 `
+  --hidden --no-ui --screenshot-viewport --validation --no-ray-query `
+  --no-ddgi --no-taa --no-bloom --sky gradient --background-color .46 .54 .64 `
+  --sky-horizon .65 .75 .85 --exposure 1.14 --tone-map neutral `
+  --environment-intensity .76 --directional-intensity 1.4 --width 1280 --height 800 `
+  --camera-fov 48 --camera-position 0 800 25 --camera-target 0 0 24 `
+  --capture-sequence $cameras --screenshot "$output/campus.png"
+```
+
+The [camera sequence](images/belval/campus-cameras.json) clears the initial
+selection in frame 1. Frames 2–5 produce the overview, tower, furnace and
+hall in order. With the full 310,666,060-byte GLB, the RTX 2080 SUPER run
+reported 1,622,489,600 resident texture bytes, 2,133,196,784 peak scene
+asset bytes and zero rejected reservations. These values come from
+`assetResidency` in the frame telemetry. They exclude other GPU consumers
+such as render targets. The run used no [texture cap](gltf-texture-ingestion.md#loading-a-large-texture-set).
 
 ## Reproduce the local data
 

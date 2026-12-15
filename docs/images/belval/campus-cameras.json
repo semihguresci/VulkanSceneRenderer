@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "frames": 5,
+  "camera": [
+    {
+      "frame": 1,
+      "position": [
+        0,
+        800,
+        25
+      ],
+      "target": [
+        0,
+        0,
+        24
+      ]
+    },
+    {
+      "frame": 2,
+      "position": [
+        92,
+        88,
+        -22
+      ],
+      "target": [
+        -33,
+        19,
+        123
+      ]
+    },
+    {
+      "frame": 3,
+      "position": [
+        -86,
+        10.1483,
+        -50
+      ],
+      "target": [
+        -90,
+        13.1483,
+        -38
+      ]
+    },
+    {
+      "frame": 4,
+      "position": [
+        -25,
+        10.114,
+        116
+      ],
+      "target": [
+        -29,
+        15.114,
+        128
+      ]
+    },
+    {
+      "frame": 5,
+      "position": [
+        111,
+        10.0488,
+        38
+      ],
+      "target": [
+        111,
+        12.1488,
+        50
+      ]
+    }
+  ],
+  "sampleFrames": [
+    2,
+    3,
+    4,
+    5
+  ],
+  "events": [
+    {
+      "frame": 1,
+      "viewportPointer": {
+        "action": "select",
+        "pixel": [
+          2,
+          2
+        ]
+      }
+    }
+  ]
+}

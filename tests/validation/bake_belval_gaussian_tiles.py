@@ -20,9 +20,13 @@ DATASET = {
 }
 PROJECT_ORIGIN = (64131.0, 63317.0, 300.0)
 FOOTPRINT = (63381.0, 62567.0, 64881.0, 64067.0)
-SAMPLE_COUNT = 1000
-SAMPLE_SPACING = 1.5
-LEVELS = 4
+DISTRICT_COUNT = 1000
+DISTRICT_SPACING = 1.5
+PHOTO_SPACING = .5
+CAMPUS_DTM = Path(__file__).resolve().parents[2] / 'examples' / 'belval' / 'belval-dtm2024.tif'
+CAMPUS_SHA256 = '24be40729610c6a6c634a431389fda10a003c5d68647a513e0524311c0c3be76'
+LEVEL_STRIDES = (12, 6, 3, 1)
+LEGACY_STRIDES = (8, 4, 2, 1)
 POSITION_FRACTION_BITS = 12
 POSITION_UNITS = 1 << POSITION_FRACTION_BITS
 SH0 = 0.2820947918
@@ -47,28 +51,66 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + '\n', encoding='utf-8')
 
 
-def read_sources(folder):
+def dense_heights(ground, valid, campus):
+    """Interpolate at photo centres, retaining the survey mask and all measured elevations."""
+    # Each source centre lands at (3r + 1, 3c + 1). Normalize the bilinear
+    # weights at NoData edges, but never extend coverage into an empty cell.
+    size = (3 * ground.shape[1], 3 * ground.shape[0])
+    weights = cv2.resize(valid.astype(np.float64), size, interpolation=cv2.INTER_LINEAR)
+    heights = cv2.resize(np.where(valid, ground, 0.), size, interpolation=cv2.INTER_LINEAR)
+    np.divide(heights, weights, out=heights, where=weights > 0)
+    covered = valid.repeat(3, axis=0).repeat(3, axis=1)
+    heights[1::3, 1::3] = ground
+    # The pinned 500 m campus sits in the middle third of the 1500 m district.
+    # Both edges of the campus grid align with district sample centres.
+    side = len(ground)
+    if campus.shape != ground.shape or side % 3 != 1 or not np.all(covered[side:2 * side, side:2 * side]):
+        raise ValueError('Expected a fully covered, aligned ACT campus inset')
+    if not np.array_equal(campus[::3, ::3], heights[side:2 * side:3, side:2 * side:3]):
+        raise ValueError('Overlapping ACT elevation samples disagree')
+    heights[side:2 * side, side:2 * side] = campus
+    measured = int(valid.sum()) + campus.size - campus[::3, ::3].size
+    return heights, covered, measured
+
+
+def read_sources(folder, legacy):
     for name, digest in DATASET.items():
         if fingerprint(folder / name)['sha256'] != digest:
             raise ValueError(f'Unexpected ACT source fingerprint: {name}')
     ground = cv2.imread(str(folder / 'belval-district-dtm2024.tif'), cv2.IMREAD_UNCHANGED)
-    if ground is None or ground.shape != (SAMPLE_COUNT, SAMPLE_COUNT) or ground.dtype != np.float64:
+    if ground is None or ground.shape != (DISTRICT_COUNT, DISTRICT_COUNT) or ground.dtype != np.float64:
         raise ValueError('Expected the verified 1000 × 1000 Float64 DTM')
     with Image.open(folder / 'belval-district-ortho2025.png') as ortho:
-        if ortho.size != (3 * SAMPLE_COUNT, 3 * SAMPLE_COUNT):
+        if ortho.size != (3 * DISTRICT_COUNT, 3 * DISTRICT_COUNT):
             raise ValueError('Expected the verified 3000 × 3000 district orthophoto')
-        # Nine 0.5 m photo pixels cover each 1.5 m ground cell.
-        rgb = np.asarray(ortho.convert('RGB')).reshape(SAMPLE_COUNT, 3, SAMPLE_COUNT, 3, 3)
-        color = rgb.mean(axis=(1, 3)) / 255.0
+        rgb = np.asarray(ortho.convert('RGB'))
     valid = np.isfinite(ground) & (ground != -9999.0)
-    x = FOOTPRINT[0] - PROJECT_ORIGIN[0] + SAMPLE_SPACING * (np.arange(SAMPLE_COUNT) + 0.5)
-    z = PROJECT_ORIGIN[1] - FOOTPRINT[3] + SAMPLE_SPACING * (np.arange(SAMPLE_COUNT) + 0.5)
-    xx, zz = np.meshgrid(x, z)
-    positions = np.stack((xx, np.where(valid, ground - PROJECT_ORIGIN[2], 0), zz), axis=-1)
-    return positions, normals(ground, valid), color, valid
+    sampling = {'validSourceSamples': int(valid.sum()), 'sourceSampleSpacingMetres': DISTRICT_SPACING}
+    if legacy:
+        spacing = DISTRICT_SPACING
+        color = rgb.reshape(DISTRICT_COUNT, 3, DISTRICT_COUNT, 3, 3).mean(axis=(1, 3)) / 255.
+    else:
+        if fingerprint(CAMPUS_DTM)['sha256'] != CAMPUS_SHA256:
+            raise ValueError('Unexpected ACT campus DTM fingerprint')
+        campus = cv2.imread(str(CAMPUS_DTM), cv2.IMREAD_UNCHANGED)
+        if campus is None or campus.dtype != np.float64 or not np.all(np.isfinite(campus) & (campus != -9999.)):
+            raise ValueError('Expected the pinned Float64 campus DTM with no gaps')
+        ground, valid, measured = dense_heights(ground, valid, campus)
+        spacing = PHOTO_SPACING
+        color = rgb / 255.
+        sampling.update(leafSpacingMetres=spacing, orthophotoPixelsUsed=int(valid.sum()),
+                        campusDtmSha256=CAMPUS_SHA256, campusMeasuredSamples=campus.size,
+                        coincidentSamples=campus[::3, ::3].size, measuredElevations=measured,
+                        interpolatedElevations=int(valid.sum()) - measured)
+    axis = spacing * (np.arange(len(ground)) + .5)
+    positions = np.empty((*ground.shape, 3))
+    positions[..., 0] = FOOTPRINT[0] - PROJECT_ORIGIN[0] + axis
+    positions[..., 1] = np.where(valid, ground - PROJECT_ORIGIN[2], 0)
+    positions[..., 2] = PROJECT_ORIGIN[1] - FOOTPRINT[3] + axis[:, None]
+    return positions, normals(ground, valid, spacing), color, valid, sampling
 
 
-def normals(ground, valid):
+def normals(ground, valid, spacing):
     # Use one-sided gradients at NoData boundaries and the survey footprint.
     # Edges that are invalid on either side contribute no slope.
     slopes = []
@@ -76,7 +118,7 @@ def normals(ground, valid):
         terrain = np.moveaxis(ground, axis, 0)
         covered = np.moveaxis(valid, axis, 0)
         edges = covered[1:] & covered[:-1]
-        delta = np.where(edges, (terrain[1:] - terrain[:-1]) / SAMPLE_SPACING, 0.)
+        delta = np.where(edges, (terrain[1:] - terrain[:-1]) / spacing, 0.)
         gradient = np.pad(delta, ((1, 0), (0, 0))) + np.pad(delta, ((0, 1), (0, 0)))
         edge_count = np.pad(edges, ((1, 0), (0, 0))).astype(np.int32) + np.pad(edges, ((0, 1), (0, 0)))
         slopes.append(np.moveaxis(gradient / np.maximum(edge_count, 1), 0, axis))
@@ -87,7 +129,7 @@ def normals(ground, valid):
 def level_samples(positions, normal, color, valid, stride):
     if stride == 1:
         return positions, normal, color, valid.astype(np.float64), np.zeros(valid.shape)
-    side = SAMPLE_COUNT // stride
+    side = len(valid) // stride
     coverage = valid.reshape(side, stride, side, stride).sum(axis=(1, 3))
 
     def average(data):
@@ -131,7 +173,7 @@ def quantize_rotation(normals):
     return encoded, decoded.astype('<f4').astype(np.float64)
 
 
-def write_spz(path, positions, normals, rgb, coverage, spacing):
+def encode_samples(positions, normals, rgb, coverage, spacing):
     if len(positions) == 0:
         raise ValueError('SPZ payload requires at least one Gaussian')
     fixed = np.rint(positions * POSITION_UNITS).astype(np.int32)
@@ -145,15 +187,25 @@ def write_spz(path, positions, normals, rgb, coverage, spacing):
     color = byte_round(255. * (.5 + .15 * (rgb - .5) / SH0))
     scale = byte_round((np.log(np.array([.63, .055, .63]) * spacing) + 10.) * 16.)
     scales = np.broadcast_to(scale, (len(fixed), 3))
+    sections = (position_bytes, opacity, color, scales, rotations)
+    return sections, fixed.astype(np.float64) / POSITION_UNITS, decoded_rotation
+
+
+def write_sections(path, count, sections):
     # Zero SH degree, right/up/back axes, gzip streams. Version 3 rotations
     # omit the largest component and store three 10-bit signed magnitudes.
-    header = struct.pack('<4sIIBBBB', b'NGSP', 3, len(fixed), 0, POSITION_FRACTION_BITS, 0, 0)
+    header = struct.pack('<4sIIBBBB', b'NGSP', 3, count, 0, POSITION_FRACTION_BITS, 0, 0)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('wb') as stream, gzip.GzipFile(filename='', fileobj=stream, mode='wb', mtime=0) as encoded:
         encoded.write(header)
-        for values in (position_bytes, opacity, color, scales, rotations):
-            encoded.write(values.tobytes())
-    decoded_center = fixed.astype(np.float64) / POSITION_UNITS
+        for values in sections:
+            encoded.write(values)
+
+
+def write_spz(path, positions, normals, rgb, coverage, spacing):
+    sections, decoded_center, decoded_rotation = encode_samples(positions, normals, rgb, coverage, spacing)
+    write_sections(path, len(positions), (data.tobytes() for data in sections))
+    scale = sections[3][0]
     decoded_scale = np.exp(scale.astype(np.float32) / 16. - 10.).astype(np.float64)
     x, y, z, w = decoded_rotation.T
     vertical = np.stack((2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)), axis=-1)
@@ -164,14 +216,15 @@ def write_spz(path, positions, normals, rgb, coverage, spacing):
             decoded_center)
 
 
-def create_tiles(output, levels):
+def create_tiles(output, levels, provenance):
     tiles = []
     level_receipts = [{} for _ in levels]
     leaf_quantization = []
+    tile_cells = len(levels[0][0])
+    extent = FOOTPRINT[2] - FOOTPRINT[0]
 
     def add_tile(level, row, column):
         centers, tangent, rgb, coverage, error = levels[level]
-        tile_cells = SAMPLE_COUNT // (1 << (LEVELS - 1))
         row_start = tile_cells * row
         col_start = tile_cells * column
         tile_slice = np.s_[row_start:row_start + tile_cells, col_start:col_start + tile_cells]
@@ -179,13 +232,13 @@ def create_tiles(output, levels):
         if not valid.any():
             return None
         tile_id = f'l{level}-r{row}-c{column}'
-        span = SAMPLE_COUNT * SAMPLE_SPACING / (1 << level)
+        span = extent / (len(centers) // tile_cells)
         origin = np.array([span * (column + .5) - 750., 0., span * (row + .5) - 750.])
         relative = f'tiles/{tile_id}.spz'
         position = centers[tile_slice][valid]
         low, high, quantized_center = write_spz(output / relative, position - origin,
                                                tangent[tile_slice][valid], rgb[tile_slice][valid],
-                                               coverage[tile_slice][valid], SAMPLE_SPACING * (1 << (LEVELS - 1 - level)))
+                                               coverage[tile_slice][valid], extent / len(centers))
         if level == len(levels) - 1:
             leaf_quantization.append(float(np.abs(quantized_center + origin - position).max()))
         source = fingerprint(output / relative)
@@ -195,8 +248,11 @@ def create_tiles(output, levels):
         index = len(tiles)
         tiles.append(tile)
         if level < len(levels) - 1:
-            for dx, dz in ((0, 0), (1, 0), (0, 1), (1, 1)):
-                child = add_tile(level + 1, row * 2 + dz, column * 2 + dx)
+            # The dense hierarchy splits 2×2, 2×2, then 3×3 to align
+            # the last level with the three ortho pixels per district sample.
+            split = len(levels[level + 1][0]) // len(centers)
+            for dz, dx in np.ndindex(split, split):
+                child = add_tile(level + 1, row * split + dz, column * split + dx)
                 if child is None:
                     continue
                 node = tiles[child]
@@ -218,7 +274,7 @@ def create_tiles(output, levels):
     if root != 0:
         raise ValueError('Expected a nonempty district root')
     package = {'format': 'VulkanSceneRendererGaussianTiles', 'version': 1, 'root': root,
-               'provenance': PROVENANCE, 'tiles': tiles}
+               'provenance': provenance, 'tiles': tiles}
     return package, level_receipts, max(leaf_quantization)
 
 
@@ -238,11 +294,27 @@ def unpack_testing_reference(path):
 
 def reference_report(output, package, positions, normal, color, valid):
     reference = output / 'belval-district-full-resolution.spz'
-    _, _, reference_center = write_spz(reference, positions[valid], normal[valid], color[valid],
-                                       np.ones(int(valid.sum())), SAMPLE_SPACING)
+    spacing = (FOOTPRINT[2] - FOOTPRINT[0]) / len(valid)
+    # Keep only packed planes for the full static file. Quantizing every
+    # quaternion and retaining all intermediate arrays together costs GiBs.
+    planes = [bytearray() for _ in range(5)]
+    residual = 0.
+    for start in range(0, len(valid), 32):
+        rows = slice(start, start + 32)
+        keep = valid[rows]
+        if not keep.any():
+            continue
+        points = positions[rows][keep]
+        data, restored, _ = encode_samples(points, normal[rows][keep], color[rows][keep],
+                                           np.ones(len(points)), spacing)
+        for plane, values in zip(planes, data, strict=True):
+            plane.extend(values.tobytes())
+        residual = max(residual, float(np.abs(restored - points).max()))
+    write_sections(reference, int(valid.sum()), planes)
+    del planes
     full_positions, full_attributes = unpack_testing_reference(reference)
-    atlas_positions = np.full((SAMPLE_COUNT, SAMPLE_COUNT, 3), np.iinfo(np.int32).min, dtype='<i4')
-    attribute_atlas = np.empty((SAMPLE_COUNT, SAMPLE_COUNT, 11), dtype='u1')
+    atlas_positions = np.full((*valid.shape, 3), np.iinfo(np.int32).min, dtype='<i4')
+    attribute_atlas = np.empty((*valid.shape, 11), dtype='u1')
 
     def attribute_table(count, attributes):
         streams, start = [], 0
@@ -257,8 +329,8 @@ def reference_report(output, package, positions, normal, color, valid):
             continue
         local, attributes = unpack_testing_reference(output / tile['source']['path'])
         project = local + np.rint(np.asarray(tile['origin']) * POSITION_UNITS).astype('<i4')
-        columns = np.rint((project[:, 0] / POSITION_UNITS + 750.) / SAMPLE_SPACING - .5).astype(int)
-        rows = np.rint((project[:, 2] / POSITION_UNITS + 750.) / SAMPLE_SPACING - .5).astype(int)
+        columns = np.rint((project[:, 0] / POSITION_UNITS + 750.) / spacing - .5).astype(int)
+        rows = np.rint((project[:, 2] / POSITION_UNITS + 750.) / spacing - .5).astype(int)
         if np.any(atlas_positions[rows, columns, 0] != np.iinfo(np.int32).min):
             raise ValueError('Duplicate full-resolution splat at a tile seam')
         atlas_positions[rows, columns] = project
@@ -269,8 +341,10 @@ def reference_report(output, package, positions, normal, color, valid):
         raise ValueError('Full-resolution tile centers differ from the unstreamed reference')
     if not np.array_equal(attribute_atlas[valid], attribute_table(len(full_positions), full_attributes)):
         raise ValueError('Full-resolution tile SPZ attributes differ from the unstreamed reference')
-    witness = positions[500, 500]
-    if not valid[500, 500]:
+    # Probe the same measured source cell on both grids.
+    center = len(valid) // 2 + int(.75 / spacing)
+    witness = positions[center, center]
+    if not valid[center, center]:
         raise ValueError('Expected a covered source cell next to the project origin')
     # The source centers are quarter-metre aligned and their surveyed heights
     # carry centimetres. Record an independent submillimetre codec-step witness
@@ -280,17 +354,18 @@ def reference_report(output, package, positions, normal, color, valid):
     naive_step = float(np.float32(surveyed + step) - np.float32(surveyed))
     return {'path': reference.name, 'fingerprint': fingerprint(reference), 'samples': len(full_positions),
             'leafCentersAndAllAttributesExact': True, 'coverageMaskExact': True,
-            'maximumReferencePositionResidualMetres': float(np.abs(reference_center - positions[valid]).max()),
+            'maximumReferencePositionResidualMetres': residual,
             'centreWitness': {'eastingNorthingMetres': [surveyed, PROJECT_ORIGIN[1] - witness[2]],
                               'dtmHeightMetres': witness[1] + PROJECT_ORIGIN[2],
                               'localCodecStepMetres': step, 'stepViaAbsoluteFloat32Metres': naive_step}}
 
 
-def make_fault_variants(output, package):
+def make_fault_variants(output, package, leaf_columns):
     # A camera above the centre of the original southwestern campus block
     # requests these contiguous leaves on opposite sides of its tile seam.
     by_id = {node['id']: index for index, node in enumerate(package['tiles'])}
-    missing, corrupt = by_id['l3-r3-c3'], by_id['l3-r3-c4']
+    mid = leaf_columns // 2
+    missing, corrupt = by_id[f'l3-r{mid - 1}-c{mid - 1}'], by_id[f'l3-r{mid - 1}-c{mid}']
     diagnostics = {}
     for name, target in (('missing', missing), ('corrupt', corrupt)):
         variant = json.loads(json.dumps(package))
@@ -312,16 +387,15 @@ def make_fault_variants(output, package):
     return diagnostics
 
 
-def seam_witnesses(positions, valid):
+def seam_witnesses(positions, valid, tile_width):
     # Each triplet records a finest-tile interface and two nearby surface
     # points at separate sample centers for image-space controls.
-    tile_width = SAMPLE_COUNT // (1 << (LEVELS - 1))
     witnesses = []
     for axis in (0, 1):
         across = np.moveaxis(positions, axis, 0)
         covered = np.moveaxis(valid, axis, 0)
-        for boundary in range(tile_width, SAMPLE_COUNT, tile_width):
-            parallel = np.arange(2, SAMPLE_COUNT - 2, 5)
+        for boundary in range(tile_width, len(valid), tile_width):
+            parallel = np.arange(2, len(valid) - 2, 5)
             parallel = parallel[np.all(covered[boundary - 2:boundary + 2, parallel], axis=0)]
             center = (across[boundary - 1, parallel] + across[boundary, parallel]) / 2.
             witnesses.extend(np.stack((center, across[boundary - 2, parallel], across[boundary + 1, parallel]),
@@ -333,19 +407,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path, help='Belval district folder with the pinned ACT rasters')
     parser.add_argument('output', type=Path, help='New directory for the fixtures')
+    parser.add_argument('--legacy', action='store_true', help='use the original 1.5 m grid and 3×3 photo averages')
     arguments = parser.parse_args()
     arguments.output.mkdir(parents=True, exist_ok=False)
-    positions, normal, color, valid = read_sources(arguments.source)
-    levels = [level_samples(positions, normal, color, valid, 1 << level) for level in reversed(range(LEVELS))]
-    package, counts, quantization = create_tiles(arguments.output, levels)
+    positions, normal, color, valid, sampling = read_sources(arguments.source, arguments.legacy)
+    strides = LEGACY_STRIDES if arguments.legacy else LEVEL_STRIDES
+    provenance = PROVENANCE.copy()
+    if not arguments.legacy:
+        provenance['notes'] += (' One ACT 0.5 m photo pixel per leaf. The central 500 m uses surveyed 0.5 m '
+                                'heights. Elsewhere heights use the 1.5 m DTM and masked bilinear interpolation.')
+    print(f'Building {int(valid.sum()):,} leaf Gaussians', flush=True)
+    levels = [level_samples(positions, normal, color, valid, stride) for stride in strides]
+    package, counts, quantization = create_tiles(arguments.output, levels, provenance)
+    del levels
     write_json(arguments.output / 'belval-district.vsrtiles', package)
+    print(f'Verifying {len(package["tiles"])} tiles against the static reference', flush=True)
     reference = reference_report(arguments.output, package, positions, normal, color, valid)
-    faults = make_fault_variants(arguments.output, package)
-    write_json(arguments.output / 'belval-seam-witnesses.json', seam_witnesses(positions, valid))
+    faults = make_fault_variants(arguments.output, package, strides[0])
+    write_json(arguments.output / 'belval-seam-witnesses.json', seam_witnesses(positions, valid, len(valid) // strides[0]))
     write_json(arguments.output / 'belval-tile-verification.json', {
-        'provenance': PROVENANCE, 'horizontalReference': 'EPSG:2169', 'verticalReference': 'EPSG:9895',
+        'provenance': provenance, 'horizontalReference': 'EPSG:2169', 'verticalReference': 'EPSG:9895',
         'siteOriginEastNorthHeight': PROJECT_ORIGIN, 'areaEdgesWestSouthEastNorth': FOOTPRINT,
-        'validSourceSamples': int(valid.sum()), 'sourceSampleSpacingMetres': SAMPLE_SPACING,
+        **sampling,
         'fixturePositionQuantizationMetres': 1. / POSITION_UNITS, 'maximumLeafResidualMetres': quantization,
         'diskBytes': sum(level['fileBytes'] for level in counts),
         'totalAmortizedGpuBytes': sum(level['gpuBytes'] for level in counts),
