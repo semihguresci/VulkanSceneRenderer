@@ -759,6 +759,47 @@ TEST(IfcTessellatedLoader,
             "IFCBSPLINECURVE");
 }
 
+TEST(IfcTessellatedLoader, ReferenceOpeningsKeepBoundsWithoutCuttingTheHost) {
+  using namespace container::geometry::dotbim;
+  for (const bool includeBody : {false, true}) {
+    const std::string opening = includeBody ? "IFCOPENINGSTANDARDCASE" : "IFCOPENINGELEMENT";
+    std::string source =
+        "#5=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,4.,4.);"
+        "#10=IFCEXTRUDEDAREASOLID(#5,$,$,4.);"
+        "#11=IFCCARTESIANPOINT((0.,0.,-1.)); #12=IFCAXIS2PLACEMENT3D(#11,$,$);"
+        "#13=IFCLOCALPLACEMENT($,#12);"
+        "#15=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);"
+        "#20=IFCEXTRUDEDAREASOLID(#15,$,$,6.);"
+        "#50=IFCSHAPEREPRESENTATION($,'Reference','SweptSolid',(#20));"
+        "#51=IFCPRODUCTDEFINITIONSHAPE($,$,(#50));"
+        "#52=" + opening + "('reference',$,$,$,$,#13,#51,$);"
+        "#53=IFCRELVOIDSELEMENT('void',$,$,$,#92,#52);";
+    if (includeBody) {
+      source +=
+          "#60=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,1.,1.);"
+          "#61=IFCEXTRUDEDAREASOLID(#60,$,$,6.);"
+          "#62=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#61));"
+          "#63=IFCPRODUCTDEFINITIONSHAPE($,$,(#50,#62));"
+          "#64=IFCOPENINGSTANDARDCASE('cutter',$,$,$,$,#13,#63,$);"
+          "#65=IFCRELVOIDSELEMENT('cut',$,$,$,#92,#64);";
+    }
+    const auto model = container::geometry::ifc::LoadFromStep(solidFixture(source));
+    ASSERT_EQ(model.elements.size(), 1u);
+    EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Complete);
+    EXPECT_NEAR(productVolume(model), includeBody ? 60. : 64., 1e-5);
+    EXPECT_EQ(std::ranges::count(model.semanticRelationships,
+                                 SemanticRelationshipKind::Voids,
+                                 &SemanticRelationship::kind),
+              includeBody ? 2 : 1);
+    const auto ref = std::ranges::find(model.semanticProducts, "reference",
+                                       &SemanticProduct::guid);
+    ASSERT_NE(ref, model.semanticProducts.end());
+    ASSERT_TRUE(ref->rendererBounds);
+    EXPECT_NEAR(ref->rendererBounds->minimum.y, -1., 1e-6);
+    EXPECT_NEAR(ref->rendererBounds->maximum.y, 5., 1e-6);
+  }
+}
+
 TEST(IfcTessellatedLoader, AuxiliaryCurvesDoNotPreventSolidOpeningSubtraction) {
   for (bool circle : {false, true}) {
     const auto model = container::geometry::ifc::LoadFromStep(solidFixture(

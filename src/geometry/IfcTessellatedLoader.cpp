@@ -2974,6 +2974,10 @@ private:
     presentation.color = color ? color : presentation.directColor;
   }
 
+  static bool isOpening(const Entity &product) {
+    return product.type == "IFCOPENINGELEMENT" || product.type == "IFCOPENINGSTANDARDCASE";
+  }
+
   void cacheVoidRelations() {
     for (const auto id : sortedEntityIds_) {
       checkCancellation();
@@ -2987,7 +2991,12 @@ private:
       if (!hostRef.has_value() || !openingRef.has_value()) {
         continue;
       }
-      openingsByHostProduct_[*hostRef].push_back(*openingRef);
+      // Reference geometry describes an opening already cut into the host.
+      // Keep its relationships and navigation bounds, but never subtract it
+      // again or require an already-cut surface model to be a closed solid.
+      const auto *opening = entity(*openingRef);
+      if (!opening || !openingAperture(*opening).referenceOnly)
+        openingsByHostProduct_[*hostRef].push_back(*openingRef);
       hostByOpeningProduct_[*openingRef] = *hostRef;
       appendSemanticRelationship(*hostRef, *openingRef,
                                  dotbim::SemanticRelationshipKind::Voids);
@@ -9006,10 +9015,18 @@ private:
     if (source->type == "IFCPRODUCTDEFINITIONSHAPE") {
       for (const auto &rep : asList(argAt(*source, 2))) {
         if (walk.exceeded) return;
-        if (rep.kind == StepValue::Kind::Ref)
+        if (rep.kind == StepValue::Kind::Ref) {
+          // A Body and a Reference can be supplied on the same opening.
+          // The direct shape walk used for navigation still needs the latter.
+          if (walk.use == RepresentationUse::OpeningCutter) {
+            const auto *shape = entity(rep.ref);
+            if (shape && shape->type == "IFCSHAPEREPRESENTATION" &&
+                upperAscii(stringValue(argAt(*shape, 1)).value_or("")) == "REFERENCE")
+              continue;
+          }
           collectGeometryInstances(rep.ref, transform, instances, walk, product,
                                    presentation, context);
-        else if (!walk.budget.visit(walk.visiting.size()))
+        } else if (!walk.budget.visit(walk.visiting.size()))
           walk.exceeded = true;
         else
           reportGeometryIssue(ref, product, "Invalid representation reference");
@@ -9193,7 +9210,7 @@ private:
     std::vector<BoxSolid> cuts;
     for (uint32_t openingId : openingIt->second) {
       const Entity *opening = entity(openingId);
-      if (opening == nullptr || opening->type != "IFCOPENINGELEMENT") {
+      if (!opening || !isOpening(*opening)) {
         return false;
       }
       const auto openingPlacementRef = firstRef(*opening, 5);
@@ -9297,7 +9314,7 @@ private:
     const auto inverseHost = glm::inverse(placement);
     for (auto openingId : openings->second) {
       const auto *opening = entity(openingId);
-      if (!opening || opening->type != "IFCOPENINGELEMENT")
+      if (!opening || !isOpening(*opening))
         return false;
       const auto rep = firstRef(*opening, 6), location = firstRef(*opening, 5);
       if (!rep)
@@ -9539,7 +9556,7 @@ private:
         continue;
       std::vector<GeometryInstance> instances;
       const ProductMetadata metadata = productMetadata(*product);
-      if (product->type == "IFCOPENINGELEMENT") {
+      if (isOpening(*product)) {
         continue;
       }
       auto &report = model_.importReport;
@@ -9660,8 +9677,7 @@ private:
         }
       }
     }
-    if (semantic.hasPlacement && (product.type == "IFCOPENINGELEMENT" ||
-                                  product.type == "IFCOPENINGSTANDARDCASE"))
+    if (semantic.hasPlacement && isOpening(product))
       openingsWithSemanticPlacement_.emplace_back(product.id,
                                                   model_.semanticProducts.size());
     if (revision_) {
@@ -9669,7 +9685,7 @@ private:
       const auto *placement = argAt(product, 5);
       const bool hasRepresentation = firstRef(product, 6).has_value();
       const bool expectsGeometry = hasRepresentation &&
-          product.type != "IFCOPENINGELEMENT" && product.type != "IFCOPENINGSTANDARDCASE";
+          !isOpening(product);
       revision_->products.push_back({product.id, std::move(metadata.objectType),
           std::move(metadata.storeyName), std::move(metadata.materialName),
           std::move(metadata.properties), (!placement || placement->kind == StepValue::Kind::Omitted) &&
@@ -9678,28 +9694,41 @@ private:
     model_.semanticProducts.push_back(std::move(semantic));
   }
 
-  std::optional<dotbim::SemanticBounds>
-  openingRendererBounds(const Entity &opening,
-                        const glm::dmat4 &rendererFromOpening) {
+  struct OpeningAperture {
+    const Entity *uniqueShape{};
+    bool referenceOnly{};
+  };
+
+  OpeningAperture openingAperture(const Entity &opening) const {
+    if (!isOpening(opening)) return {};
     const auto representationRef = firstRef(opening, 6);
     const auto *representation = representationRef ? entity(*representationRef) : nullptr;
     if (!representation || representation->type != "IFCPRODUCTDEFINITIONSHAPE")
-      return std::nullopt;
+      return {};
 
-    // Body defines the cutter. Reference describes an opening already cut in its host.
-    std::optional<uint32_t> aperture;
-    for (const auto shapeRef : refList(argAt(*representation, 2))) {
-      const auto *shape = entity(shapeRef);
+    const Entity *body = nullptr, *reference = nullptr;
+    size_t count = 0;
+    for (const auto &rep : asList(argAt(*representation, 2))) {
+      if (rep.kind != StepValue::Kind::Ref) continue;
+      const auto *shape = entity(rep.ref);
       if (!shape || shape->type != "IFCSHAPEREPRESENTATION") continue;
       const auto identifier = upperAscii(stringValue(argAt(*shape, 1)).value_or(""));
-      if (identifier != "BODY" && identifier != "REFERENCE") continue;
-      if (aperture) return std::nullopt;
-      aperture = shapeRef;
+      if (identifier == "BODY") body = shape;
+      else if (identifier == "REFERENCE") reference = shape;
+      else continue;
+      ++count;
     }
+    return {count == 1 ? (body ? body : reference) : nullptr, reference && !body};
+  }
+
+  std::optional<dotbim::SemanticBounds>
+  openingRendererBounds(const Entity &opening,
+                        const glm::dmat4 &rendererFromOpening) {
+    const auto *aperture = openingAperture(opening).uniqueShape;
     if (!aperture) return std::nullopt;
 
     std::vector<GeometryInstance> instances;
-    collectGeometryInstances(*aperture, glm::mat4(1.0f), instances, nullptr,
+    collectGeometryInstances(aperture->id, glm::mat4(1.0f), instances, nullptr,
                              RepresentationUse::OpeningCutter);
     std::erase_if(instances, [&](const auto &instance) {
       return !canUseAsSolid(instance);
