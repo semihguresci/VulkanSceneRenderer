@@ -52,6 +52,22 @@ values divided by image width and vertical values divided by image height.
 | Fully hidden or unlabelled object | No annotation |
 | Background-only frame | PNG and COCO image entry with an empty YOLO label file |
 
+### Check a partially hidden part
+
+![Original validation frame with a green foreground panel covering the middle of the left part](images/robotics/annotation-rgb.png)
+
+This 127 × 95 PNG is `images/val/frame-00000000.png` from the
+[Dataset Review replay](sensor-camera-datasets.md#monitor-a-capture-and-review-annotations)
+at revision `93e667b0`. Open the replay's `visible-annotations` export on
+sample `part:0` and toggle **Masks** and **Boxes**. The box for instance
+`4027724801` spans 224 pixels, but only 104 belong to its visible mask.
+The green panel covers the other 120.
+
+| File in `visible-annotations` | First annotation for the left part |
+| --- | --- |
+| `annotations/instances_val.json` | COCO category 2, box `[32, 34, 16, 14]`, area 104 |
+| `labels/val/frame-00000000.txt` | YOLO class 1, center `(40/127, 41/95)`, size `(16/127, 14/95)` |
+
 ## Preserve splits
 
 The exporter reads an optional `splits` object in `dataset.json`, a `split`

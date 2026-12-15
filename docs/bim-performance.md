@@ -48,8 +48,10 @@ updates, schedule/comparison semantics and independent telemetry phase history.
 Native reload/replacement/cancellation checks also passed synchronization
 validation. Detailed local evidence is in `out/tekla-cpu-profile`.
 
-Remaining CPU, UI, import and rendering improvements are tracked in
-[renderer follow-ups](renderer-follow-ups.md).
+See [model-loading validation](model-loading-validation.md) for import and
+cancellation tests. The [DDGI device matrix](ddgi-device-matrix.md) records
+tested hardware and the coverage still requested in
+[#80](https://github.com/semihguresci/VulkanSceneRenderer/issues/80).
 
 The subsequent stage caches model statistics, provider topology/bounds and unchanged
 filtered LOD totals. See [BIM frame caching](bim-frame-cache.md) for its lifetime

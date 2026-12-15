@@ -3,12 +3,14 @@
 > **Historical snapshot.** The status and limitations below apply to this document.
 > See the [current architecture](architecture.md) and [capability map](capabilities.md) for shipped and tested behavior.
 
-Status: implementation in progress
-Date: 2026-05-04
-Scope: repository-wide review before implementing the multi-technique rendering
-plan in `docs/render-techniques-architecture-plan.md`.
+This review began on 4 May 2026. The
+[original technique proposal](https://github.com/semihguresci/VulkanSceneRenderer/blob/d99bd97f81c03cbc93b7e59c8aa55b2d53f2061f/docs/render-techniques-architecture-plan.md)
+records the proposed ownership split. The
+[technique registry](../src/renderer/core/RenderTechnique.cpp) and
+[registry tests](../tests/renderer/core/render_technique_registry_tests.cpp)
+describe today's supported rendering paths.
 
-Implementation progress:
+## Milestones recorded during the review
 
 - Milestone 0 complete: `render_technique_registry_tests.cpp` includes
   source-scan guardrails that block future ray/path/splat/radiance-field pass

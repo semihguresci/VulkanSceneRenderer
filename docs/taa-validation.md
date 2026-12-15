@@ -6,6 +6,15 @@ TAA is opt-in, native resolution, and supports 1x forward/deferred raster with
 rigid glTF, BIM and USD triangles. The [runtime contract](temporal-rendering.md)
 describes coordinates, resource ownership, supported modes, controls and limits.
 
+| Deferred raster, TAA off | Same fixture with TAA |
+| --- | --- |
+| ![Thin white slats with staircase edges left of the brown cube](../tests/visual-regression/temporal/windows-nvidia/deferred-off.png) | ![Smoother slat edges and floor silhouette with temporal accumulation](../tests/visual-regression/temporal/windows-nvidia/deferred-on.png) |
+
+Open the Windows baselines at native size and compare the diagonal white
+slats to the left of the cube. The accumulated result softens the steps
+along the edges. To check motion trails and history rejection, use the
+frame sequences and measurements below.
+
 ## Measurement environment
 
 Windows x64, NVIDIA GeForce RTX 2080 SUPER, NVIDIA driver 591.86

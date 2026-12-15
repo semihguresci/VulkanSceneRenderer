@@ -1,5 +1,9 @@
 # Reference convergence and raster calibration
 
+Use the [matched Cornell views](#reading-the-matched-cornell-views) to check
+framing, shadows and display settings. Use the raw EXRs to measure how
+sampling error changes as the path tracer accumulates more samples.
+
 ## Run the calibration
 
 Build the Release renderer and enable Vulkan validation. Use a device with
@@ -120,11 +124,30 @@ calibration guide are retained under
 `build/codex-gltf-validation/reference-convergence-sized-dfc887-native`.
 The harness is `tests/validation/reference_scene_convergence_runtime_regression.py`.
 
+### Reading the matched Cornell views
+
+| Path tracing · 512 spp | Forward raster | Deferred raster |
+| --- | --- | --- |
+| ![Ceiling light, colored walls and two blocks with soft shadows](images/lighting/calibration-cornell-path.png) | ![Forward raster view with a dark ceiling and yellow outline around the rear wall](images/lighting/calibration-cornell-forward.png) | ![Deferred raster view with the same two blocks and outlined rear wall](images/lighting/calibration-cornell-deferred.png) |
+
+These are the original 256 × 192 display frames from the earlier baseline.
+The harness generates a two-block room with a tall white block on the left
+and a shorter ochre block on the right. Watch the ceiling, the shadow under
+the short block and the green tint on the nearby floor. The yellow rectangle
+in the raster views marks the selected rear wall. It is absent from the raw
+EXRs used for error measurements.
+
+After [running the calibration](#run-the-calibration), read
+`cornell-display.sequence.json` in the output directory. Frame 8 is the
+seed-23 path capture (`cornell-display.frame-0008.png`). The sequence switches
+to Forward for frame 10 (`cornell-display.frame-0010.png`) and Deferred for
+frame 12 (`cornell-display.png`).
+
 Four independent seeds at 32, 128 and 512 spp use the mean of two separate
 4096-spp seeds as a finite, noisy target. Values below are scene-linear RGB
-RMSE, averaged across the four low-sample seeds; target noise is estimated from
-the two high-sample images. These are empirical image/seed statistics, not a
-pixelwise monotonicity or formal heavy-tail confidence guarantee.
+RMSE averaged across the four low-sample seeds. The two high-sample images
+provide an estimate of target noise. An individual pixel can still become
+noisier even when the average error falls.
 
 | Scene | 32 spp | 128 spp | 512 spp | Measured target noise |
 | --- | ---: | ---: | ---: | ---: |

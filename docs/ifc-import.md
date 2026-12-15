@@ -7,6 +7,37 @@ subset of IFC geometry, with a Manifold mesh Boolean kernel.
 Mechanical CAD assemblies can be converted to portable GLB with the optional
 [mechanical STEP importer](mechanical-step-import.md).
 
+## Inspect a native STEP IFC model
+
+| Tekla House · full structure | Tekla House · frame detail |
+| --- | --- |
+| ![Structural frame, roof, floor slabs and foundation piles of Tekla House](images/readme/bim-tekla-native-ifc.jpg) | ![Closer view of columns, diagonal bracing, floor edges and pile heads](images/readme/bim-tekla-detail.jpg) |
+
+These are two views of the same `TeklaHouse.ifc` from
+[buildingSMART's pinned example](https://github.com/buildingSMART/IFC5-development/tree/1a63082ada967c683cfacee2005f8f749c8e1b79/examples/Tekla%20House).
+Use the STEP IFC file on its own. The companion IFCX is an alternative export
+of the same structure. Loading both at the same placement duplicates geometry.
+The source covers the structural frame and foundations. It omits furniture
+and architectural finishes.
+
+1. Leave **Import scale** at **1×** and choose **File → Open file…**. Select
+   `TeklaHouse.ifc`. The importer applies the IFC length unit and converts
+   the source up axis. From the command line, use `--model` to load this
+   file as the main scene.
+2. Check the import report against the [sample counts](#verified-sample-results-2026-10-05).
+   This revision imported **10,042 of 10,042 represented products**. That
+   count includes mapped instances. A product can also contain several shapes.
+3. Use **Go to → BIM** and select a column or brace to inspect its IFC
+   properties. Compare the pile heads in the detail view with the row along
+   the base of the full structure.
+
+The [gallery settings](images/readme/README.md#capture-and-reproduction)
+use path tracing at 512 samples per pixel, OptiX display denoising and a
+muted display grade. The gray ground is a shadow receiver added for the
+capture. The [two camera positions](images/readme/grades/tekla-capture.json)
+produce the full view at frame 40 and the detail at frame 80. For a view
+with plan lines, see the [docked editor](current-editor-controls.md#find-a-tool).
+
 ## Review several IFC disciplines together
 
 Open **View → IFC Sources**. Add the architectural or survey reference file

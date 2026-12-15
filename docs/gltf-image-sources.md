@@ -41,10 +41,12 @@ detached decompression. No synthetic resource is written to disk. Selected missi
 external images fail instead of silently becoming an absent material map.
 
 Encoded image staging and decoded RGBA allocations count against the loader's
-aggregate input budget. Ordinary image decoding also has a 512 MiB aggregate
-decoded-image limit, a 256 MiB per-image decoded limit, a 16,384 dimension limit,
-and a 256 MiB per-image encoded
-limit. These data limits are independent of codec scratch memory or GPU memory.
+aggregate input budget when one is provided. The source-only CPU path
+defaults to 512 MiB total decoded RGBA, 256 MiB each for encoded and
+decoded data per image and 16,384 pixels per dimension. The local renderer
+retains encoded containers for [device-specific decoding](gltf-texture-ingestion.md#loading-a-large-texture-set).
+TinyGLTF and some codecs still require image input lengths representable
+as a signed 32-bit integer.
 
 Runtime material preflight calls `DecodeSelectedTextureImage` with a color/data
 role and the physical device's allowed format profile before replacing the live

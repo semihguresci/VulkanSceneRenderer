@@ -35,6 +35,39 @@ For deterministic captures, use `--render-technique path-tracing --path-spp 4
 to 1–64, the sample limit to 1–16,777,216, and bounce levels to 1–32. The defaults
 are 1, 65,536, 8 and seed 1. Capture sequences can switch to `path-tracing`.
 
+### Checking the camera and indirect light
+
+![Front view of the one-block Cornell room with the red wall at left, green wall at right and a rectangular ceiling light](images/lighting/cornell-front-1024.png)
+
+*Native 1024 × 1024 beauty capture of `models/validation/cornell_box_local_light.gltf`
+on a GeForce RTX 2080 SUPER. The Release build reported `e8c8a023` and the
+inline ray-query backend. No display denoiser was active.*
+
+The camera looks down −Z from `(0, 1, 2.65)` with +Y up. The indexed vertices
+put the **red wall at X = −1** on the left and the **green wall at X = +1**
+on the right. The ceiling light and the block resting on the floor give a
+second check on image orientation. Look at the neutral ceiling beside the
+light for reflected red and green light. The room has one rectangle light,
+with the environment and directional light turned off.
+
+To reproduce the framing, run this from the repository root in PowerShell.
+
+```powershell
+& ./out/build/windows-release/VulkanSceneRenderer.exe `
+  --model models/validation/cornell_box_local_light.gltf --import-scale 1 `
+  --width 1024 --height 1024 --hidden --no-ui --msaa 1 --no-taa --no-bloom `
+  --camera-position 0 1 2.65 --camera-target 0 1 0 --camera-fov 64 `
+  --directional-intensity 0 --environment-intensity 0 --bounce-intensity 0 --no-ddgi `
+  --render-technique path-tracing --path-bounces 5 --path-seed 17 --path-spp 8 `
+  --path-samples 1024 --path-oidn off --path-firefly-clamp 0 --exposure 0.25 --tone-map aces `
+  --capture-frame 128 --screenshot cornell-front.png
+```
+
+Open `cornell-front.png.capture.json` and check `referencePath`. This run
+reached 1,024 attempts per pixel with zero rejected and unsupported samples.
+The PNG shows the tone-mapped result. Use the [calibration workflow](reference-calibration.md)
+to measure error in linear light with the separate two-block fixture.
+
 ### Native Vulkan ray-tracing pipeline
 
 Choose **Vulkan ray tracing** in **Rendering Engine** or start the app with

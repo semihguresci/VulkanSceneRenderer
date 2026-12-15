@@ -7,6 +7,10 @@ checked before external buffers, image decoding or runtime mesh/material
 creation. `LoadSourceModel` applies the same policy to material-only assets.
 The encoded input and geometry budgets remain active for bounded imports.
 
+Native captures show how to verify [camera defaults under animation](gltf-camera-authoring.md#comparing-the-clip-and-rest-pose),
+[material variant undo](gltf-material-variants.md#switching-normal-maps-on-shared-geometry)
+and [mask texture replacement in ray shadows](gltf-texture-ingestion.md#replacing-a-mask-texture-during-rendering).
+
 The optional mechanical CAD converter produces portable GLB assemblies for
 this same import path. [Mechanical STEP assembly import](mechanical-step-import.md)
 
@@ -160,7 +164,7 @@ Texture support follows compiled backends. `ENABLE_TEXTURE_KTX` enables
 `EXT_texture_webp`. Missing required backends fail before resource reads.
 Unavailable optional alternatives require a valid core fallback. AVIF remains
 unsupported. The shared selector validates all authored indices and uses enabled
-BasisU, then WebP, then core. Runtime preflight decodes retained source bytes
+BasisU, then DDS, WebP and finally core. Runtime preflight decodes retained source bytes
 with material color/data roles and the enabled physical-device format profile
 before replacing a live scene. See [image source contracts](gltf-image-sources.md)
 and [typed texture decoding](texture-image-data.md) for precision, container,

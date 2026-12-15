@@ -159,6 +159,9 @@ def verify_offline_help(runtime, info, expected, *, require_preview_local_links=
         found = set()
         for number, label, destination in help_links(runtime / relative):
             target = verify_help_target(runtime, relative, number, destination)
+            if target and target.is_relative_to(runtime / "images") and (label is None or target.is_file()):
+                require(target.is_file() and target.relative_to(runtime).as_posix() in expected,
+                        f"Offline image missing runtime hash in {relative}:{number}: {destination}")
             if label in local_links:
                 expected_file = local_links[label]
                 require(expected_file in expected and target == runtime / expected_file and target.is_file(),

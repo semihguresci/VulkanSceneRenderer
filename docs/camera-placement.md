@@ -27,6 +27,16 @@ opaque and alpha-mask triangle passes from calibrated capture.
    and principal point coordinates scale in each dimension to preserve the
    image rays. Evaluate again after resizing or changing the scene.
 
+| 3D overview | Camera image from **Blocked placement** |
+| --- | --- |
+| ![Two calibrated camera volumes aimed at the selected part in a glTF assembly](images/robotics/camera-placement-overview.png) | ![A green panel hides the target while another red part remains visible](images/robotics/camera-placement-blocked.png) |
+
+The red part still visible on the right has a different instance ID. For
+the selected part, `4027724801`, **Clear placement** gives 44,496 visible
+pixels and **Blocked placement** gives zero. The [Windows replay](#save-and-capture-a-gltf-comparison)
+at revision `18a825b8` confirmed both counts in the exported 1280 × 900
+EXR `InstanceID` channels. Resizing the framebuffer changes the pixel grid.
+
 ### Read glTF visibility results
 
 The **Visible px** column counts exact instance ID samples from the calibrated

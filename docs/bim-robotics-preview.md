@@ -34,8 +34,7 @@ startup with `--timeout SECONDS` if needed.
   Keep the accompanying EXR files, chunk JSONL files, and `labels.json`
   together when moving the dataset.
 - `out/doorway-dataset/replay.jsonl` contains the committed ticks and aligned
-  observations. The example produces eight ticks, four camera frames, three
-  IMU and encoder observations, and two LiDAR scans.
+  observations.
 - `scenario.json`, `camera.json`, `simulation.json`, and `camera-capture/` under
   the output directory retain the inputs and camera artifacts.
 - The runner writes `summary.json` after checking the dataset and replay.
@@ -48,6 +47,26 @@ BIM occurrences. The dataset verifier and replay tool work on the CPU.
 
 ```powershell
 .\BimRoboticsDataset.exe verify out/doorway-dataset/dataset
+```
+
+### Match a camera frame to a scan
+
+The preview runs at 12 ticks per second. Each column below represents one
+row of `replay.jsonl`. Samples are numbered from one. A dash means that the
+sensor produced no sample on that tick.
+
+| Tick | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Camera frame | 1 | — | 2 | — | 3 | — | 4 | — |
+| IMU and encoders | — | 1 | — | — | 2 | — | — | 3 |
+| LiDAR scan | — | — | 1 | — | — | — | 2 | — |
+
+Open the camera recording and select frame **2** in **Dataset Review**.
+It shares tick **2** with the first LiDAR scan. Use the replay's `tick`
+field to join observations. No tick in this example has all three sensors.
+
+```powershell
+.\VulkanSceneRenderer.exe --review-dataset out/doorway-dataset/camera-capture
 ```
 
 ## Replay equipment telemetry on Windows

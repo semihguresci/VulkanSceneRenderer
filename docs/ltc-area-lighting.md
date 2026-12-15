@@ -6,6 +6,15 @@ Forward opaque, deferred and forward transparent lighting use the same helper.
 LTC integrates unoccluded material response; raster or ray-query visibility is
 applied once afterwards. The default is LTC when its lookup tables are valid.
 
+| Unobstructed disk light | Same light with an occluder |
+| --- | --- |
+| ![A broad pool of light on a flat receiver](images/lighting/shadow-disk-deferred-raster-soft-ltc-clear.png) | ![A central block and soft shadow on the same receiver](images/lighting/shadow-disk-deferred-raster-soft-ltc-blocked.png) |
+
+Compare the lower plane in these deferred raster baselines. With the block
+in place, the floor darkens most at its base. The soft transition on either
+side comes from partial visibility of the disk. These captures test the
+combined result. The numerical comparisons below isolate the light integral.
+
 ## Controls
 
 Choose **Area light integration** in Lighting Settings, or use:

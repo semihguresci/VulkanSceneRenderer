@@ -1,10 +1,7 @@
 # Typed texture decoding
 
-Publication scope: the CPU decoder and environment generation backend are
-published together. Typed GPU upload, glTF image selection, texture authoring,
-and their editor controls remain developed locally and need later publication.
-The integration sections and historical checkpoint below describe that full
-local implementation, rather than additional acceptance for this publication.
+See the [capability map](capabilities.md) for packaged features. The
+historical checkpoint below records the earlier CPU-only milestone.
 
 `TextureImageData.h` provides CPU decoding without creating Vulkan objects. The
 caller supplies the material role through `TextureDecodeOptions::isSrgb`, finite
@@ -12,7 +9,7 @@ limits, and the formats its device can sample **and filter**. The returned
 `VkFormat`, `VkComponentMapping`, and tightly packed mip bytes are one contract:
 an uploader must retain all three.
 
-The default limits are 256 MiB encoded bytes, 256 MiB final decoded mip bytes,
+The standalone CPU defaults are 256 MiB encoded bytes, 256 MiB final decoded mip bytes,
 16384 pixels per dimension, and 32 levels. Dimensions, output byte arithmetic,
 container section ranges, and mip counts are checked before output allocation.
 These are data-size limits; STB, libktx, and WebP can allocate additional internal
@@ -125,8 +122,10 @@ All raster and compute consumers receive transfer-to-shader barriers. Image view
 retain component swizzles and expose only allocated levels.
 
 `PrepareGltfTextures` prepares every used color/data role, including undrawn
-variant materials, before live-scene retirement. Its default aggregate output
-budget is 512 MiB; each image remains bounded separately. Equal content and
+variant materials, before live-scene retirement. Local GPU imports use
+the device's 2D extent, format support, buffer size and allocation limits.
+There is no default aggregate decoded cap. See [large texture sets](gltf-texture-ingestion.md#loading-a-large-texture-set)
+for the optional CLI limit. Equal content and
 sampler policies reuse resources; different policies share the same uploaded
 image. Color and data roles retain distinct format/transfer identities. Manual
 file and byte imports use the same precision-preserving decoder. Source image

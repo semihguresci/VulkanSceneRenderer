@@ -1,65 +1,44 @@
 # Renderer PBR Implementation
 
-This document records the renderer's glTF PBR material pipeline, the supported
-features, and the implementation rules for extending it. It is the current
-source of truth for material import, GPU layout, shader evaluation, known
-limitations, and validation.
+The renderer imports glTF material factors, texture references and sampler
+settings into a shared material table. Deferred raster writes opaque and
+alpha-tested surfaces to a G-buffer before lighting. Forward raster shades
+them directly. Both send blended and transmissive surfaces through forward
+order-independent transparency (OIT). See the [feature table](#supported-pbr-features)
+and [extended glTF materials](gltf-extended-materials.md) for individual
+lighting models and their limits.
 
-## Current Status
+## Glass and metal in the same scene
 
-The renderer supports the requested PBR stack:
+![Close view of the chess pieces, polished metal bands and transparent pawn tops in A Beautiful Game](images/readme/a-beautiful-game-detail.jpg)
 
-- Metallic-roughness, normal, emissive, and occlusion maps.
-- `KHR_materials_specular`.
-- `KHR_materials_clearcoat`.
-- `KHR_materials_sheen`.
-- `KHR_materials_transmission` plus `KHR_materials_volume`.
-- `KHR_materials_iridescence`.
-- `KHR_materials_dispersion`.
-- Multiple-scattering compensation for specular IBL.
+*Forward raster with temporal anti-aliasing, 1920 × 1080, frame 256.
+A Beautiful Game by Moeen Sayed and Mujtaba Sayed, glTF conversion by Ed Mackey.
+[Full credits and CC BY 4.0 license](images/readme/README.md#models-and-credits).*
 
-The renderer is deferred-first. Opaque and alpha-mask materials write a compact
-G-buffer; transparent and transmission materials use the forward/OIT path where
-the full object material data is available. This is the most important design
-constraint when adding new material features.
+The two rectangular lights make the highlights on the metal trim easy to
+follow. Look at the rounded pawn tops for transmission. The prepared glTF
+uses both `KHR_materials_transmission` and `KHR_materials_volume` on
+`Pawn_Top_White` and `Pawn_Top_Black`. Both materials have a transmission
+factor of 1 and a thickness factor of about 0.22.
 
-## Plan Review
+The [transparent shader](../shaders/forward_transparent.slang) samples the
+opaque HDR image along an estimated refracted direction and falls back to
+the environment when needed. This screen-space approximation cannot recover
+occluded surfaces or trace a second pane of glass behind the first. The
+[reference path tracer](reference-path-tracing.md) also has limits on the
+solid-glass paths in this scene.
 
-The proposed plan is directionally correct:
-
-- Use an uber-shader style material path instead of one shader per glTF
-  extension.
-- Keep textures bindless so glTF materials can reference different textures
-  without rebinding descriptors per draw.
-- Split reusable Slang code into material evaluation, BRDF, normal mapping,
-  IBL, and shared data-layout includes.
-- Keep opaque, masked, and blended materials as pipeline buckets rather than
-  creating a pipeline for each material feature.
-- Treat glTF PBR as a layered material model: base metallic-roughness plus
-  optional specular, clearcoat, sheen, transmission, volume, iridescence, IOR,
-  emissive strength, and unlit behavior.
-
-The parts that need adjustment for this renderer:
-
-- The renderer is currently deferred-first, not Forward+. Opaque and alpha-mask
-  objects write a G-buffer, then lighting is applied in deferred passes.
-  Transparent materials use a forward path with OIT.
-- Material data is stored in a `GpuMaterial` SSBO. Per-object `ObjectData`
-  carries transform data, normal matrix, bounds, and an `objectInfo` vector.
-- Descriptor sets already group scene data and bindless textures together in
-  the scene descriptor set. Do not redesign descriptor ownership without also
-  updating `SceneManager`, `FrameResourceManager`, and pipeline layouts.
-- Transmission must not be named or treated as generic refraction. glTF
-  `KHR_materials_transmission` is a thin-surface transmission factor. True
-  volume behavior comes from `KHR_materials_volume`, where thickness and
-  attenuation are applied.
-- Opaque deferred shading stores compact per-pixel channels plus material
-  metadata. Lighting reads sampled material properties, including the clearcoat
-  normal, from the G-buffer and fetches `GpuMaterial` for additional factors.
+To reproduce the view, put the [prepared scene](images/readme/scenes/ABeautifulGame-studio-prepared.gltf)
+beside the pinned model's original buffer and textures. Follow the
+[gallery capture instructions](images/readme/README.md#capture-and-reproduction)
+with the [two-camera sequence](images/readme/grades/chess-prepared-studio-capture.json).
+Use the second view at frame 256. The [capture settings](images/readme/capture-settings.json)
+record the native arguments and output hash for `a-beautiful-game-detail.jpg`.
 
 ## Current Renderer Shape
 
-Frame order:
+The deferred raster frame follows this general order.
 
 ```text
 Depth prepass
@@ -127,8 +106,9 @@ Scene object/draw
 ```
 
 `ObjectData` carries transform data, the normal matrix, bounding sphere, and a
-packed object metadata vector. `objectInfo.x` is the material index; `yzw` are
-reserved for future per-object draw metadata. Full material factors, texture
+packed object metadata vector. `objectInfo.x` is the material index. The
+remaining fields hold object flags, a pick ID source mask and an optional
+semantic or material class ID. Full material factors, texture
 indices, and feature flags live in `GpuMaterial`. This keeps draw submission
 object-index based while allowing many objects to share the same uploaded
 material record.
@@ -344,15 +324,13 @@ IBL remains required:
 
 ## Supported PBR Features
 
-Current renderer support for the requested PBR stack:
-
 | Feature | Current support |
 |---|---|
 | Metallic-roughness | Core glTF factors and packed G/B metallic-roughness texture in deferred and forward paths |
 | Normal | Tangent-space normal map with scale and double-sided face correction |
 | Emissive | Emissive texture/factor plus `KHR_materials_emissive_strength` |
 | Occlusion | R-channel occlusion texture with `occlusionStrength`, combined with GTAO in deferred lighting |
-| Specular | `KHR_materials_specular` intensity/color import; forward keeps color F0, deferred stores per-pixel dielectric F0 color in a dedicated specular G-buffer attachment |
+| Specular | `KHR_materials_specular` intensity and color import. Forward keeps color F0 and deferred stores per-pixel dielectric F0 in a dedicated G-buffer attachment |
 | Clearcoat | Sampled factor and roughness with an independent normal for direct and environment specular in Deferred and Forward raster shading |
 | Sheen | Sampled color/roughness with grazing-angle cloth approximation in deferred and forward direct/environment lighting |
 | Transmission + volume | Screen-space sampling of the opaque HDR scene, with roughness, Fresnel, thickness texture/factor, IOR, and Beer-Lambert absorption in both raster modes |
@@ -575,69 +553,20 @@ The importer should:
 
 ## Debug Views
 
-Recommended debug output modes:
+Use **Overview** in deferred raster mode to locate the affected buffer.
+Then isolate one part of the material at a time with the
+[display modes](../src/utility/GuiManager.cpp).
 
-- Base color.
-- Normal.
-- Metallic.
-- Roughness.
-- AO.
-- Emissive.
-- Specular/F0.
-- Clearcoat.
-- Sheen.
-- Transmission.
-- Thickness/volume absorption.
-- IOR.
-- Alpha.
-- Diffuse only.
-- Specular only.
-- IBL only.
+| Symptom | Inspect | What to check |
+| --- | --- | --- |
+| A base texture looks too dark | **Albedo** and **Emissive** | Verify the texture slot and [color versus data role](gltf-texture-ingestion.md) before adjusting exposure. |
+| A variant seems to remove a surface | **Depth** and **Normals** | If depth is unchanged, check the normal map's UV set and tangent frame. The [shared triangle example](gltf-material-variants.md#switching-normal-maps-on-shared-geometry) shows this case. |
+| A highlight has the wrong width | **Material** and **Lit** | Check the packed metallic and roughness channels, then compare the reflection under the same lighting. |
+| Glass obscures the scene | **Transparency** and **Revealage** | Inspect OIT accumulation and the fraction of background still visible. For a cutout, check [mask coverage and ray shadows](gltf-texture-ingestion.md#replacing-a-mask-texture-during-rendering) instead. |
 
-These views are more valuable than trying to visually inspect every extension
-through final lit output.
-
-## Implementation Roadmap
-
-Phase 1 - Stabilize current PBR:
-
-- Keep shared `ObjectBuffer` in `object_data_common.slang`.
-- Keep shared `GpuMaterial` in `material_data_common.slang`.
-- Keep shared material helpers in `pbr_material_common.slang`.
-- Keep transmission terminology in CPU and shader fields.
-- Build sample-model tests for imported extension factors and texture indices.
-
-Phase 2 - Improve correctness:
-
-- MikkTSpace tangent generation is used for glTF assets without trustworthy
-  tangents, with the deterministic geometry path kept as a degenerate fallback.
-- `KHR_texture_transform` and alternate texture coordinate handling are applied
-  to non-core extension textures, including specular, transmission, clearcoat,
-  sheen, volume, and iridescence texture slots.
-- Colored specular propagation for texture-sourced F0 uses the dedicated
-  deferred specular/F0 G-buffer attachment.
-- Add reference scene screenshots for Khronos sample models.
-
-Phase 3 - Material SSBO (complete):
-
-- Material data is split out of `ObjectData` into a `GpuMaterial` SSBO.
-- `ObjectData.objectInfo.x` stores the material index per object/draw.
-- Draw shaders fetch `GpuMaterial` through `uMaterials[objectInfo.x]`.
-- Feature flags live in the material record. Deferred directional, point, and
-  tiled light passes now decode the G-buffer material index and fetch the same
-  material record.
-
-Phase 4 - Raster glass
-
-- Sample the opaque HDR background for thin transmission and use thickness
-  and IOR to estimate displacement for closed volumes.
-- Trace independent color channels only when volume dispersion is authored.
-
-Phase 5 - Optimization:
-
-- Profile branch divergence in the uber-shader.
-- Add coarse shader permutations only where profiling proves value.
-- Consider compact 16-bit or packed material fields after correctness is stable.
+These modes do not expose a separate view for every glTF layer. To isolate
+a layer such as sheen, keep the camera, lighting and exposure fixed and
+compare with the same material at zero sheen color.
 
 ## Validation Checklist
 
@@ -673,7 +602,7 @@ Anisotropy and diffuse transmission use the shared extended-material math in
 forward, deferred, transparent and DDGI hit shading. Deferred rendering replays
 opaque coverage into two lazy auxiliary attachments and stores transmission
 color premultiplied by its factor for MSAA resolve. See
-[extended glTF materials](gltf-extended-materials.md) for the 1040-byte material
+[extended glTF materials](gltf-extended-materials.md) for the 1216-byte material
 layout, texture roles, zero-factor behavior, approximations and validation
 checkpoints.
 

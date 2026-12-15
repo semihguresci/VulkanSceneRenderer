@@ -8,19 +8,6 @@ headings use radians about +Z.
 
 ## Plan a route
 
-Build the tools with physics enabled. Use a fresh directory for each output.
-The source namespace must match the namespace used to discover canonical
-BIM entity IDs.
-
-```powershell
-cmake --build out/build/windows-release --target BimRoboticsFleet BimRoboticsScene
-$bin = 'out/build/windows-release'
-$model = 'tests/fixtures/robotics/inspection-route-rooms.ifc'
-& "$bin/BimRoboticsScene.exe" $model 'out/inspection-scene.json' rooms
-& "$bin/BimRoboticsFleet.exe" plan-inspection $model 'inspection-request.json' 'out/inspection-plan' rooms
-& "$bin/BimRoboticsFleet.exe" $model 'out/inspection-plan/mission.json' 'out/inspection-run' rooms
-```
-
 Save this example as `inspection-request.json` to test the two-room fixture.
 Look up `entityId` values and door IDs in the scene manifest for another model.
 
@@ -51,6 +38,19 @@ Look up `entityId` values and door IDs in the scene manifest for another model.
   "maxStops": 2,
   "seed": 104729
 }
+```
+
+Build the tools with physics enabled. Use a fresh directory for each output.
+The source namespace must match the namespace used to discover canonical
+BIM entity IDs.
+
+```powershell
+cmake --build out/build/windows-release --target BimRoboticsFleet BimRoboticsScene
+$bin = 'out/build/windows-release'
+$model = 'tests/fixtures/robotics/inspection-route-rooms.ifc'
+& "$bin/BimRoboticsScene.exe" $model 'out/inspection-scene.json' rooms
+& "$bin/BimRoboticsFleet.exe" plan-inspection $model 'inspection-request.json' 'out/inspection-plan' rooms
+& "$bin/BimRoboticsFleet.exe" $model 'out/inspection-plan/mission.json' 'out/inspection-run' rooms
 ```
 
 | Input | Effect |
@@ -98,6 +98,27 @@ per-stop evidence, and reasons for unmet targets. Each camera pose comes from
 the committed pose and tick in `telemetry.json`. The report counts a target as
 achieved when the reached camera meets the sampled visibility rule and the
 image contains that target's instance ID.
+
+For the open-door request above, the robot travelled 2.19 m of the planned
+2.20 m. Each 65 × 49 image confirms one target. The last two columns give
+the pixel counts for each GUID suffix.
+
+| Stop | Tick | `…0117` (ID 5) | `…0127` (ID 6) |
+| --- | ---: | ---: | ---: |
+| 1 | 63 | 667 | 0 |
+| 2 | 290 | 0 | 289 |
+
+Inspect the matching rows from the repository root. The sampled fraction
+measures visible surface coverage, so it can differ from the fraction of
+image pixels occupied by the target.
+
+```powershell
+$inspection = (Get-Content -Raw out/inspection-run/report.json | ConvertFrom-Json).inspection
+foreach ($capture in $inspection.captures) {
+    $capture.targets | Select-Object @{Name='tick'; Expression={$capture.tick}},
+        instanceId, pixelCount, sampledVisibleFraction, achieved
+}
+```
 
 The capture uses a CPU pinhole raycast against the supported opaque IFC
 triangle snapshot, with the same door state as the fleet. Each stop saves a
