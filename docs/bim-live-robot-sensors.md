@@ -14,6 +14,18 @@ selection and transform tools. Open **Tool settings** for coordinate space,
 axis constraints, navigation, and snapping. The camera menu next to the
 orientation cube switches projection and selects top, bottom, and side views.
 
+![Green robot marker and blue camera volume in the inspection room, with RGB, depth and LiDAR readings in the right dock](images/readme/robot-sensors-docked.png)
+
+Follow the blue camera volume through the opening to see which surfaces the
+robot faces. In **Split**, the two images on the right show those surfaces in
+color and axial depth. In this sample, 64 of 96 LiDAR rays returned a hit and
+the nearest was 1.52 m away. That minimum spans the scan, so it can differ
+from the depth at the center of the image.
+
+The [gallery capture](images/readme/README.md#docked-editor-captures) uses
+256 path-traced samples per pixel for the room. The demo below uses deferred
+rasterization. Both display the simulator's RGB and depth in the dock.
+
 ## Run the inspection-room demo
 
 Build `VulkanSceneRenderer` and `BimRoboticsSim` in a Release build with
@@ -203,6 +215,37 @@ preview images and their staging buffers across in-flight slots.
 memory is measured separately in the native regression. Previews fit within
 1280 × 720 in decoded pixels. Camera tiles and positioned video panels use
 the source display aspect and rotation when they fit the image.
+
+<details>
+<summary>Inspect a recording gap beside a live camera</summary>
+
+![Camera player with three numbered test charts and a blank robot-a front tile marked Gap](images/robotics/camera-session-gap.png)
+
+At 2.385 s on the session clock, **robot-a/front** has no covering frame.
+Its tile is blank and reads **Gap**. **robot-a/rear** still has an image.
+The live **robot-b/front** chart and the recorded **robot-b/survey** tile
+are **Unsynchronized**. Their frame numbers cannot establish exposure
+times relative to the session clock.
+
+This capture comes from the [Windows camera workspace test](../tests/validation/camera_workspace_windows_runtime_regression.py)
+at revision `1e51857f`. It uses local test patterns. To repeat it, use a
+Visual Studio developer PowerShell with a Ninja Release build configured
+with `ENABLE_VIDEO_DECODER=ON` and `ENABLE_VIDEO_ENCODER=ON`. Install the
+Vulkan validation layer and Python's Pillow package. Put MediaMTX, FFmpeg
+with `libx264`, and ffprobe on PATH.
+
+```powershell
+python -B tests/validation/camera_workspace_windows_runtime_regression.py `
+    --build-dir out/build/windows-release --output-dir out/camera-player-proof `
+    --mediamtx (Get-Command mediamtx.exe).Source --ffmpeg (Get-Command ffmpeg.exe).Source `
+    --ffprobe (Get-Command ffprobe.exe).Source
+```
+
+In the generated `camera-workspace-*` directory, compare
+`archive/editor/archive-gap.png` with `archive.healthInGap` and
+`archive.unsynchronizedStatus` in `results.json`.
+
+</details>
 
 ### Enable hardware video
 

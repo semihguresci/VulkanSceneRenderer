@@ -1,7 +1,25 @@
 # Project Overview
 
-VulkanSceneRenderer is focused on modern real-time Vulkan rendering for glTF
-scenes, BIM sidecar models, and renderer experimentation.
+VulkanSceneRenderer is a C++23 editor for glTF scenes, BIM coordination,
+surveyed sites and robot camera simulation. Start with the
+[workflow index](README.md) or [build the desktop app](build-and-test.md).
+
+![Tekla House in the docked workspace, with IFC floor lines drawn at the model elevations](images/readme/editor-docked.png)
+
+In this path-traced view, the colored lines follow the IFC floor levels.
+Open [Scene Controls](current-editor-controls.md) to switch renderers.
+Move the camera to compare the same levels from above or from the side.
+
+## What to try
+
+| [Inspect a building section](images/readme/README.md#traced-bim-plans-and-elevations) | [Review ground coverage](scan-to-bim-replay.md#move-and-inspect-the-workspace) |
+| --- | --- |
+| ![Vertical cut through the pavilion and its teal storey lines](images/readme/bim-section-ray.png) | ![Surveyed terrain below separate white IFC building shells in Belval](images/gaussian/district-visible.png) |
+| Follow the cut through the slabs. The plan lines preserve the authored storey elevations. | Hide the Gaussian capture to separate the surveyed surface from the building shells. For textured elevations, [walk through the campus](belval-district-map.md#walk-through-the-campus). |
+
+Use [Save As](gltf-scene-export.md) for glTF content edits. Save a
+[review project](review-project-format.md) to preserve viewpoints,
+measurements, notes and the links to the source assets.
 
 ## Features
 
@@ -12,7 +30,8 @@ scenes, BIM sidecar models, and renderer experimentation.
 - Sidecar loading for `.bim`, STEP IFC tessellation and swept-solid samples,
   IFC5 IFCX JSON meshes, USD/USDA/USDC/USDZ mesh content, and glTF/GLB
   fallback content through a dedicated BIM render path.
-- Deferred opaque rendering plus forward transparent rendering with OIT.
+- Forward and deferred rasterization, order-independent transparency,
+  [Vulkan ray tracing and progressive path tracing](reference-path-tracing.md).
 - PBR material support, normal maps, alpha masks, emissive textures, and
   MaterialX integration.
 - Reverse-Z depth, negative-height scene viewports, cascaded shadows, tiled
@@ -37,8 +56,7 @@ scenes, BIM sidecar models, and renderer experimentation.
   generated, or downloaded by CMake.
 - `cmake/` - dependency grouping, shader compilation, model generation, and
   asset-copy targets.
-- `docs/` - renderer conventions, architecture notes, lighting plans, the
-  realistic rendering pipeline roadmap, and feature specifications.
+- `docs/` - illustrated workflows, architecture, reference formats and validation results.
 - `tests/` - CTest/GTest test targets.
 
 ## Naming

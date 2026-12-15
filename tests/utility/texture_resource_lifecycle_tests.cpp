@@ -58,6 +58,46 @@ struct Fixture {
   }
   void trim() {archive.images.resize(1);archive.textures.resize(1);archive.samplers.resize(1);evaluated=archive;runtime=runtime.copyPrefix(1);}
 };
+TEST(TextureResourceLifecycle, LoadSizesSnapshotFromInlineAndEmbeddedImagesInBothDomains) {
+  Fixture f;
+  f.archive.buffers.emplace_back().data.resize(256);
+  auto& slice = f.archive.bufferViews.emplace_back();
+  slice.buffer = 0;
+  slice.byteOffset = 16;
+  slice.byteLength = 96;
+  f.archive.images.front().bufferView = 0;
+  f.evaluated = f.archive;
+  const auto limits = TextureResourceLoadLimits(f.view());
+  const TextureResourceLifecycleLimits base;
+  EXPECT_EQ(limits.maxOwnedBytes, base.maxOwnedBytes + 2 * (96 + 4) * 2);
+  EXPECT_EQ(limits.maxWork, base.maxWork + 3 * (96 + 4) * 2);
+  EXPECT_EQ(limits.maxRows, base.maxRows);
+  auto staged = sealedPrepare({}, f.view(), limits);
+  ASSERT_TRUE(ExchangeTextureResourceLifecycle(staged, f.generation, f.view()));
+  EXPECT_TRUE(f.generation->matches(f.view()));
+  f.archive.buffers.front().data[33] = 9;
+  EXPECT_FALSE(f.generation->matches(f.view()));
+}
+
+TEST(TextureResourceLifecycle, LoadChecksEmbeddedRangesAndBoundsAliasedBacking) {
+  Fixture f;
+  f.archive.buffers.emplace_back().data.resize(64);
+  auto& slice = f.archive.bufferViews.emplace_back();
+  slice.buffer = 0;
+  slice.byteLength = 64;
+  f.archive.images.front().bufferView = 0;
+  f.archive.images.resize(10, f.archive.images.front());
+  EXPECT_EQ(TextureResourceLoadLimits(f.view()).maxOwnedBytes,
+      TextureResourceLifecycleLimits{}.maxOwnedBytes + 2 * (64 + 40 + 4));
+  for (auto& image : f.archive.images) image.image.resize(64);
+  const auto limits = TextureResourceLoadLimits(f.view());
+  EXPECT_EQ(limits.maxOwnedBytes, TextureResourceLifecycleLimits{}.maxOwnedBytes + 2 * (640 + 640 + 4));
+  auto staged = sealedPrepare({}, f.view(), limits);
+  ASSERT_TRUE(ExchangeTextureResourceLifecycle(staged, f.generation, f.view()));
+  slice.byteOffset = 1;
+  EXPECT_THROW((void)TextureResourceLoadLimits(f.view()), std::invalid_argument);
+}
+
 struct Roles {
   std::vector<uint32_t> aColor,aData,eColor,eData;
   std::vector<int32_t> mapping;

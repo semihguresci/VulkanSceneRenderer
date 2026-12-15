@@ -1,7 +1,9 @@
 # Scan-to-BIM replay on real sites
 
-The Belval district case uses a 1.5 × 1.5 km capture with 970,755 measured
-terrain samples in streamed Gaussian tiles. The site frame is EPSG:2169
+The Belval district case uses a 1.5 × 1.5 km capture with 8,736,795
+full-resolution terrain splats. The [tile baker](gaussian-tile-manifest.md#reproduce-the-belval-flight)
+preserves 1,859,199 measured elevations, interpolates the remaining heights
+and samples the aerial photo at 0.5 m. The site frame is EPSG:2169
 with EPSG:9895 heights. The editable IFC test sill is in that frame. The
 district building shells preserve the source vertical-reference uncertainty.
 The separate aerial photomesh contains roof and façade textures for the
@@ -14,6 +16,16 @@ or explicit material proxies. The camera-aligned Nikon photographs were
 withheld when preparing both splat variants. [ETH3D dataset and license](https://www.eth3d.net/) · [Calibration and scan documentation](https://www.eth3d.net/documentation)
 
 ## Move and inspect the workspace
+
+| Gaussian capture hidden | Gaussian capture visible |
+| --- | --- |
+| ![IFC shells at the overview camera](images/gaussian/district-hidden.png) | ![The same camera with the surveyed terrain enabled](images/gaussian/district-visible.png) |
+
+The [tile replay](gaussian-tile-manifest.md#reproduce-the-belval-flight)
+holds the camera and IFC visibility fixed. Enabling the ground capture
+changed 20.13% of viewport pixels above a 3/255 threshold in this deferred
+run of the original 1.5 m fixture (`--legacy`). That establishes a visible contribution. Use the
+[independent survey checks](belval-capture-accuracy.md) to assess placement.
 
 Open the streamed district with **IFC Sources → Workspace → Open workspace**.
 Keep the `.vsrfederation`, tile hierarchy, IFC sources and other referenced

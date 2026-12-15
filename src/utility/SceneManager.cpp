@@ -109,6 +109,11 @@ container::geometry::GltfLoadResult prepareSceneGltfAsset(
     const std::filesystem::path& path,
     container::geometry::gltf::LoadOptions options) {
   options.retainEncodedImages = true;
+  if (!options.requireSelfContained) {
+    options.maxRetainedImageBytes = std::numeric_limits<int>::max();
+    if (!options.maxGaussianDecodedBytes && options.maxInputBytes == std::numeric_limits<uintmax_t>::max())
+      options.maxGaussianDecodedBytes = std::numeric_limits<size_t>::max();
+  }
   auto result = container::geometry::gltf::LoadModelWithSource(
       container::util::pathToUtf8(path), options);
   (void)container::renderer::readGltfLightReceiverCollections(result.gltfModel, path);
@@ -3205,10 +3210,12 @@ bool SceneManager::sourceResourceActive(TextureResourceSelection selected) const
   return selected.row<count && (mask->empty() || (mask->size()==count && (*mask)[selected.row]==1));
 }
 
-void SceneManager::refreshTextureResourceLifecycle(container::util::ResourceRetirementPolicy policy,uint64_t maxBytes,
+void SceneManager::refreshTextureResourceLifecycle(container::util::ResourceRetirementPolicy policy,std::optional<uint64_t> maxCpuBytes,
     const container::geometry::gltf::AnimationPlayer* player) const {
   auto view=textureResourceLifecycleView();
   if(textureResourceLifecycle_ && textureResourceLifecycle_->matches(view) && materialResourceDependenciesValid(player)) return;
+  auto limits=TextureResourceLoadLimits(view);
+  uint64_t maxBytes=maxCpuBytes.value_or(limits.maxOwnedBytes);
   uint64_t phaseBytes{};
   std::optional<SourceResourcePhaseTable> nextA,nextE;
   const auto normalize=[&](const SourceResourcePhaseTable& current,const tinygltf::Model& source,
@@ -3228,7 +3235,7 @@ void SceneManager::refreshTextureResourceLifecycle(container::util::ResourceReti
   if(nextE) {view.evaluated.imageActive=nextE->images;view.evaluated.textureActive=nextE->textures;view.evaluated.samplerActive=nextE->samplers;}
   if(phaseBytes>=maxBytes) throw std::length_error("Texture resource synchronization has no remaining CPU budget");
   maxBytes-=phaseBytes;
-  TextureResourceLifecycleLimits limits;limits.retirementPolicy=policy;limits.maxOwnedBytes=maxBytes;
+  limits.retirementPolicy=policy;limits.maxOwnedBytes=maxBytes;
   auto staged=textureResourceLifecycle_?ReconcileTextureResourceLifecycle(textureResourceLifecycle_,view,limits):
       PrepareTextureResourceLifecycle(textureResourceLifecycle_,view,limits);
   if(staged.ownedBytes()>=maxBytes) throw std::length_error("Texture resource synchronization exceeds its CPU budget");
@@ -3473,6 +3480,8 @@ void SceneManager::loadGltfAssets(int requestedScene,
       }
       if(preparedTextures->textureCount!=gltfModel_.textures.size())
         throw std::runtime_error("Prepared glTF texture identity table differs from the source");
+      if (container::material::CountPreparedGltfTextureResources(*preparedTextures) > textureDescriptorCapacity_)
+        throw std::runtime_error("Incoming glTF textures exceed the scene image descriptor capacity");
       auto imageToTexture = container::material::UploadPreparedGltfTextures(
           *preparedTextures, textureManager_, [this](const container::material::PreparedGltfTextureImage& image) {
             return allocationManager_->createTextureFromImageData(image.contentKey, image.image,
@@ -4016,7 +4025,7 @@ void SceneManager::uploadMaterialBuffer() {
   }
 }
 
-void SceneManager::uploadTextureMetadataBuffer(uint64_t maxLogicalCpuBytes) {
+void SceneManager::uploadTextureMetadataBuffer(std::optional<uint64_t> maxLogicalCpuBytes) {
   ensureTextureSamplingFallback();
   const std::array inherited{textureImageOwnership_};
   auto ownership=container::material::PrepareTextureImageOwnership(textureManager_,*allocationManager_,inherited);

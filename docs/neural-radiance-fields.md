@@ -77,26 +77,121 @@ relative path remains portable.
 
 ## Held-out validation
 
-For a reproducible indoor and outdoor comparison, download the Room and
-Fortress TensoRF output archives from [NerfBaselines LLFF](https://nerfbaselines.github.io/llff).
-Extract each archive and use
-[the benchmark baker](../tests/validation/bake_llff_tensorf_reference.py)
-with `--scene room` or `--scene fortress`. The bake includes three calibrated
-held-out views, their original network renders and photos, and CPU grid renders.
-Pass the two output directories as repeated `--benchmark` arguments to
-[the Windows Vulkan regression](../tests/validation/bim_nerf_windows_runtime_regression.py).
-Run once for each `--technique` (`forward-raster` and `deferred-raster`).
+Use the direct CPU render to check the original network and camera calibration.
+Compare the CPU grid with that source to measure what the bake loses. Compare
+Vulkan with the CPU grid to check the renderer independently of bake quality.
 
-At 336 × 252 on an RTX 2080 SUPER, both techniques agreed with the CPU
-grid renderer to 54.2–59.2 dB PSNR for Room and 65.3–68.3 dB for Fortress.
-Against the original TensoRF renders, PSNR was 16.8–19.3 dB for Room and
-13.9–17.7 dB for Fortress, reflecting the finite grid and view-independent
-bake. Measured field GPU time ranged from about 3–5 ms for Room and
-11–13 ms for Fortress. Each field used 49.88 MiB of sample storage and
-peak sampled device-local allocations for the editor were about 1.38 GiB.
-The unsupported-direction test matched the BIM-only fallback. The analytic
-fixture also checks extinction, opaque depth, clipping, BIM selection,
-high-resolution camera calibration and workspace reopen.
+### Prepare the same six views
+
+Save the NerfBaselines TensoRF archives for
+[Fortress](https://huggingface.co/nerfbaselines/nerfbaselines/resolve/main/tensorf/llff/fortress.zip)
+and [Room](https://huggingface.co/nerfbaselines/nerfbaselines/resolve/main/tensorf/llff/room.zip)
+as `data/fortress.zip` and `data/room.zip`. Run from the repository root.
+The CPU checks used Python 3.13, CPU PyTorch 2.15, NumPy 2.4 and Pillow 12.
+
+Each archive has six cameras. This PowerShell example uses Windows
+`tar.exe` to extract just the three views per scene measured below.
+Use new directories so other camera files do not change the numbering.
+
+```powershell
+$views = @{
+    fortress = 'image000', 'image024', 'image040'
+    room = 'DJI_20200226_143850_006', 'DJI_20200226_143926_241', 'DJI_20200226_143948_113'
+}
+foreach ($scene in $views.Keys) {
+    $files = @('checkpoint/metadata.json', 'checkpoint/tensorf.th')
+    foreach ($id in $views[$scene]) {
+        $files += "predictions/cameras/images_4/$id.npz"
+        $files += "predictions/color/images_4/$id.png", "predictions/gt-color/images_4/$id.png"
+    }
+    New-Item -ItemType Directory -Path "out/llff/$scene" -ErrorAction Stop
+    tar.exe -xf "data/$scene.zip" -C "out/llff/$scene" @files
+    if ($LASTEXITCODE -ne 0) { throw "Extraction failed for $scene" }
+}
+```
+
+### Render the original TensoRF checkpoint
+
+The [offline renderer](../tests/validation/render_llff_tensorf_reference.py)
+evaluates the LLFF TensorVMSplit checkpoint at calibrated pixel centers. It
+integrates along each ray in normalized device coordinates (NDC), passes
+the ray direction to the color network and accumulates sRGB on black.
+The published predictions and photographs are read only after rendering,
+when `--compare` is set.
+
+```powershell
+python -B tests/validation/render_llff_tensorf_reference.py out/llff/fortress out/direct/fortress `
+    --scene fortress --compare --threads 4
+```
+
+Open `held-out-2-direct.png` for `image024`. To render just that view, add
+`--cameras 2` and use a new output directory. Camera indices start at one
+in sorted file order. With the full archive, use `--cameras 1 4 6` for the
+same three views. Lower `--chunk` from 96 rays to reduce working memory.
+
+At 336 × 252 the three Fortress frames took 120–128 seconds each on four
+CPU threads with 2,311 samples per ray. In `comparison.json`,
+`nativePixelCentres` compares the float render with matching pixels in the
+1008 × 756 predictions. Agreement was 52.89–52.91 dB PSNR. The main scores
+use Lanczos reduction of the published images for consistency with the
+grid benchmark. They were 34.39–36.97 dB against the predictions and
+31.31–31.77 dB against the photos. Filtering the reference mixes neighboring
+pixels, while the direct render traces one ray per output pixel.
+
+### Bake for the IFC viewport
+
+The [benchmark baker](../tests/validation/bake_llff_tensorf_reference.py)
+writes a `.vsrnerf` field, `site.json`, CPU grid renders and `comparison.json`.
+The manifest uses a synthetic site placement. The default 192 × 144 × 151
+grid uses 63.70 MiB. To avoid dark fringes from trilinear filtering, the
+baker assigns empty vertices a density-weighted average of the occupied
+colors in their 3 × 3 × 3 neighborhood. This one-vertex halo leaves density
+and occupied colors unchanged. `--legacy` restores black empty vertices and
+the 152 × 112 × 192 default. `--dimensions X Y Z` overrides either resolution.
+
+```powershell
+foreach ($scene in 'fortress', 'room') {
+    python -B tests/validation/bake_llff_tensorf_reference.py "out/llff/$scene" "out/grid/$scene" --scene $scene
+    python -B tests/validation/bake_llff_tensorf_reference.py "out/llff/$scene" "out/legacy/$scene" --scene $scene --legacy
+}
+```
+
+Run the [Windows Vulkan regression](../tests/validation/bim_nerf_windows_runtime_regression.py)
+in a Visual Studio developer shell with a Ninja Release build, Vulkan
+validation layers and Python OpenCV with OpenEXR support.
+
+```powershell
+python -B tests/validation/bim_nerf_windows_runtime_regression.py `
+    --build-dir out/build/windows-release --output-dir out/nerf-proof `
+    --technique forward-raster --benchmark out/grid/fortress --benchmark out/grid/room
+```
+
+Each scene's `gpu-comparison.json` records the results. Use
+`--technique deferred-raster` to check the other path. The table shows
+336 × 252 results from Forward raster on an RTX 2080 SUPER. Both CPU
+columns measure PSNR against the published prediction. The GPU column
+measures PSNR against the default CPU grid. Coverage counts pixels with
+at least 95% accumulated opacity.
+
+| Scene | View | Legacy CPU (dB) | Default CPU (dB) | GPU vs CPU (dB) | Coverage |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Fortress | `image000` | 17.66 | 19.28 | 74.18 | 94.8% |
+| Fortress | `image024` | 13.86 | 17.69 | 73.05 | 85.2% |
+| Fortress | `image040` | 14.77 | 20.39 | 75.88 | 89.7% |
+| Room | `DJI_20200226_143850_006` | 19.29 | 20.02 | 67.48 | 88.2% |
+| Room | `DJI_20200226_143926_241` | 16.80 | 18.28 | 67.29 | 87.8% |
+| Room | `DJI_20200226_143948_113` | 18.06 | 19.20 | 62.24 | 86.4% |
+
+For `image024`, the CPU grid scored 21.29 dB on covered pixels alone.
+The box spans `(-4, -3, -9)` to `(4, 3, -1)` in reconstruction units and
+cuts off distant content. This bake also samples a single central viewing
+direction and stores linear RGB. Fine detail and view-dependent appearance
+can differ even where GPU and CPU grid renders agree closely.
+
+With Vulkan validation enabled, median field pass times per view ranged
+from 24.0 to 33.9 ms for Fortress and 19.8 to 25.5 ms for Room. Peak sampled
+device-local allocation for the editor was 1.39 GiB. These timings describe
+the validation run and can vary with other workloads.
 
 ## Version 1 package layout
 

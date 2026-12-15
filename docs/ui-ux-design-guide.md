@@ -1,25 +1,26 @@
 # VulkanSceneRenderer UI UX Design Guide
 
-Version 1.1 | 28 October 2026 | Audience: designers and application contributors
+For designers and application contributors · Revised 15 December 2026
 
 ## 1 Purpose and authority
 
-Design one professional desktop application that makes the renderer's existing scene, BIM, lighting, animation, physics, volume and diagnostic workflows discoverable. The viewport remains central, with contextual tools around it. A material inspector alone does not represent this application.
+Keep the viewport central across scene editing, BIM review, lighting,
+animation, physics, volumes and diagnostics. The docked panels share one
+engine, selection and undo history. Use Dear ImGui and GLFW for the desktop
+shell and permissively licensed components for extensions. Keep Qt out of
+the application.
 
-This guide is the design reference for future UI work. It specifies the intended experience, component rules, feature placement and acceptance gates. It does not claim that a redesigned shell, docking, multiple views or the remaining authoring features already ship. The repository and recorded runtime validation remain authoritative for implementation status.
-
-**User requirements:** cover previously developed features and UI elements; adopt familiar designs from successful editor software; use open source libraries with permissive licenses; do not use Qt. This framework decision supersedes the earlier Qt direction in [Player and Editor UX Plan](player-editor-ux-plan.md). Preserve that plan's shared engine, Editor and Player modes, reversible commands and future view ownership model.
-
-The earlier in-chat mockup was an HTML/CSS/JavaScript interaction concept for materials. It was neither a screenshot nor a replacement UI implementation. Its narrow feature coverage and simulated rendering must not become the specification for this redesign.
-
-Use these status labels in design reviews:
+Use [editor controls](current-editor-controls.md) to find a command and the
+[capability map](capabilities.md) to check its validation history. The
+layouts and component rules below guide future changes. Distinguish the
+following states during a design review.
 
 | Status | Meaning |
 | --- | --- |
 | Existing | A corresponding implementation or current UI route is present in the inspected worktree. Release validation still needs its own evidence. |
-| Integration | Source work is being connected or tested; do not present it as a completed release feature. |
-| Proposed UI | A new presentation of existing capabilities, including docking and workspace layouts. |
-| Planned capability | The underlying feature is incomplete or absent. Show it in planning material, not as a working control. |
+| Integration | Source work is being connected or tested. |
+| Proposed UI | A new presentation of existing capabilities, such as a workspace preset. |
+| Planned capability | The underlying feature is incomplete or absent. Keep examples clearly labeled in design material. |
 
 ## 2 Permissive library architecture
 
@@ -27,7 +28,7 @@ Retain the existing C++ Vulkan application and its GLFW and Dear ImGui integrati
 
 | Library | Role | Verified upstream license | Adoption rule |
 | --- | --- | --- | --- |
-| Dear ImGui | Main shell, docking, menus, tables, inspector and toolbars | MIT | Reuse existing integration; audit docking support before enabling it. |
+| Dear ImGui | Main shell, docking, menus, tables, inspector and toolbars | MIT | Keep the pinned docking revision and verify both desktop backends after upgrades. |
 | GLFW | Windows, input, DPI and Vulkan surface integration | Zlib | Reuse the current dependency and input ownership. |
 | ImGuizmo | Optional transform gizmo implementation | MIT | Adopt only if it preserves existing picking, snapping and history contracts. |
 | ImPlot | Optional frame timing and performance plots | MIT | Use for real measurements; do not introduce decorative metrics. |
@@ -81,7 +82,7 @@ Use one shared scene engine, one selection context and one history. Rendering te
 
 | Control | Values or scope | What it changes |
 | --- | --- | --- |
-| Interaction mode | Editor, Player | Whether scene authoring is permitted. |
+| Interaction mode | Editor, Render Preview and the proposed Player mode | Whether scene authoring is permitted. |
 | Workspace | Layout, Materials, Lighting, BIM, Animation, Simulation, Volumes, Diagnostics | Which panels are arranged around the viewport. |
 | Render technique | Deferred raster, Forward rendering, Vulkan ray tracing, Path tracing | The implemented rendering path. |
 | Display visualization | Supported lit and diagnostic views | What the viewport displays. |
@@ -161,7 +162,8 @@ Player mode retains camera navigation, selected camera, scene playback, quality 
 
 ## 4 Feature preservation map
 
-Every existing control needs a destination before the old Scene Controls window is retired. Searchability supplements a visible home; a command palette must not be the only way to find a capability.
+Give every command a visible home as well as a search result. Treat the
+destinations below as design targets when a panel moves.
 
 ### Project and scene authoring
 
@@ -182,11 +184,11 @@ Every existing control needs a destination before the old Scene Controls window 
 | Capability | New home | Status and design requirement |
 | --- | --- | --- |
 | Imported PBR and extension material inspection | Material Inspector | Existing rendering support; identify source material and actual surface binding. |
-| All 32 registered numeric properties and 13 known extension toggles | Grouped Material Inspector | Integration work in #108. Show common factors first and conditional extension groups below. |
-| Name, alpha mode, cutoff, sidedness and schema defaults | Material Inspector | Integration work. Offer numeric precision and per-property reset. |
-| Shared material user count and binding chooser | Inspector header | Integration work. Group selection must reveal which renderable surface is being edited. |
-| Assign, duplicate, isolate, create and remove material resources | Assets and Material Inspector | Planned or incomplete #108 scope. Do not show these as working actions yet. |
-| Texture import, replacement, samplers and unused-resource deletion | Texture slot editor and Assets | Planned or incomplete #108 scope. Preserve imported bindings meanwhile. |
+| Numeric properties and extension toggles | Grouped Material Inspector | Show common factors first and conditional extension groups below. |
+| Name, alpha mode, cutoff, sidedness and schema defaults | Material Inspector | Offer numeric precision and per-property reset. |
+| Shared material user count and binding chooser | Inspector header | Reveal which renderable surface is being edited and who shares it. |
+| Assign, duplicate, isolate, create and remove material resources | Assets and Material Inspector | Preserve **Make unique**, [undo and save](editor-resource-workflow.md#undo-redo-and-save) across changes in material ownership. |
+| Texture import, replacement, samplers and unused-resource deletion | Texture slot editor and Assets | Show the [texture binding](editor-resource-workflow.md) and explain what blocks deletion. |
 | Rest pose, clip selection, play, pause, loop, signed speed and time scrub | Animation dock | Existing playback controls. State the selected clip and clock explicitly. |
 | Authored camera selection and playback diagnostics | Viewport camera menu and Animation dock | Preserve current camera association and show diagnostics on demand. |
 | Keyframes, curve editing and camera-path authoring | Future Animation tools | Playback does not establish these authoring capabilities. |
@@ -195,7 +197,7 @@ Every existing control needs a destination before the old Scene Controls window 
 
 | Capability to preserve | New home | Required behavior |
 | --- | --- | --- |
-| Forward and deferred technique selection | Viewport or Render toolbar | Show unavailable modes with a reason in an optional capabilities view. |
+| Forward and deferred raster, Vulkan ray tracing and path tracing | Viewport or Render toolbar | Show the active path and explain unavailable modes and fallbacks. |
 | Perspective, orthographic, authored cameras, standard views, orbit and framing | Viewport camera menu and navigation widget | Keep a clear active camera label. Preserve Revit and Blender navigation choices. |
 | Editor and Render Preview, MSAA and display visualization | Viewport toolbar | Separate interaction, sampling and visualization controls. |
 | Vertex and light overlays, normal validation and wireframe debug | Overlays popover | Preserve width, depth test, intensity, color and diagnostic settings. |
@@ -208,7 +210,7 @@ Every existing control needs a destination before the old Scene Controls window 
 | TAA, history controls, reset reason and MSAA interaction | Anti aliasing panel | Explain the current TAA requirement for MSAA 1x at the disabled control. |
 | Bloom threshold, knee, intensity and radius | Post process panel | Preserve neutral or disabled behavior. |
 | Optional and protected render passes | Diagnostics workspace | Explain dependencies and protected passes instead of allowing an invalid configuration. |
-| Environment status and existing IBL intensity | Lighting panel | HDR file browsing, rotation and physical sky remain tracked work; do not invent existing controls. |
+| HDR environment, rotation, sky and IBL intensity | Lighting panel | Identify the active [environment](environment-generation.md) and retain the applied settings during replacement. |
 
 ### BIM coordination
 
@@ -261,7 +263,7 @@ The volume operation list is evolving. Do not freeze a count into navigation or 
 | Existing scene and drawing exports | File and Export dialogs | List what each format actually preserves. |
 | Deterministic capture sequences and regression tooling | Tools entry and future job integration | CLI support alone must not be presented as an existing interactive capture queue. |
 | GFXReconstruct runtime capture status | Capture diagnostics | Current capture must be armed before Vulkan instance creation. Do not draw an unsupported live Record toggle. |
-| HDR image output and other unfinished capture features | Planned output section | Keep their tracker status visible in design specifications. |
+| Display PNG, scene EXR and data EXR | Image export | Label [capture scope, color space and channel meaning](display-and-image-export.md) for each format. |
 
 ## 5 Screen and interaction specifications
 
@@ -277,7 +279,11 @@ Show a surface binding chooser for groups, the material name, shared-user count 
 
 When a curve controls a factor, show its authored rest value and current evaluated value separately. Label an edit as changing the rest value; it must not silently rewrite animation keys. Disallow unsafe removal of extensions referenced by animation and explain the affected binding.
 
-The future texture slot component contains a thumbnail, slot name, source path or embedded identity, color or data role, UV set, transform and sampler summary. Replace opens a validated staging flow. Loading and failure states retain the old texture preview. Apply changes all shared users unless the user first chooses Make unique. Import, assign, duplicate, detach and delete must be separate commands with correct reference checks. These texture controls are a specification for remaining #108 work, not a completed UI claim.
+Design each texture slot around its source path or embedded identity, color
+or data role, UV set, transform and sampler. Keep the current image visible
+until its replacement succeeds. Show which users share the binding and offer
+**Make unique** before a local edit. Keep import, assignment, duplication,
+detachment and deletion distinct in the [resource workflow](editor-resource-workflow.md).
 
 ### BIM coordination
 
@@ -299,7 +305,12 @@ Diagnostics is a task workspace, not a permanent wall of counters. Plot actual f
 
 Import dialogs distinguish Replace primary model and Merge into scene before the user chooses options. Display format support, incoming scene and import scale with units. Preserve the old scene until preparation succeeds. Keep warnings accessible after the dialog closes.
 
-Save and Save As must disclose scope. Existing glTF export, BIM drawings, BCF topics, GI presets and volume files have separate output routes. Physics scene serialization and comprehensive session or renderer-preference persistence must be specified separately when implemented. Do not imply that Save scene serializes every open tool and simulation. New workspace persistence may store layout and view preferences separately from authored assets.
+Label each save action with its scope. **Save scene** and **Save As** write
+native glTF or GLB edits. **Save Project** writes the
+[review document](review-project-format.md) and **Collect Project** gathers
+[local dependencies](collect-project.md) for handoff. BIM drawings, BCF
+topics, GI presets and volume files have separate output routes. Keep panel
+layouts and view preferences independent from authored assets.
 
 ## 6 Visual design system
 
@@ -347,7 +358,10 @@ Keep these states visually and behaviorally distinct:
 | Save or import failure | Preserve live content and unsaved changes; show a useful diagnostic and retry route. |
 | Success | Use a brief status message; do not interrupt editing with a modal. |
 
-Preserve the existing Ctrl Y and Ctrl Shift Z redo alternatives, F2 inline rename and F8 culling-camera freeze. Additional shortcut assignments are proposals until audited against current input bindings: Ctrl S Save, Ctrl Shift S Save As, Ctrl Z Undo, Delete Delete selection, F Frame selection and Ctrl P Commands. Tool shortcuts must respect existing navigation profiles; do not assign a key merely because another application uses it.
+Preserve Ctrl+Z for undo, Ctrl+Y and Ctrl+Shift+Z for redo, Ctrl+S for
+saving the active scene, F2 for inline rename and F8 for culling-camera
+freeze. Check new assignments against the [editor bindings](current-editor-controls.md)
+and both navigation profiles.
 
 ## 8 Command and runtime contracts
 
@@ -359,22 +373,27 @@ UI requests carry stable graph, asset, selection, binding and revision identity 
 
 Large scene trees, material lists, BIM elements, relationships, properties and job results use virtualized or paged views. Cache compact presentation snapshots by relevant revision. Do not clone full glTF models, animation libraries or volume data just to draw a panel. Keep filtering and background work bounded, and make main-thread publication explicit.
 
-Floating ImGui tool windows and multiple independent Vulkan scene views are different features. Add tool-window platform support only after lifecycle and DPI tests. Add independent scene views through a Viewport Manager with stable view IDs, owned targets, per-view camera and explicit shared versus per-view settings. Both capabilities require implementation and validation; a split visual mockup proves neither.
+Today, floating tool panels stay inside one native window. Test lifecycle
+and DPI transitions before adding detached platform windows. Independent
+scene views need stable view IDs, owned render targets, separate cameras
+and a clear boundary between shared and per-view settings. Verify picking
+and resizing in each view.
 
-## 9 Implementation sequence
+## 9 Changing a panel
 
-1. Inventory every current control and assign it a destination using this map. Record the source route, command, persistence scope and capability status.
-2. Establish permissive dependency pins, theme tokens and reusable field, row, section, status and toolbar components. Preserve existing behavior.
-3. Add one editor dockspace with the current single Vulkan viewport, Scene, Inspector and a tabbed lower dock. Keep a temporary route to unmigrated controls.
-4. Move scene loading, hierarchy, transforms, history and save workflows first. Validate input ownership and selection synchronization.
-5. Migrate Materials, Lights, Shadows, DDGI, exposure, TAA, bloom and overlays without dropping advanced settings.
-6. Migrate the full BIM workspace, including drawing export, comparison, quantities, relationships, phases, layers, clipping, measurements and BCF.
-7. Migrate independent animation, physics, joint and volume transports. Move data operations into Volumes Tools and Jobs with accurate cancellation states.
-8. Migrate diagnostics and capture status. Add workspace persistence and keyboard discovery after every panel has a stable identity.
-9. Implement the remaining material, camera, environment and output capabilities through their tracker issues. Add UI only when real commands and failure handling exist.
-10. Add independent views, fuller Player mode, reusable scene composition and previewable AI proposals in later bounded phases. They remain future capabilities until demonstrated.
+1. Record each command, selection scope, persistence boundary and keyboard
+   route. Identify the corresponding row in the feature map.
+2. Connect the panel to the shared command layer. Keep active drafts,
+   selection and history intact across telemetry updates and docking changes.
+3. Exercise success, cancellation, stale input and failure. Include both
+   raster paths and test layout recovery on the supported desktops.
+4. Update the command guide and link the validation result before retiring
+   an existing route.
 
-Do not combine a shell migration with a renderer rewrite. Keep forward and deferred feature parity, imported resources and tested editor semantics intact. Remove the old monolithic Scene Controls window only after feature-by-feature parity is verified.
+Future work includes independent scene views, Player mode and reusable scene
+instances with local overrides. For assistant-proposed changes, let the user
+preview, accept or reject a proposal. Commit accepted edits through the same
+undo history as manual edits.
 
 ## 10 Acceptance checklist
 
@@ -396,20 +415,23 @@ Do not combine a shell migration with a renderer rewrite. Keep forward and defer
 
 ## 11 Maintaining this guide
 
-Keep this Markdown file as the editable source of truth and regenerate the companion Word guide after substantive revisions. Design screenshots and HTML concepts must identify simulated controls and their implementation status. Do not use mockups, passing component tests or an operation count as evidence that an entire workflow is complete.
-
-For each migrated panel, retain a short record: old source route, new panel, command IDs, status, supported selections, save scope, input tests and visual/runtime evidence. Update the feature map when a capability is added, removed or becomes unsupported. Revisit dependency licenses at every version change.
+Maintain the design decisions in this file. Label simulated controls in
+concept images. Link workflow claims to runtime evidence, and update the
+feature map when commands or supported platforms change. Revisit dependency
+licenses at every version change.
 
 ### Repository implementation references
 
 - [Current UI and panel assembly](../src/utility/GuiManager.cpp) and [UI state and requests](../include/Container/utility/GuiManager.h).
 - [Frontend coordination](../src/renderer/core/RendererFrontend.cpp) and [material transaction integration](../src/renderer/core/RendererFrontendMaterials.cpp).
 - [Registered render techniques](../src/renderer/core/RenderTechnique.cpp).
-- [Player and Editor UX Plan](player-editor-ux-plan.md) and [feature parity progress](feature-parity-progress.md).
+- [Editor controls](current-editor-controls.md) and [desktop qualification](bim-editor-qualification.md).
 - [Scene browser performance](scene-browser-performance.md), [editor history](editor-history.md) and [scene export](gltf-scene-export.md).
 - [Animation](gltf-animation.md), [deformation](gltf-deformation.md), [extended materials](gltf-extended-materials.md), [material variants](gltf-material-variants.md) and [node flags](gltf-node-flags.md).
 - [BIM performance](bim-performance.md), [physics integration](physics-integration.md) and [physics joints](physics-joints.md).
 - [OpenVDB usage](openvdb.md) and [OpenVDB feature status](openvdb-feature-status.md).
 - [Coordinate conventions](coordinate-conventions.md), [temporal rendering](temporal-rendering.md), [ray-query rendering](ray-query-rendering.md) and [third-party notices](third-party-notices.md).
 
-Current tracking: [#108 material and texture authoring](https://github.com/semihguresci/VulkanSceneRenderer/issues/108), [#109 cameras](https://github.com/semihguresci/VulkanSceneRenderer/issues/109), [#110 sky](https://github.com/semihguresci/VulkanSceneRenderer/issues/110), [#111 HDR environments](https://github.com/semihguresci/VulkanSceneRenderer/issues/111), [#112 tone mapping](https://github.com/semihguresci/VulkanSceneRenderer/issues/112) and [#121 parity tracker](https://github.com/semihguresci/VulkanSceneRenderer/issues/121). Recheck live issue state before treating this dated design map as a progress report.
+The [feature parity record](feature-parity-progress.md) preserves dated
+validation evidence for materials, cameras, skies, HDR environments and
+display grading.

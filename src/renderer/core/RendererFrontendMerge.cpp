@@ -27,6 +27,7 @@
 #include "Container/utility/Platform.h"
 #include "Container/utility/SceneManager.h"
 #include "Container/utility/SwapChainManager.h"
+#include "Container/utility/TextureMemoryBudget.h"
 #if CONTAINER_HAS_JOLT
 #include "Container/physics/PhysicsScene.h"
 #include "Container/physics/PhysicsElementBindings.h"
@@ -136,7 +137,7 @@ container::scene::SceneProviderBounds mergeBounds(const SceneController::Prepare
 
 bool RendererFrontend::mergeSceneModel(const std::string& path,
     const container::geometry::gltf::GltfMergeOptions& options,
-    const container::geometry::GltfLoadResult* prepared, uint32_t* projectRoot) {
+    const container::geometry::GltfLoadResult* prepared, uint32_t* projectRoot, bool trustedLocal) {
   deactivateRenderSetup();
   finishEditGestures();
   if(!subs_.sceneManager || !subs_.sceneController || !subs_.lightingManager)
@@ -149,9 +150,13 @@ bool RendererFrontend::mergeSceneModel(const std::string& path,
   if(subs_.ddgiManager) subs_.ddgiManager->synchronizeAsync();
   if(vkDeviceWaitIdle(svc_.ctx.deviceWrapper->device())!=VK_SUCCESS)
     throw std::runtime_error("Failed to retire scene readers before merge");
+  // Restoring an asset referenced by a project is separate from selecting a
+  // local model in the merge dialog, even if both paths point to local files.
+  const bool localSelection=trustedLocal && !projectRoot;
   std::optional<container::geometry::GltfLoadResult> local;
   if (!prepared) {
-    local=container::scene::SceneManager::prepareGltfModel(path,512ull*1024*1024,
+    const auto inputLimit=localSelection ? std::numeric_limits<uintmax_t>::max() : 512ull*1024*1024;
+    local=container::scene::SceneManager::prepareGltfModel(path,inputLimit,
         svc_.config.experimentalGltfLinkedAssets, false, svc_.config.experimentalGltfMaterials, false, true);
     prepared=&*local;
   }
@@ -164,6 +169,13 @@ bool RendererFrontend::mergeSceneModel(const std::string& path,
     throw std::length_error("Scene merge history CPU payload budget is exhausted");
   container::scene::SceneMergeGenerationLimits limits;
   limits.maxPreparedCpuBytes=std::min(limits.maxPreparedCpuBytes,SceneMergeBudget::limit-usedBytes);
+  if(localSelection) {
+    limits.trustedLocalTextures=true;
+    limits.maxPreparedTextureBytes=container::material::GltfTextureMemoryBytes(svc_.config.textureMemoryMiB);
+    // The allocator enforces the device and configured asset budgets on the
+    // actual allocations, including images shared with the existing scene.
+    limits.maxNewTextureBytes=UINT64_MAX;
+  }
   auto state=std::make_shared<SceneMergeHistory>(subs_.sceneManager->prepareMergeGeneration(
       *prepared,container::util::pathFromUtf8(path),options,sceneGraph_,limits));
   const auto& source=state->assets.manager().animationSource();

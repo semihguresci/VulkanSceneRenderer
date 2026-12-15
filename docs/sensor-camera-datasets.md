@@ -244,6 +244,13 @@ editable recipe open. Finish a numeric or text field with **Tab** to commit
 it. Use **Undo** and **Redo**, or **Ctrl+Z** and **Ctrl+Y** with the recipe dock
 focused, to replay recipe edits.
 
+![Dataset Recipe dock with the rendered first training sample beside the assembly viewport](images/robotics/dataset-recipe.png)
+
+In the Windows replay below, **Preview sample** 1 becomes `assembly:0`.
+The preview counter starts at one and sample IDs start at zero. The replay
+at revision `92ec2e0e` verified two visible instances sharing class ID
+`71`. Check the recorded `InstanceID` channel to distinguish the two parts.
+
 Save the recipe in an existing folder that contains its source assets and
 their external buffers and textures. **Save As** can rebase sources to an
 enclosing package directory. The editor writes its class and label maps
@@ -480,6 +487,22 @@ sample, run the exporter on that sample's `samples/source-<id>/<index>`
 directory. The reviewer checks that the export matches the frame dimensions,
 class mapping and visible instance pixels. An empty recorded frame can be
 reviewed with its corresponding empty export. [Export sensor annotations](sensor-annotation-export.md)
+
+![Dataset Review dock showing three masks and boxes on the recorded assembly beside the active editor scene](images/robotics/dataset-review.png)
+
+The dock on the right shows the recorded `part:0` frame. The main viewport
+can show a different scene while you inspect it. In this 127 × 95 frame,
+the green surface covers part of the left piece. Compare these two probes
+from the Windows replay at revision `93e667b0`.
+
+| X, Y | Depth | Instance ID | Class ID | Surface |
+| --- | ---: | ---: | ---: | --- |
+| 44, 46 | 1.80 m | 0 | 0 | Unlabelled foreground |
+| 47, 47 | 3.00 m | 4027724801 | 4027121697 | Visible part behind it |
+
+Zero IDs can still indicate a real surface with valid depth. The replay
+checks the same pixels after resizing the dock. Its `results.json` records
+the readings under `pixels.occluded` and `pixels.visible`.
 
 Run the Windows replay from a Visual Studio developer shell with a Ninja
 Release build and the Vulkan validation layer. It uses a labelled assembly,

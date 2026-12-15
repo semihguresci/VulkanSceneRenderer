@@ -8,6 +8,9 @@ contain these shaders. The original implementation follows the
 [production extensions](https://jcgt.org/published/0010/02/01/), with no SDK
 runtime dependency or copied SDK source.
 
+For a first run, try the [Cornell room setup](#volume-and-controls) and
+compare the [irradiance overlay captures](#reading-the-irradiance-probes).
+
 ## Runtime and lighting policy
 
 `RaySceneBuild -> DdgiTrace -> DdgiUpdate -> Lighting` runs on the graphics
@@ -487,6 +490,38 @@ main-scene reverse-Z depth. They draw after tone mapping in both raster
 techniques, before the GUI, with no effect on probe transport or TAA history.
 CLI equivalents are `--ddgi-debug off|irradiance|visibility|classification|relocation|visibility-spread`,
 `--ddgi-probe-radius F` and `--ddgi-pause`.
+
+### Reading the irradiance probes
+
+| Overlay off · DDGI active | Irradiance overlay · DDGI active |
+| --- | --- |
+| ![One-block Cornell room lit by the ceiling rectangle with no probe overlay](images/lighting/ddgi-deferred-off.png) | ![Rows of probe spheres with red and green directional illumination across the same room](images/lighting/ddgi-deferred-irradiance.png) |
+
+Both frames use the same camera and the same 7 × 7 × 7 lattice in
+`models/validation/cornell_box_local_light.gltf`. Look at the spheres near the
+ceiling. Their opposite sides pick up different colors from the red and green
+walls. Each sphere displays directional samples at one probe position. The
+outer probes extend past the room because the lattice pads the scene bounds.
+The debug switch hides the spheres while leaving the indirect lighting on.
+For a direct-light comparison, use `--ddgi-intensity 0` with the overlay off.
+
+These are native 400 × 360 Deferred raster captures from the device
+correctness run on a GeForce RTX 2080 SUPER, Release revision `a553bf63`.
+At frame 6 both runs updated 128 probes and traced 128 rays per probe,
+for 16,384 rays in that frame. The sphere radius is 0.06 scene units.
+
+To reproduce the views from the repository root, use a Vulkan device with
+ray queries, the validation layers, Python, NumPy and Pillow.
+
+```powershell
+python -B tests/visual-regression/ddgi/run_runtime.py --debug-only `
+  --exe out/build/windows-release/VulkanSceneRenderer.exe --output out/validation/ddgi-debug
+```
+
+Compare `debug-deferred-off.png` with `debug-deferred-irradiance.png`.
+The same command writes the Forward pair and the other diagnostic views.
+In each corresponding `.telemetry.json`, verify that `ddgi.active` is true
+before interpreting the overlay.
 
 | View | Display |
 | --- | --- |

@@ -1,8 +1,21 @@
 # Current editor controls
 
-This guide covers the controls present in the current editor. Use it to work with developed features now. The broader [UI/UX design guide](ui-ux-design-guide.md) describes future interface work; it is not a list of controls already available.
+Use **Inspector** to open Scene Controls. From there you can
+[load a model](#load-merge-and-save), [edit materials](#edit-materials),
+[compare storeys](#compare-a-floor-plan-and-a-section),
+[check service heights](#read-service-heights-from-the-side) or
+[inspect triangle edges and normals](#inspect-triangle-edges-and-normals).
+The [UI/UX design guide](ui-ux-design-guide.md) covers proposed changes.
 
 ## Find a tool
+
+![Tekla House in the viewport with cyan plan lines, the orientation cube and Scene Controls docked on the right](images/readme/editor-docked.png)
+
+In this [Tekla House STEP IFC capture](images/readme/README.md#docked-editor-captures),
+**Select** is active on the command bar. Use the camera menu beside the cube
+to change the view, then **Go to** in the right dock to jump to a tool.
+The cyan lines show the plans at their source elevations. The status bar
+identifies **Path tracing** as the active engine.
 
 In **Rendering Engine**, select **Vulkan ray tracing** for the native Vulkan
 pipeline or **Path tracing** for inline Vulkan ray queries. Both progressively
@@ -1023,10 +1036,29 @@ available until you load another model or change its placement.
 In **Overview**, select BIM and mesh objects in the **Lit** tile. The
 other tiles show rendering diagnostics.
 
-For models with plan linework, **Floor plan overlay** shows it in Deferred raster,
-Forward rendering, Vulkan ray tracing, and Path tracing. Choose the projection,
-depth test, color, opacity, and line width in the BIM panel.
-[BIM floor-plan overlay](reference-path-tracing.md#bim-floor-plan-overlay)
+### Compare a floor plan and a section
+
+| Top view · Path tracing | Vertical cut · Vulkan ray tracing |
+| --- | --- |
+| ![Orthographic pavilion plan with teal outlines around the stair opening and furniture](images/readme/bim-level-plan-path.png) | ![Cutaway of both storeys with teal linework at separate heights and hatching on the cut slabs](images/readme/bim-section-ray.png) |
+
+Both views use the [same pavilion](images/readme/scenes/bim-section-pavilion.bim).
+Follow the stair opening on the right from the top view into the cutaway.
+
+1. In **BIM**, enable **Floor plan overlay** and set **Floor plan elevation**
+   to **Source elevation** to keep each plan at its own height. **Projected
+   on ground** puts the lines together on one plane.
+2. Under **Clip / Cap / Hatching**, enable **Section plane**. For the plan,
+   use an orthographic top view and cut horizontally below the roof. The
+   example uses a horizontal plane at Y = 4.35.
+3. Switch to a perspective view and move the cut to a vertical plane to
+   expose the stairs and slab edges. Keep **Source elevation** selected.
+   The linework stays at the same heights as you orbit the model.
+
+Both captures used 512 samples per pixel and teal lines at 98% opacity with
+depth testing off. The [capture instructions](images/readme/README.md#traced-bim-plans-and-elevations)
+include both cameras and section planes. The [floor-plan overlay](reference-path-tracing.md#bim-floor-plan-overlay)
+also works in Deferred raster and Forward rendering.
 
 Depth testing lets model surfaces and terrain hide floor-plan lines. Turn
 off **Floor plan depth test** to draw the plan over those surfaces in **Lit**
@@ -1043,12 +1075,26 @@ selected storey. The mesh draw budget applies to mesh rendering.
 If the floor-plan controls report no linework for the current
 selection, switch elevations or choose **All storeys** to check the full plan.
 
-Enable **BIM → Service route overlay** to review authored pipe, cable, and cable
-carrier routes. **Modeled heights** keeps every route point at its imported
-elevation. Choose **BIM Elevation View → Front** or a side view to review slopes
-and compare the routing heights. **Projected plan** flattens the same routes
-onto the model ground plane. Use **Plumbing routes (cyan)** and **Electrical
-routes (amber)** to show each discipline independently.
+### Read service heights from the side
+
+![Front elevation of the service room with the amber electrical main above the cyan water pipe](images/readme/bim-services-elevation-path.png)
+
+In the [service-room IFC](images/readme/scenes/bim-service-elevation.ifc), the
+water main's centerline is **2.45 m** above the finished floor. The electrical
+main runs at **2.80 m**. The 35 cm difference is the vertical distance between
+centerlines. For the free space between the outside surfaces, use a
+[clearance check](bim-coordination.md#save-and-rerun-a-check).
+
+1. Enable **BIM → Service route overlay** and choose **Route projection →
+   Modeled heights**. **Projected plan** flattens the routes onto the ground.
+2. Open **BIM Elevation View**, enable **Force orthographic** and select
+   **Front elevation**. Try **Right elevation** to check a route running
+   toward the front of the room.
+3. Toggle **Plumbing routes (cyan)** and **Electrical routes (amber)**
+   independently to follow bends and drops. The image uses the
+   [bundled camera and capture sequence](images/readme/README.md#traced-bim-plans-and-elevations)
+   with 1,024 path-traced samples per pixel.
+
 Captured viewpoints and native review projects retain the overlay toggle,
 elevation mode, and both discipline toggles.
 
@@ -1062,6 +1108,8 @@ control checks. The **Service route** row in the Property
 Browser identifies a supported authored centerline or reports when one is
 unavailable. The **Floor plan overlay** and drawing export retain their own
 settings.
+
+### Export a plan, elevation or section
 
 **BIM Drawing Export** saves SVG linework in the paper size you specify.
 Choose **Plan** for the existing top-down layout. Enable **Use print scale
@@ -1131,6 +1179,51 @@ Use `--bounce-intensity F` in `[0,2]` to override the artistic raster fill at
 startup and across scene reloads. `--bounce-intensity 0` removes that fill while
 retaining the configured environment and direct lighting. Without the flag,
 the existing viewer and authored-light scene defaults remain in effect.
+
+### Read the render targets
+
+Choose **Deferred raster** in **Rendering Engine**, then set **Display** to
+**Overview** under **Go to → Rendering / display / overlays**. Switch to a
+single display mode for a closer look.
+
+![Archived Flight Helmet Overview showing lit shading, base color and encoded normals across the top row](images/readme/debug-render-targets.jpg)
+
+*Archived Deferred raster capture, 4 October 2026. Flight Helmet by Gary Hsu,
+CC0. [Source and capture settings](images/readme/README.md#archived-captures).*
+
+Read the top row of this older layout from left to right. **Lit** shows the
+finished result, **Albedo** isolates base color and **Normals** encodes surface
+direction as color. If a dark patch is already in Albedo, check the material
+and texture first. If it only appears under lighting, inspect the normals on
+the same patch. A dark buffer can be expected when the scene contributes
+nothing to that channel.
+
+### Inspect triangle edges and normals
+
+Use **Deferred raster** or **Forward rendering** and set **Viewport Mode**
+to **Editor**. **Render Preview** disables the editor overlay controls.
+
+1. Under **Wireframe Debug**, turn on **Wireframe Enabled**. Use **Overlay**
+   to line up triangle edges with a shading defect. Choose **Full** to examine
+   triangle density and connectivity without surface shading.
+2. Keep **Wireframe Depth Test** on to see the exposed edges. Turn it off
+   to inspect edges behind the surface. Adjust **Wireframe Color** and
+   **Wireframe Intensity** for contrast. The panel identifies the backend as
+   **Native raster line** or **Shader fallback**. On devices without wide
+   lines, **Wireframe Line Width** and **Normal line width** stay at one pixel.
+3. Disable wireframe and enable **Normal validation** and **Normal validation
+   face fill**. Blue marks the expected raster facing and red the opposite
+   facing. The check accounts for flipped winding and accepts both faces of
+   double-sided draws. Reduce **Normal face alpha** to see the material
+   underneath. Orbit the model before diagnosing a reversed triangle.
+4. Turn off the face fill to isolate the lines extending from triangle centers.
+   Adjust **Normal line length** for model scale and **Normal line offset**
+   when lines disappear into the surface. Degenerate triangles have no
+   geometric normal to draw. A normal map can change shading without changing
+   the direction of the face lines.
+
+These controls leave the mesh unchanged. See [topology and winding](development-guide.md#inspect-topology-and-winding)
+for the shader paths and regression tests.
 
 ### Link a light to specific receivers
 

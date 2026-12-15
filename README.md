@@ -6,8 +6,9 @@ glTF/GLB and IFC/IFCX loading.
 Inspect complex scenes, edit materials and transforms, play animation, and save
 portable glTF or GLB assets.
 
-See the [capability map](docs/capabilities.md) for supported APIs, examples,
-tested configurations and the contents of published previews.
+Browse the [illustrated workflow guides](docs/README.md) or check the
+[capability map](docs/capabilities.md) for supported APIs, tested
+configurations and the contents of published previews.
 
 ## Editor workspace
 
@@ -80,6 +81,14 @@ steelworks, neighbouring streets, and ponds.
 | ![Belval campus and district with selectable buildings over LiDAR terrain and aerial imagery](docs/images/readme/belval-district-path-traced.jpg) | ![Textured aerial 3D map of the Belval campus and former steelworks](docs/images/readme/belval-aerial-photomesh.jpg) |
 
 [Open or reproduce the offline Belval 3D map](docs/belval-district-map.md)
+
+| [Campus and steelworks](docs/belval-district-map.md#walk-through-the-campus) | [Street view toward the tower](docs/images/belval/tower.png) |
+| --- | --- |
+| ![The Belval furnaces, red façades and campus roofs in an oblique view](docs/images/belval/overview.png) | ![The red tower framed by textured façades at pedestrian height](docs/images/belval/tower.png) |
+
+The street views use the original aerial survey textures on 6.19 million
+triangles. For terrain review, the [Gaussian flight](docs/gaussian-tile-manifest.md#reproduce-the-belval-flight)
+streams a separate 0.5 m ground layer with 8,736,795 full-resolution splats.
 
 ## Rendering and scene tools
 
@@ -168,10 +177,11 @@ Try raster TAA with `--taa --msaa 1`. Lighting controls expose environment,
 directional and area-light settings. `Bounce Intensity` is an artistic fill
 approximation. Set it to zero when inspecting direct-light occlusion.
 
-The decoded glTF texture budget defaults to 1024 MiB. For larger assets, set
-`--texture-memory-mb 2048` as needed for your hardware. This bounds decoded image
-preparation; geometry, mipmaps, render targets and other GPU allocations also
-need memory. Per-image decoder limits still apply.
+By default the renderer prepares glTF textures on demand without an aggregate
+size cap. Use `--texture-memory-mb 2048` to limit decoded textures to 2 GiB
+per load, or `--texture-memory-mb 0` to restore the default. CPU memory,
+per-image decoder limits, device capabilities and available Vulkan memory
+still apply. Geometry, mipmaps and render targets share that GPU memory.
 
 ```powershell
 ctest --test-dir out/build/windows-release --output-on-failure

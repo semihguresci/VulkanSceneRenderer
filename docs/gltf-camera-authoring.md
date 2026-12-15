@@ -132,6 +132,44 @@ FOV values use radians, and `null` clears only perspective aspect/far. Use
 separate events for selection, projection/pose edits, history and timeline
 actions; see `tests/fixtures/rendering/temporal_capture.schema.json`.
 
+### Comparing the clip and rest pose
+
+The [camera pose regression](../tests/validation/gltf_camera_pose_animation_runtime_regression.py)
+writes a new default to camera node 1, then selects the same camera again.
+Watch the red rectangle at the left and the yellow square at the right.
+
+| Clip 0 paused at 0.5 s · frame 39 | Rest pose · frame 91 |
+| --- | --- |
+| ![Animated camera framing colored panels with the yellow square near the right edge](images/gltf/camera-clip.png) | ![The red panel and yellow square shift left when the camera uses the edited default](images/gltf/camera-rest.png) |
+
+At frame 39 the clip still controls the view, so the pixels match the view
+before the write. The script seeks to 1.5 s, undoes and redoes the edit, then
+clears the clip. Frame 91 shows the new default eye at `(0.25, 0, 6)`. The lens
+is unchanged. Both deferred raster captures matched their independent fixed
+camera references pixel for pixel in the Windows Vulkan run recorded below.
+
+To replay the pictured sequence, run these PowerShell commands from the
+repository root with a Windows Release build, Python, NumPy, Pillow and Vulkan
+validation layers. Use a fresh directory for each run. The first command
+generates the scene and camera script. The renderer writes the images.
+
+```powershell
+$run = "out/validation/camera-$([guid]::NewGuid())"
+python -B tests/validation/gltf_camera_pose_animation_runtime_regression.py --generate-only --output $run
+& ./out/build/windows-release/VulkanSceneRenderer.exe `
+  --model "$run/sources/animated.gltf" --capture-sequence "$run/scripts/history.json" `
+  --screenshot "$run/history.png" --render-technique deferred-raster --display-mode lit `
+  --width 640 --height 360 --msaa 1 --no-bloom --no-taa --import-scale 1 `
+  --hidden --no-ui --validation --warmup-frames 12 --capture-frame 13 --fixed-dt .016666667 `
+  --camera-position 0 0 6 --camera-target 0 0 0 --camera-fov 45 --exposure .35 `
+  --environment-intensity 0 --directional-intensity 0 --no-ray-query --ray-shadows raster `
+  --animation-clip 0 --animation-time 0.5 --animation-paused
+```
+
+Compare `history.frame-0039.png` and `history.frame-0091.png` in `$run`.
+This replay uses scripted actions and a paused clock. The full regression
+also checks telemetry, independent camera references and save/reload.
+
 ## Projection planner
 
 `GltfCameraAuthoring` prepares a selected camera projection patch without

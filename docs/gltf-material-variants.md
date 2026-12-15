@@ -17,6 +17,39 @@ capture or command-line session, use `--gltf-variant N` with a zero-based index.
 `--gltf-variant -1` (or `default`) selects Default. `--save-scene scene.glb`
 saves that appearance with the full named variant table.
 
+## Switching normal maps on shared geometry
+
+These two instances share a triangle with no authored tangents. Before
+selecting the variant, the editor makes the left material unique and moves
+its normal map to `TEXCOORD_1`. The right instance still uses `TEXCOORD_0`.
+
+| Named variant applied · frame 67 | Undo · frame 73 |
+| --- | --- |
+| ![Both triangles lit with the variant's second UV set](images/gltf/variant-uv1.png) | ![Only the left triangle remains lit after undo](images/gltf/variant-undo.png) |
+
+The variant selects the second UV set on both instances. Undo restores the
+earlier assignments **per instance**. The right triangle goes dark under the
+directional light because its generated tangent frame changes how the normal
+map faces the light. The mesh remains in the scene. The yellow outline marks
+the selected left instance.
+
+The [live normal UV test](../tests/validation/gltf_live_normal_uv_runtime_regression.py)
+generated the scene and captured these deferred raster frames at `e8c8a023`.
+It checks the material bindings and compares each half of the image with a
+separately authored reference. Both halves had zero mean absolute error in
+both frames. To replay from the repository root with a Windows Release build,
+Python, NumPy, Pillow and Vulkan validation layers, run
+
+```powershell
+python -B tests/validation/gltf_live_normal_uv_runtime_regression.py `
+  --renderer out/build/windows-release/VulkanSceneRenderer.exe `
+  --output out/validation/gltf-uv --managed-output --cohort generated --technique deferred-raster
+```
+
+Inspect `deferred-raster-generated.frame-0067.png` and the last frame,
+`deferred-raster-generated.png`, in the printed run directory. The `authored`
+cohort separately checks that explicit tangents survive the switch.
+
 ## Parsing and selection
 
 The GLTF and GLB loader checks the source JSON before reading dependent buffers

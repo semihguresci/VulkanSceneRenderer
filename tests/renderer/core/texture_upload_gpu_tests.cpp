@@ -247,6 +247,24 @@ protected:
   std::atomic<uint32_t> validationErrors{};
 };
 
+TEST_F(TextureUploadGpu, LocalDecodeUsesDeviceLimitsWhileBoundedImportsKeepCpuDefaults) {
+  VkPhysicalDeviceMaintenance3Properties memory{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+  VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+  properties.pNext = &memory;
+  vkGetPhysicalDeviceProperties2(device->physicalDevice(), &properties);
+  const auto local = allocation->textureDecodeOptions(true, true);
+  EXPECT_EQ(local.maxDimension, properties.properties.limits.maxImageDimension2D);
+  EXPECT_EQ(local.maxEncodedBytes, std::vector<std::byte>{}.max_size());
+  EXPECT_EQ(local.maxDecodedBytes, std::min(local.maxEncodedBytes, memory.maxMemoryAllocationSize));
+  const material::TextureDecodeOptions defaults;
+  const auto bounded = allocation->boundedTextureDecodeOptions(true, true);
+  EXPECT_EQ(bounded.maxDimension, std::min(local.maxDimension, defaults.maxDimension));
+  EXPECT_EQ(bounded.maxEncodedBytes, std::min(local.maxEncodedBytes, defaults.maxEncodedBytes));
+  EXPECT_EQ(bounded.maxDecodedBytes, std::min(local.maxDecodedBytes, defaults.maxDecodedBytes));
+  EXPECT_EQ(bounded.allowedFormats, local.allowedFormats);
+  EXPECT_TRUE(local.isSrgb && local.strictKhrBasisu && bounded.isSrgb && bounded.strictKhrBasisu);
+}
+
 TEST_F(TextureUploadGpu, R16PrecisionAndAuthoredSinglePartialMipChainsAreBitExact) {
   ASSERT_TRUE(supports(VK_FORMAT_R16_UNORM));
   for (const size_t levels:{size_t(1),size_t(2)}) {

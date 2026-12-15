@@ -327,7 +327,7 @@ void printCommandLineHelp() {
   --vdb-step-scale F            Ray step multiplier [0.25,4] (1)
   --no-vdb-volume               Keep the loaded volume hidden
   --vdb-volume-scale F          Positive world-space volume scale (1)
-  --texture-memory-mb N         Decoded glTF texture budget [1,16384] MiB (1024)
+  --texture-memory-mb N         Optional decoded glTF texture cap in MiB (0 = uncapped, default)
   --asset-memory-mb N           GPU scene asset memory cap in MiB (0 uses existing limits)
   --asset-cache-dir PATH        Enable a persistent cache for CPU-derived scene assets
   --asset-overlay MODE          Show geometry-lod, texture-residency, or off in window captures

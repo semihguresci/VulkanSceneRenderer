@@ -120,6 +120,25 @@ fail the selected phase. A device absent from the run has no result. Published
 renderer validation on the RTX 2080 SUPER does not establish results for AMD,
 Intel, or newer NVIDIA devices. [Cross-device tracking issue](https://github.com/semihguresci/VulkanSceneRenderer/issues/80)
 
+### Checking the probe overlay result
+
+Open `correctness/correctness-results.json` and look for `probeOverlays`.
+The [native Cornell pair](ddgi-probe-foundation.md#reading-the-irradiance-probes)
+shows the two Deferred raster inputs to this check. Both have active GI.
+The matrix switches the overlay from off to irradiance and counts pixels
+where any 8-bit RGB channel changes by more than 8.
+
+| Native run at 400 × 360 | Changed pixels |
+| --- | ---: |
+| Deferred raster | 29,170 |
+| Forward raster | 29,172 |
+
+These counts come from the RTX 2080 SUPER correctness run at revision
+`a553bf63`. The matrix requires more than 20 changed pixels in each pair.
+That check detects an absent overlay. It cannot establish irradiance accuracy
+or a performance improvement. A skipped pair on an unsupported adapter has
+no measured count.
+
 ## Simulated descriptor boundary
 
 On a DDGI-capable device, use the Khronos Profiles layer to limit

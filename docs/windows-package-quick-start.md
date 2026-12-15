@@ -101,7 +101,7 @@ export** to open the export. Startup review uses the editor UI. The
 bundled example, export, and review run offline once the prerequisites
 are in place. The package includes the dataset guides below. Links to source
 code and benchmark evidence open the package's revision on GitHub.
-[Sensor-camera datasets](docs/sensor-camera-datasets.md) · [Annotation export](docs/sensor-annotation-export.md)
+[Sensor-camera datasets](sensor-camera-datasets.md) · [Annotation export](sensor-annotation-export.md)
 
 The bundled example uses the repository's MIT license. The batch plan
 identifies source files by hash. External assets retain their source
@@ -142,7 +142,7 @@ annotation export directory.
 ## Replay an equipment outage
 
 The package includes `BimRoboticsTwin.exe` and a doorway with two equipment
-channels. Use the [offline equipment example](examples/equipment/README.md)
+channels. Use the [offline equipment example](../examples/equipment/README.md)
 to record the supplied readings, inspect the outage and recovery, and open the
 replay in the editor. The example runs without a broker or Python.
 

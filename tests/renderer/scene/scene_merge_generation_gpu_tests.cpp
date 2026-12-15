@@ -2538,6 +2538,47 @@ std::vector<std::byte> producerPng(const std::filesystem::path& directory,const 
   return bytes;
 }
 
+TEST_F(SceneMergeGenerationGpu,TrustedMergeChargesAliasedGlbImagesSeparatelyFromGeometry) {
+  loadSource(triangle("Untextured prefix",71,false,false));
+  const auto baseline=allocations();
+  auto incoming=triangle("Embedded texture",163);
+  auto& source=incoming.gltfModel;
+  const auto png=producerPng(temp,"embedded",163);
+  auto& image=source.images.front();
+  image.uri.clear();image.mimeType="image/png";image.as_is=true;
+  image.image.resize(png.size());std::memcpy(image.image.data(),png.data(),png.size());
+  image.bufferView=static_cast<int>(source.bufferViews.size());
+  auto& view=source.bufferViews.emplace_back();
+  view.buffer=static_cast<int>(source.buffers.size());view.byteLength=png.size();
+  source.buffers.emplace_back().data=image.image;
+  source.images.push_back(image); // Two retained images, only one embedded range.
+
+  // Use byte-sized limits to exercise the exact source-plan boundary without
+  // allocating hundreds of MiB. The base has live + archived inputs and two
+  // outputs. The incoming geometry has one input and two outputs.
+  SceneMergeGenerationLimits limits;
+  limits.source.maxResidentBytes=4*manager->animationSource().buffers.front().data.size()+
+                                 3*source.buffers.front().data.size();
+  const auto prepare=[&] {return manager->prepareMergeGeneration(incoming,temp/"embedded.glb",{},graph,limits);};
+  EXPECT_THROW((void)prepare(),std::runtime_error);
+  limits.trustedLocalTextures=true;
+  {
+    auto staged=prepare();
+    EXPECT_TRUE(staged.readyForExchange(*manager,graph));
+    EXPECT_EQ(staged.sourcePlan().peakResidentBytes,limits.source.maxResidentBytes+9*png.size());
+  }
+  --limits.source.maxResidentBytes;
+  EXPECT_THROW((void)prepare(),std::runtime_error);
+  ++limits.source.maxResidentBytes;
+  limits.maxPreparedTextureBytes=1;
+  EXPECT_THROW((void)prepare(),std::runtime_error);
+  limits.maxPreparedTextureBytes=UINT64_MAX;limits.maxNewTextureBytes=1;
+  EXPECT_THROW((void)prepare(),std::runtime_error);
+  limits.maxNewTextureBytes=UINT64_MAX;limits.maxPreparedCpuBytes=limits.source.maxResidentBytes;
+  EXPECT_THROW((void)prepare(),std::runtime_error);
+  EXPECT_EQ(allocations(),baseline);
+}
+
 TEST_F(SceneMergeGenerationGpu,TextureSourceProducerKeepsPairedSourceIdsAndIndependentColorDataRoles) {
   loadSource(triangle("Untextured prefix",71,false,false));
   const auto bytes=producerPng(temp,"paired-source");const auto oldTextures=manager->animationSource().textures.size();

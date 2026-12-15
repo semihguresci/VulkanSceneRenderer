@@ -15,12 +15,9 @@ from PIL import Image
 import bim_ifc_federation_windows_runtime_regression as federation
 
 
-# This viewport keeps the full 970,755-splat comparison inside the native
-# striped OIT counter's conservative bound for an MSAA-1 render.
+# Keep the historical viewport and camera for direct density comparisons.
 SIZE = (640, 360)
 FOV = 44.
-SITE_BUDGET = 48 * 1024 * 1024
-OIT_BUDGET = 384 * 1024 * 1024
 IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
 
 
@@ -103,6 +100,14 @@ def stream(state, key):
     return federation.neural_layer(state, key).get('stream', {})
 
 
+def check_residency(stats):
+    assert 0 < stats['drawTileSplats'] <= stats['residentSplats'], stats
+    assert 0 < stats['peakAccountedGpuBytes'] <= stats['gpuBudgetBytes'], stats
+    assert stats['workspacePeakAccountedGpuBytes'] <= stats['workspaceGpuBudgetBytes'], stats
+    assert stats['residentGpuBytes'] + stats['pendingGpuBytes'] + stats['retiringGpuBytes'] <= stats['gpuBudgetBytes']
+    assert stats['failedTiles'] == 0, stats
+
+
 def coverage(editor, key, predicate=lambda stats: True):
     def ready(state):
         stats = stream(state, key)
@@ -135,12 +140,13 @@ def sample_flight(editor, route, target, key=None):
     for number, (eye, location) in enumerate(route):
         aim(editor, eye, location)
         if key is not None and number == len(route) // 2:
-            coverage(editor, key, lambda stats: any(tile.startswith('l3-') for tile in stats['drawTiles']))
+            coverage(editor, key, lambda stats: not stats['pendingRequests'] and
+                     any(tile.startswith('l3-') for tile in stats['drawTiles']))
         sampled = editor.command('tile-performance')
         perf = sampled['perf']
         device_peak = max(device_peak, perf['deviceLocalBytes'])
         oit_peak = max(oit_peak, perf['oitNodeBytes'])
-        assert 0 < oit_peak <= OIT_BUDGET, (number, oit_peak, perf['oitOverflowed'])
+        assert 0 < perf['oitNodeBytes'] <= perf['deviceLocalBytes'] and not perf['oitOverflowed'], (number, perf)
         for entry in perf['frameHistory']:
             if entry['gpuFrameIndex'] is not None:
                 graphics[entry['gpuFrameIndex']] = entry['gpuGraphicsMs']
@@ -148,6 +154,7 @@ def sample_flight(editor, route, target, key=None):
         capture(editor, picture)
         if key is not None:
             assert stream(sampled, key)['drawTiles'], (number, sampled['neuralCaptures'])
+            check_residency(stream(sampled, key))
         poses.append({'image': picture.name, 'camera': [eye, location], 'viewProjection': perf['viewProjection'],
                       'oitOverflowed': perf['oitOverflowed'], 'oitNodeBytes': perf['oitNodeBytes'],
                       **({'stream': stream(sampled, key)} if key is not None else {})})
@@ -244,7 +251,11 @@ def exercise(probe, work, district, fixture, technique, revision, steps):
         finish = coverage(editor, key, lambda stats: stats['evictedTiles'] > evictions_before_flight and
                                                        not stats['pendingRequests'])
         assert finish['publishedTiles'] > 1 and finish['missingTiles'] == finish['corruptTiles'] == 0, finish
-        assert 0 < finish['peakAccountedGpuBytes'] <= SITE_BUDGET, finish
+        check_residency(finish)
+        if sources.get('interpolatedElevations'):
+            peak = max(row['stream']['drawTileSplats'] for row in result['streamedFlight']['poses'])
+            assert peak > 970755, f'Dense flight never drew more than the original reference ({peak} splats)'
+            result['peakDrawTileSplats'] = peak
         result['settledStream'] = finish
         (work / 'streamed-flight-only.json').write_text(json.dumps(result, indent=2, allow_nan=False) + '\n', encoding='utf-8')
         save = work / 'belval-streamed.vsrfederation'
@@ -268,7 +279,7 @@ def exercise(probe, work, district, fixture, technique, revision, steps):
             fault_key, fault_registration = bindings[fault]
             federation.wait_operation(editor, 'register-neural-capture', path=str(fault_registration))
             fallback = coverage(editor, fault_key, lambda stats: stats[counter] == 1 and not stats['pendingRequests'])
-            assert fallback['peakAccountedGpuBytes'] <= SITE_BUDGET, fallback
+            check_residency(fallback)
             result['faultFallback'][fault] = fallback
             capture(editor, work / f'{fault}-fallback.png')
             remove_layer(editor, fault_key)

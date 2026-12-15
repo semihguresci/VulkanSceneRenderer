@@ -1,11 +1,11 @@
-# Feature parity implementation progress
+# Feature parity validation history
 
-> **Historical snapshot.** The status and limitations below apply to this document.
-> See the [current architecture](architecture.md) and [capability map](capabilities.md) for shipped and tested behavior.
+> **Historical record.** [Tracker #121](https://github.com/semihguresci/VulkanSceneRenderer/issues/121)
+> is closed. These October and November 2026 entries preserve measurements,
+> local evidence paths and outstanding work at each checkpoint. See the
+> [capability map](capabilities.md) for current support and qualification.
 
-Tracker: [#121](https://github.com/semihguresci/VulkanSceneRenderer/issues/121).
-First implementation batch, validated on 2026-10-25. Changes are in the local
-working tree; no commit, push or pull request was created by this batch.
+The first batch was validated on 25 October 2026 in a local working tree.
 
 ## Implemented
 
@@ -365,8 +365,9 @@ require both enabled logical-device features and sampled/filterable/transfer
 support; supported CPU/transcode fallbacks are explicit. Authored single or
 partial mip pyramids never regenerate. GPU readback verifies exact R16/float
 and compressed-block bytes plus distinct linear128 versus sRGB188 generated
-mip values. Per-image limits remain 256 MiB; aggregate decoded runtime texture
-preparation is 512 MiB, covering the existing 272 MiB decoded Sponza fixture.
+mip values. The original 512 MiB aggregate test covered the 272 MiB
+decoded Sponza fixture. [Current local texture imports](gltf-texture-ingestion.md#loading-a-large-texture-set)
+use device limits and an optional aggregate cap.
 
 Image selection validates alternate/core references and codec availability
 before resource reads. Images decode from detached, compression-normalized
@@ -840,7 +841,9 @@ The main renderer and ten focused targets compile successfully. Renderer `abec06
 
 ### Full editor design documentation — 2026-10-26
 
-`docs/ui-ux-design-guide.md` records the full feature-preservation map, workspace composition, visual tokens, interaction/accessibility contracts, capability statuses and migration checklist. Per the user's explicit update, the UI direction uses Dear ImGui docking and GLFW with optional permissively licensed libraries instead of Qt. The older player/editor plan now agrees. This is design guidance; it does not claim the proposed shell or unavailable authoring tools are implemented.
+The [UI design guide](ui-ux-design-guide.md) recorded the workspace layouts,
+feature map, visual tokens, keyboard behavior and acceptance checklist. The
+design chose Dear ImGui docking and GLFW with permissively licensed components.
 
 ### #108 existing-source live material edits validated — 2026-10-26
 
@@ -882,9 +885,11 @@ Evidence: `out/feature-parity/material-tail-validation-checkpoint.json`, `materi
 
 ### Full editor design references expanded — 2026-10-28
 
-Version 1.1 of `docs/ui-ux-design-guide.md`, its Word companion and `docs/player-editor-ux-plan.md` now maps proven Blender, Unreal Editor, Substance 3D Painter, Revit, 3ds Max, AutoCAD and Fusion interactions to one consistent Scene/Viewport/Inspector shell. The guide specifies familiar task workspaces, project and BIM browsing, contextual properties, material assignment, texture-slot organization, precision transforms, snapping, command discovery and persistent layouts. Official reference links accompany the concrete mappings. Existing feature-preservation tables and implementation statuses remain intact; the proposed presentation does not claim new modeling, painting or CAD kernels.
-
-The permissive Dear ImGui/GLFW direction remains. The Word guide was rendered and every one of its 17 pages visually inspected, with 511 ordered source blocks and 14 tables. The packaged renderer lacked bundled LibreOffice; isolated invisible Word COM and bundled Poppler produced the verified pages. QA: `out/ui-ux-design-guide/reference-v1.1/final-qa.json`. This is design documentation, not a claim that the full proposed editor shell has been implemented.
+Version 1.1 of the [UI design guide](ui-ux-design-guide.md) mapped familiar
+editor interactions to a common scene tree, viewport and inspector. The
+original layout review covered 17 rendered pages, 511 ordered source blocks
+and 14 tables. The local receipt was
+`out/ui-ux-design-guide/reference-v1.1/final-qa.json`.
 
 ### Assign and source-backed Make Unique validated — 2026-10-28
 

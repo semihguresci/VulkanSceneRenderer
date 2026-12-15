@@ -18,6 +18,8 @@ from pack_nerf_grid import IDENTITY, write_nerf_grid
 
 LOWER = (-4., -3., -9.)
 UPPER = (4., 3., -1.)
+DEFAULT_DIMENSIONS = (192, 144, 151)
+LEGACY_DIMENSIONS = (152, 112, 192)
 CAMERA_AXES = np.diag((-1., -1., -1.))
 TRAINING_X_MIRROR = (-1., 1., 1.)
 
@@ -110,8 +112,29 @@ def sample_world(model, positions, scale_xy):
     return density * length, radiance
 
 
+def pad_empty_colors(grid):
+    """Extend straight RGB by one voxel in place, keeping density unchanged."""
+    # Trilinear filtering blends colors even at corners with zero density.
+    # Use only occupied neighbors so padding cannot propagate between slabs.
+    samples = torch.from_numpy(grid)
+    slab = 16
+    for start in range(0, len(samples), slab):
+        end = min(start + slab, len(samples))
+        window = samples[max(0, start - 1):end + 1]
+        # Include one real slice on either side, with zeros at box boundaries.
+        # Explicit padding also handles grids only two vertices wide.
+        pad = (1, 1, 1, 1, int(start == 0), int(end == len(samples)))
+        weighted = F.pad(window.permute(3, 0, 1, 2), pad)
+        weighted[1:] *= weighted[:1]
+        totals = F.avg_pool3d(weighted, 3, stride=1, divisor_override=1).permute(1, 2, 3, 0)
+        target = samples[start:end]
+        fill = (target[..., 0] == 0) & (totals[..., 0] > 0)
+        neighbors = totals[fill]
+        target[..., 1:][fill] = neighbors[:, 1:] / neighbors[:, :1]
+
+
 @torch.no_grad()
-def bake(model, dimensions, lower, upper, scale_xy):
+def bake(model, dimensions, lower, upper, scale_xy, *, legacy=False):
     x, y, z = [torch.linspace(lo, hi, count) for lo, hi, count in zip(lower, upper, dimensions, strict=True)]
     sy, sx = torch.meshgrid(y, x, indexing='ij')
     xy = torch.stack((sx.flatten(), sy.flatten()), dim=1)
@@ -120,6 +143,8 @@ def bake(model, dimensions, lower, upper, scale_xy):
         voxels = torch.cat((xy, torch.full((len(xy), 1), depth)), dim=1)
         density, color = sample_world(model, voxels, scale_xy)
         result[i] = torch.cat((density[:, None], color), dim=1).reshape(len(y), len(x), 4).numpy()
+    if not legacy:
+        pad_empty_colors(result)
     return result
 
 
@@ -177,7 +202,7 @@ def psnr(a, b, mask=None):
     return float(-10 * np.log10(max(1e-12, np.mean(difference ** 2)))) if len(difference) else None
 
 
-def bake_benchmark(source, output, scene, dimensions, size):
+def bake_benchmark(source, output, scene, dimensions, size, *, legacy=False):
     if not all(2 <= n <= 192 for n in dimensions) or math.prod(dimensions) * 16 > 64 * (1 << 20):
         raise ValueError('Grid dimensions must be in [2, 192] and the payload must fit in 64 MiB')
     if not all(n > 0 for n in size) or math.prod(size) > 2_000_000:
@@ -196,7 +221,7 @@ def bake_benchmark(source, output, scene, dimensions, size):
     with np.load(paths[0], allow_pickle=False) as camera:
         scale_xy = 2 * camera['intrinsics'][:2] / camera['image_sizes']
     print(f'Baking {scene} at {dimensions}', flush=True)
-    grid = bake(TensorVMSplit(checkpoint), dimensions, LOWER, UPPER, scale_xy)
+    grid = bake(TensorVMSplit(checkpoint), dimensions, LOWER, UPPER, scale_xy, legacy=legacy)
     package = output / f'{scene}.vsrnerf'
     write_nerf_grid(package, grid, LOWER, UPPER)
     cameras, comparisons = [], []
@@ -240,6 +265,7 @@ def bake_benchmark(source, output, scene, dimensions, size):
     (output / 'site.json').write_text(json.dumps(site, indent=2, allow_nan=False) + '\n', encoding='utf-8')
     proof = {'source': f'https://huggingface.co/nerfbaselines/nerfbaselines/resolve/main/tensorf/llff/{scene}.zip',
              'checkpointSha256': sha256(checkpoint), 'gridBounds': [LOWER, UPPER], 'gridDimensions': dimensions,
+             'emptyVoxelColor': 'black' if legacy else 'densityWeightedNeighbors',
              'comparisons': comparisons}
     (output / 'comparison.json').write_text(json.dumps(proof, indent=2, allow_nan=False) + '\n', encoding='utf-8')
     print(json.dumps(proof, indent=2), flush=True)
@@ -250,12 +276,17 @@ def main():
     parser.add_argument('source', type=Path, help='extracted NerfBaselines result archive')
     parser.add_argument('output', type=Path, help='new comparison and package directory')
     parser.add_argument('--scene', choices=('room', 'fortress'), required=True)
-    parser.add_argument('--dimensions', nargs=3, type=int, default=(152, 112, 192), metavar=('X', 'Y', 'Z'))
+    parser.add_argument('--dimensions', nargs=3, type=int, metavar=('X', 'Y', 'Z'),
+                        help='override the grid dimensions (default 192 144 151)')
+    parser.add_argument('--legacy', action='store_true',
+                        help='keep empty voxels black and default to the original 152 112 192 grid')
     parser.add_argument('--size', nargs=2, type=int, default=(336, 252), metavar=('WIDTH', 'HEIGHT'))
     parser.add_argument('--threads', type=int, default=8)
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
-    bake_benchmark(args.source.resolve(), args.output.resolve(), args.scene, args.dimensions, tuple(args.size))
+    dimensions = args.dimensions or (LEGACY_DIMENSIONS if args.legacy else DEFAULT_DIMENSIONS)
+    bake_benchmark(args.source.resolve(), args.output.resolve(), args.scene, dimensions, tuple(args.size),
+                   legacy=args.legacy)
 
 
 if __name__ == '__main__':

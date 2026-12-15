@@ -21,6 +21,9 @@ namespace container::scene {
 inline constexpr std::string_view kGaussianSplatGltfExtension = "KHR_gaussian_splatting";
 
 inline constexpr uint32_t kGaussianSplatMaterialFloatCount = 8;
+// Keep detached CPU and untrusted imports bounded. Local renderer loads can
+// supply a larger limit independently of encoded file and GPU payload limits.
+inline constexpr size_t kDefaultGaussianDecodedBytes = 512u * 1024u * 1024u;
 
 [[nodiscard]] constexpr size_t gaussianSplatGpuBytesPerPoint(uint32_t coefficientCount,
                                                             bool relightable = false) noexcept {
@@ -73,9 +76,11 @@ struct GaussianSplatAsset {
 [[nodiscard]] GaussianSplatAsset loadGaussianSplatPly(
     const std::filesystem::path& path, uintmax_t maxInputBytes, std::stop_token stop = {},
     const glm::dvec3& sourceOrigin = glm::dvec3(0.0),
-    size_t maxGpuBytes = std::numeric_limits<size_t>::max());
+    size_t maxGpuBytes = std::numeric_limits<size_t>::max(),
+    size_t maxDecodedBytes = kDefaultGaussianDecodedBytes);
 [[nodiscard]] GaussianSplatAsset loadGaussianSplatGltf(
     const tinygltf::Model& model, std::stop_token stop = {},
-    size_t maxGpuBytes = std::numeric_limits<size_t>::max());
+    size_t maxGpuBytes = std::numeric_limits<size_t>::max(),
+    size_t maxDecodedBytes = kDefaultGaussianDecodedBytes);
 
 } // namespace container::scene

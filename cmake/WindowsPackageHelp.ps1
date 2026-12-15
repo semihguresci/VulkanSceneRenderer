@@ -63,11 +63,27 @@ function Resolve-ContainerWindowsHelpLink {
         throw "Cannot resolve Markdown link '$Destination' in packaged guide '$page'. Stage its target or correct the source link."
     }
     Assert-ContainerWindowsHelpPlainPath $source $SourcePrefix
-    $sourceRelative = $source.Substring($SourcePrefix.Length)
+    $sourceRelative = $source.Substring($SourcePrefix.Length).Replace('\', '/')
 
     $packagedTarget = $Targets[$source]
-    if (!$packagedTarget) {
-        $packagedTarget = Resolve-ContainerWindowsHelpPath $StagingPrefix $StagingPrefix ($sourceRelative.Replace('\', '/'))
+    # Keep one copy per referenced illustration, including ordinary links to
+    # full-size images. Never copy surrounding scene files or capture receipts.
+    if ($sourceRelative -match '^docs/(images/.+\.(?:png|jpe?g|webp|gif))\z' -and [IO.File]::Exists($source)) {
+        $packagedTarget = Resolve-ContainerWindowsHelpPath $StagingPrefix $StagingPrefix $Matches[1]
+        if (!$packagedTarget) { throw "Invalid package image path '$sourceRelative'." }
+        if (![IO.File]::Exists($packagedTarget)) {
+            # Validate the deepest existing ancestor before creating any directories.
+            $parent = [IO.Path]::GetDirectoryName($packagedTarget)
+            $existing = $parent
+            while (![IO.Directory]::Exists($existing)) {
+                $existing = [IO.Path]::GetDirectoryName($existing)
+            }
+            Assert-ContainerWindowsHelpPlainPath $existing $StagingPrefix
+            [void][IO.Directory]::CreateDirectory($parent)
+            [IO.File]::Copy($source, $packagedTarget)
+        }
+    } elseif (!$packagedTarget) {
+        $packagedTarget = Resolve-ContainerWindowsHelpPath $StagingPrefix $StagingPrefix $sourceRelative
     }
     if ($packagedTarget -and (Test-Path -LiteralPath $packagedTarget)) {
         Assert-ContainerWindowsHelpPlainPath $packagedTarget $StagingPrefix

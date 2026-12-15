@@ -51,6 +51,10 @@ struct TextureResourceLifecycleLimits {
   uint64_t maxLiveOwners{4'000'000},maxLiveReferences{4'000'000};
 };
 
+// Size initial scene publication from image data already resident on the CPU.
+// Edit transactions continue to supply their own explicit preparation limits.
+[[nodiscard]] TextureResourceLifecycleLimits TextureResourceLoadLimits(const TextureResourceLifecycleView&);
+
 class TextureResourceLifecycleGeneration;
 class TextureResourceReferenceOwner;
 class TextureResourceLifecycleCommand;

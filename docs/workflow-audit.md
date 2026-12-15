@@ -83,14 +83,38 @@ added after this audit. [Tracker #498](https://github.com/semihguresci/VulkanSce
 
 The viewport was 640 × 480 in Lit mode, using 1× MSAA, TAA and bloom off, manual exposure and the Khronos 1.4.363 synchronization validation layer. Tekla used camera `(90, 53, 50)` toward `(31, 13, −19)`, FOV 45°, exposure 0.25. The glTF material scene used `(0, 1.8, 6.5)` toward `(0, 0.8, 0)`, FOV 45°, exposure 1. Both reference engines used 4 samples per frame, 16 samples per pixel, seed 23, and 4 bounces. The receipts record image and sample settings. The evidence file contains the shared camera matrices.
 
-The bright magenta lines in the Tekla pictures are the source-elevation floor-plan overlay. For the visibility check its opacity was 1, width 2, and depth test was off so the linework remained visible through the structure. Normal materials supply the colored surfaces. A second toggle clipped geometry at Y = 13, then the test enabled the section visual, cap, hatch, and markers together. The table counts changed pixels between successive captures. Renderer diagnostics and the fixed-camera sidecars identify which backends actually ran.
+### Fixed-camera Tekla House comparison
 
-| Active technique | PNG floor-plan toggle | PNG section graphics toggle | EXR geometry clip | PNG evidence |
+These four viewport PNGs show **frame 12** of the
+[recorded sequence](images/workflow-audit/tekla-sequence.json) at revision
+`6463e46d`. The audit used Tekla House **IFCX**. For the separate native
+STEP IFC import, see the [structural views](ifc-import.md#inspect-a-native-step-ifc-model).
+
+| Forward raster | Deferred raster |
+| --- | --- |
+| ![Forward raster with magenta plans spanning the Tekla House storeys](images/workflow-audit/tekla-forward-raster.png) | ![Deferred raster from the same camera with the plan lines visible through the structure](images/workflow-audit/tekla-deferred-raster.png) |
+| **Vulkan ray tracing pipeline** | **Inline ray-query path tracing** |
+| ![Vulkan ray tracing at 16 samples per pixel with bright magenta plan lines](images/workflow-audit/tekla-ray-tracing.png) | ![Inline path tracing at 16 samples per pixel with the same plan overlay](images/workflow-audit/tekla-path-tracing.png) |
+
+The audit deliberately used **magenta** for the floor-plan lines, with full
+opacity, a 2 px stroke and depth testing off. That makes even the far edges
+visible through the building. Look along the front slab edge above the piles
+to compare line placement. The reference captures still show sampling noise
+in the shaded surfaces. For everyday review, [filter the plan by storey and
+enable depth testing](current-editor-controls.md#compare-a-floor-plan-and-a-section).
+
+The table compares each technique with its own previous frame in the
+sequence. Turning on the plan changed 61,330 pixels in each case. This count
+measures overlay coverage. The shaded images can differ between techniques.
+The next step clipped geometry at Y = 13, then enabled the section visual,
+cap, hatch and markers together. [Reproduce the comparison](#reproduce-the-capture-comparison).
+
+| Active technique | PNG floor-plan toggle | PNG section graphics toggle | EXR geometry clip | Frame 12 settings |
 | --- | ---: | ---: | ---: | --- |
-| Forward raster | 61,330 | 1,135 | 10,577 | [Tekla Forward](images/workflow-audit/tekla-forward-raster.png) |
-| Deferred raster | 61,330 | 1,135 | 12,541 | [Tekla Deferred](images/workflow-audit/tekla-deferred-raster.png) |
-| Vulkan ray tracing pipeline | 61,330 | 0 | 17,478 | [Tekla Vulkan ray tracing](images/workflow-audit/tekla-ray-tracing.png) |
-| Inline ray-query path tracing | 61,330 | 0 | 17,478 | [Tekla Path tracing](images/workflow-audit/tekla-path-tracing.png) |
+| Forward raster | 61,330 | 1,135 | 10,577 | [Forward](images/workflow-audit/tekla-forward-raster.png.capture.json) |
+| Deferred raster | 61,330 | 1,135 | 12,541 | [Deferred](images/workflow-audit/tekla-deferred-raster.png.capture.json) |
+| Vulkan ray tracing pipeline | 61,330 | 0 | 17,478 | [Vulkan ray tracing](images/workflow-audit/tekla-ray-tracing.png.capture.json) |
+| Inline ray-query path tracing | 61,330 | 0 | 17,478 | [Path tracing](images/workflow-audit/tekla-path-tracing.png.capture.json) |
 
 **Viewport PNG is verified** for the listed modes with `source: viewport`, `colorSpace: sRGB`, and `includesUi: false`. The floor plan recorded one source-elevation draw on the presentation route. This confirms visible Forward linework for the pinned Tekla control, which does not establish the source or settings of the original Forward report. [Forward BIM report #226](https://github.com/semihguresci/VulkanSceneRenderer/issues/226)
 

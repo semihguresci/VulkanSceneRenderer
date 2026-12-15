@@ -34,7 +34,7 @@ struct GaussianSplatDraw
     float* coefficients;
     uint coefficientCount;
     uint colorFlags;
-    uint boundedOitReservation;
+    uint boundedOitRows;
     uint footprintFilter;
     NeuralCaptureExclusionRegion* exclusions;
     uint exclusionCount;
@@ -49,6 +49,7 @@ struct GaussianSplatDraw
 static const uint kPixelFootprintFilter = 1u;
 static const float kPixelFilterVariance = 0.1;
 static const uint kGaussianSplatMaterialFloatCount = 8u;
+static const uint kAllOitRows = 0xffffffffu;
 
 struct SplatVertex
 {
@@ -62,6 +63,7 @@ struct SplatVertex
     [[vk::location(2)]] nointerpolation float distanceFromCamera;
     [[vk::location(3)]] nointerpolation float4 normalRoughness;
     [[vk::location(4)]] nointerpolation float metallic;
+    [[vk::location(5)]] nointerpolation uint2 oitWindowOrigin;
 };
 
 float3 RotateSplatAxis(float4 rotation, float3 axis)
@@ -129,6 +131,7 @@ SplatVertex vertMain(uint vertex : SV_VertexID, uint instance : SV_InstanceID)
     output.distanceFromCamera = 0.0;
     output.normalRoughness = 0.0.xxxx;
     output.metallic = 0.0;
+    output.oitWindowOrigin = uint2(0u, 0u);
     const GaussianSplat splat = draw.splats[instance];
     const float4 worldCenter = mul(draw.worldFromField, float4(splat.centerOpacity.xyz, 1.0));
     const float4 clip = mul(camera.viewProj, worldCenter);
@@ -209,6 +212,13 @@ SplatVertex vertMain(uint vertex : SV_VertexID, uint instance : SV_InstanceID)
     const float2 offsetNdc = (major * corner.x + minor * corner.y) * 2.0 * camera.renderExtent.zw;
     output.position = float4(clip.xy + offsetNdc * clip.w, clip.zw);
     output.gaussian = corner;
+    if (draw.boundedOitRows != 0u && draw.boundedOitRows != kAllOitRows)
+    {
+        const float2 uv = saturate(center * float2(0.5, -0.5) + 0.5);
+        const uint2 pixel = uint2(uv * camera.renderExtent.xy);
+        const uint2 halfWindow = uint2(OIT_COUNTER_STRIPE_COUNT, draw.boundedOitRows) / 2u;
+        output.oitWindowOrigin = pixel - min(pixel, halfWindow);
+    }
 
     const float3 view = worldCenter.xyz - camera.cameraWorldPosition.xyz;
     output.distanceFromCamera = length(view);
@@ -344,7 +354,16 @@ void fragMain(SplatVertex input
             return;
     }
     const uint2 pixel = uint2(input.position.xy);
-    const uint index = draw.boundedOitReservation != 0u ? AllocateBoundedOitNode(pixel) : AllocateOitNode(pixel);
+    // At most one pixel per stripe in each window row. Large footprints
+    // still contribute outside the window via saturating reservations.
+    const uint2 window = uint2(OIT_COUNTER_STRIPE_COUNT, draw.boundedOitRows);
+    const bool bounded = draw.boundedOitRows == kAllOitRows ||
+        (all(pixel >= input.oitWindowOrigin) && all(pixel - input.oitWindowOrigin < window));
+    uint index;
+    if (bounded)
+        index = AllocateBoundedOitNode(pixel);
+    else
+        index = AllocateOitNode(pixel);
     if (index == INVALID_NODE_INDEX)
         return;
     uint flags = draw.colorFlags;

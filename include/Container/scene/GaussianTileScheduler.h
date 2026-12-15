@@ -2,6 +2,7 @@
 
 #include <Container/common/CommonMath.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -32,6 +33,18 @@ struct GaussianTileLimits {
   uint64_t pendingEncodedBytes{64ull * 1024 * 1024};
   uint32_t maxPendingRequests{2};
   uint32_t cacheUpdates{90};
+};
+
+// Device usage already includes resident and retiring allocations. Pending
+// requests still need space when they finish decoding.
+struct GaussianTileMemory {
+  uint64_t capacity{};
+  uint64_t available{};
+
+  [[nodiscard]] constexpr uint64_t requestBytes(uint64_t accounted, uint64_t pending) const noexcept {
+    if (accounted >= capacity || pending >= available) return 0;
+    return std::min(capacity - accounted, available - pending);
+  }
 };
 
 enum class GaussianTileState : uint8_t {

@@ -1,6 +1,6 @@
 # Gaussian splats
 
-Open a supported PLY, SPZ, glTF, or GLB through **File → Open model** or pass it
+Open a supported PLY, SPZ, glTF, or GLB through **File → Open file…** or pass it
 to `--model`. Choose **Forward raster** or **Deferred raster**. A glTF
 scene can contain both triangle meshes and Gaussian splats. An auxiliary
 IFC, IFCX, or BIM model can share the viewport.
@@ -15,6 +15,16 @@ bounds include the ellipses out to three standard deviations.
 
 Use [surveyed neural site captures](neural-site-captures.md) to place a
 PLY or SPZ scan at verified coordinates alongside IFC and terrain.
+
+| IFC buildings alone | Same viewpoint with terrain splats |
+| --- | --- |
+| ![Belval building shells with the capture hidden](images/gaussian/district-hidden.png) | ![Roads and surveyed ground visible under the same building shells](images/gaussian/district-visible.png) |
+
+In the [Belval replay](gaussian-tile-manifest.md#reproduce-the-belval-flight),
+the splats carry surveyed or interpolated terrain heights and orthophoto colors. Toggle the
+capture to see roads, vegetation and parking areas appear under the IFC
+geometry. The [street views](belval-district-map.md#walk-through-the-campus)
+use a separate textured triangle mesh for the façades.
 
 ## File formats
 
@@ -38,14 +48,18 @@ PLY or SPZ scan at verified coordinates alongside IFC and terrain.
 - The supported profiles retain all RGB coefficients for spherical harmonic
   degrees 0–3. Each splat stores 1, 4, 9, or 16 RGB coefficients.
 
-SPZ decoding has a 512 MiB packed-plus-decoded storage budget and a 64 MiB
-Zstandard history limit. The importer validates stream sizes and integrity
-before publishing the asset. [Niantic SPZ format](https://github.com/nianticlabs/spz)
+Local GPU imports check the packed data, decoded field layout and actual
+Vulkan buffer requirements. Position and appearance data use separate
+buffers. The pass splits large draws so shader offsets stay representable.
+The standalone SPZ decoder retains a 512 MiB default for packed and decoded
+storage and a 64 MiB Zstandard history limit. The importer checks stream
+sizes and integrity before publication. [Niantic SPZ format](https://github.com/nianticlabs/spz)
 
 The raster path depth-tests splats against opaque geometry. The transparent
 resolve orders overlapping splat footprints and preserves the authored
-transfer curve for sRGB splat compositing. It uses the existing OIT budget
-and retains up to 64 layers per pixel sample. Active volume passes convert
+transfer curve for sRGB splat compositing. The shared OIT node pool
+[grows with available device memory](gaussian-tile-manifest.md#use-in-an-ifc-workspace).
+The resolve retains up to 64 layers per pixel sample. Active volume passes convert
 individual splat layers to linear color as part of media integration.
 Viewport exposure and tone mapping apply to the combined image.
 

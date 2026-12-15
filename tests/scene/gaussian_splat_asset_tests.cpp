@@ -1,4 +1,5 @@
 #include "Container/scene/GaussianSplatAsset.h"
+#include "Container/scene/GaussianSplatLayout.h"
 #include "Container/geometry/GltfModelLoader.h"
 
 #include <gtest/gtest.h>
@@ -19,6 +20,55 @@
 
 namespace container::scene {
 namespace {
+
+TEST(GaussianSplatLayoutTest, UsesSeparateDeviceBuffersForLargeMixedFields) {
+  GaussianSplatBufferLayout layout;
+  constexpr auto maxBufferBytes = 12'000'000ull * 48;
+  layout.append(8'736'795, 1, false, maxBufferBytes);
+  EXPECT_EQ(layout.splatBytes + layout.appearanceBytes, 524'207'700u);
+  layout.append(3'263'205, 4, true, maxBufferBytes);
+  EXPECT_EQ(layout.splatBytes, maxBufferBytes);
+  EXPECT_EQ(layout.appearanceBytes, 8'736'795u * 12 + 3'263'205u * 80);
+  EXPECT_THROW(layout.append(1, 1, false, maxBufferBytes), std::runtime_error);
+  EXPECT_EQ(layout.splatBytes, maxBufferBytes);
+}
+
+TEST(GaussianSplatLayoutTest, ChecksAppearanceCapacityAndArithmeticBeforePacking) {
+  GaussianSplatBufferLayout layout;
+  constexpr size_t stride = 16 * 3 * sizeof(float) + kGaussianSplatMaterialFloatCount * sizeof(float);
+  layout.append(1, 16, true, stride);
+  EXPECT_THROW(layout.append(1, 1, false, stride), std::runtime_error);
+  EXPECT_THROW(layout.append(std::numeric_limits<size_t>::max(), 16, true, UINT64_MAX), std::runtime_error);
+  EXPECT_THROW(layout.append(1, 0, false, UINT64_MAX), std::invalid_argument);
+  EXPECT_EQ(layout.appearanceBytes, stride);
+  EXPECT_EQ(gaussianSplatDrawCapacity(16, true, 3 * stride - 1), 2u);
+  EXPECT_EQ(gaussianSplatDrawCapacity(1, false, 48 * 3), 3u);
+  EXPECT_LE(gaussianSplatDrawCapacity(16, true, UINT32_MAX) * stride, static_cast<size_t>(INT32_MAX));
+}
+
+TEST(GaussianSplatLayoutTest, DenseOitUsesBoundedWindowsAndHonorsSampleCount) {
+  EXPECT_EQ(gaussianSplatOitRows(1'174'405, 640, 360, 1, 64), UINT32_MAX);
+  EXPECT_EQ(gaussianSplatOitRows(1'174'406, 640, 360, 1, 64), 360u);
+  EXPECT_EQ(gaussianSplatOitRows(3'174'295, 640, 360, 1, 64), 360u);
+  EXPECT_EQ(gaussianSplatOitRows(8'736'795, 640, 360, 1, 64), 241u);
+  EXPECT_EQ(gaussianSplatOitRows(8'736'795, 3840, 2160, 8, 64), 30u);
+  EXPECT_EQ(gaussianSplatOitRows(UINT64_MAX, 640, 360, 1, 64), 0u);
+  EXPECT_EQ(gaussianSplatOitRows(1, 0, 360, 1, 64), 0u);
+  EXPECT_EQ(gaussianSplatOitRows(1, 640, 360, 0, 64), 0u);
+}
+
+TEST(GaussianSplatLayoutTest, MixedOitReservationsCannotWrapACounter) {
+  constexpr uint64_t stripes = 64;
+  constexpr uint64_t saturated = UINT32_MAX / stripes + 2;
+  for (const uint32_t samples : {1u, 2u, 4u, 8u, 16u, 32u, 64u}) {
+    for (const uint32_t count : {1u, 16'384u, 3'174'295u, 8'736'795u, UINT32_MAX}) {
+      constexpr uint32_t width = 1921, height = 1080;
+      const auto rows = gaussianSplatOitRows(count, width, height, samples, stripes);
+      const auto perStripe = rows == UINT32_MAX ? (width + stripes - 1) / stripes * height : 2ull * rows;
+      EXPECT_LE(saturated + perStripe * count * samples, UINT32_MAX);
+    }
+  }
+}
 
 class GaussianSplatPlyTest : public testing::Test {
 protected:
@@ -127,6 +177,26 @@ TEST_F(GaussianSplatPlyTest, ReadsMarkedRelightingMaterialsWithinTheSharedGpuBud
   }
   write(false, 1, 0, "Unmarked capture", channels);
   EXPECT_FALSE(loadGaussianSplatPly(path_, 8192).hasRelightableMaterials());
+}
+
+TEST_F(GaussianSplatPlyTest, SceneLoadForwardsIndependentEncodedDecodedAndGpuLimits) {
+  write(false, 1, 0);
+  constexpr auto decoded = sizeof(GaussianSplatField) + sizeof(GaussianSplat) + sizeof(glm::vec3);
+  geometry::gltf::LoadOptions options;
+  options.enableGaussianSplats = true;
+  options.maxGaussianDecodedBytes = decoded - 1;
+  options.maxGaussianGpuBytes = gaussianSplatGpuBytesPerPoint(1);
+  const auto utf8 = path_.u8string();
+  const std::string path(utf8.begin(), utf8.end());
+  EXPECT_THROW((void)geometry::gltf::LoadModelWithSource(path, options), std::runtime_error);
+  options.maxGaussianDecodedBytes = decoded;
+  ASSERT_EQ(geometry::gltf::LoadModelWithSource(path, options).gaussianSplats->splatCount(), 1);
+  options.maxGaussianDecodedBytes = std::numeric_limits<size_t>::max();
+  --options.maxGaussianGpuBytes;
+  EXPECT_THROW((void)geometry::gltf::LoadModelWithSource(path, options), std::runtime_error);
+  ++options.maxGaussianGpuBytes;
+  options.maxInputBytes = std::filesystem::file_size(path_) - 1;
+  EXPECT_THROW((void)geometry::gltf::LoadModelWithSource(path, options), std::runtime_error);
 }
 
 TEST_F(GaussianSplatPlyTest, RejectsIncompleteOrInvalidRelightingMaterials) {
@@ -289,6 +359,17 @@ TEST(GaussianSplatGltfTest, RejectsPartialHarmonicsInvalidStorageAndUnknownKerne
   EXPECT_THROW((void)loadGaussianSplatGltf(model), std::runtime_error);
   primitive.extensions.clear();
   EXPECT_TRUE(loadGaussianSplatGltf(model).fields.empty());
+}
+
+TEST(GaussianSplatGltfTest, AggregatesCpuAndGpuLimitsAcrossPrimitives) {
+  auto model = gltfFixture();
+  auto& primitives = model.meshes[1].primitives;
+  primitives.push_back(primitives.front());
+  constexpr auto gpu = 4 * gaussianSplatGpuBytesPerPoint(1);
+  constexpr auto decoded = 2 * sizeof(GaussianSplatField) + 4 * (sizeof(GaussianSplat) + sizeof(glm::vec3));
+  EXPECT_THROW((void)loadGaussianSplatGltf(model, {}, gpu, decoded - 1), std::runtime_error);
+  EXPECT_THROW((void)loadGaussianSplatGltf(model, {}, gpu - 1, decoded), std::runtime_error);
+  EXPECT_EQ(loadGaussianSplatGltf(model, {}, gpu, decoded).splatCount(), 4);
 }
 
 } // namespace

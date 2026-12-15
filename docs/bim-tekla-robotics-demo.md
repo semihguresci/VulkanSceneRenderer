@@ -12,6 +12,13 @@ Use `TeklaHouse.ifc` from buildingSMART revision
 `1a63082ada967c683cfacee2005f8f749c8e1b79`. The runner verifies its SHA-256
 before starting the simulation. [Pinned Tekla House STEP IFC](https://github.com/buildingSMART/IFC5-development/blob/1a63082ada967c683cfacee2005f8f749c8e1b79/examples/Tekla%20House/TeklaHouse.ifc)
 
+![Tekla House STEP IFC viewed from above, showing exposed columns, slabs and foundations](images/readme/bim-tekla-native-ifc.jpg)
+
+This [path-traced overview](images/readme/grades/tekla-capture.json) shows
+the structural model used for the drive. The robot's onboard view is a
+separate 320 × 240 capture. Use the final frame to identify the column among
+the repeated supports.
+
 ## Run the demonstration
 
 Use a Developer PowerShell with the Release build prerequisites configured.
@@ -38,6 +45,27 @@ stage logs under `logs/`.
 Pass `--cpu-only` to check the route, LiDAR observation, and OpenUSD export
 without starting the renderer. Use `--validation` for a camera run on a build
 with the Khronos Vulkan validation layer configured.
+
+## Check the column from the robot
+
+After a full run, open the camera recording in
+[Dataset Review](sensor-camera-datasets.md#monitor-a-capture-and-review-annotations).
+
+```powershell
+& "$build/VulkanSceneRenderer.exe" --review-dataset out/tekla-inspection/camera-capture
+```
+
+Choose frame **20** and set **Pixel probe** to X **160**, Y **120**.
+Match the instance and semantic IDs to occurrence `#14449` in
+`camera-capture/labels.json`. Both observations below come from tick 570.
+
+| Sensor | Field in `summary.json` | Expected measurement |
+| --- | --- | ---: |
+| Camera center pixel | `cameras.inspectionCenterPixel.Z` | 1.38 ± 0.02 m axial depth |
+| Forward LiDAR beam | `inspectionTarget.rangeMeters` | 1.50 ± 0.01 m range |
+
+The camera sits 0.12 m ahead of the scanner and pitches by 0.06 radians.
+The two sensors see the same column from different origins.
 
 ## Replay the robot in OpenUSD
 

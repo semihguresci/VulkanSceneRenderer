@@ -4,10 +4,12 @@
 #include "Container/renderer/bim/BimLightingOverlayRecorder.h"
 #include "Container/renderer/core/RendererMsaa.h"
 #include "Container/renderer/effects/OitManager.h"
+#include "Container/renderer/effects/OitPoolGrowth.h"
 #include "Container/renderer/forward/ForwardRasterResourceBridge.h"
 #include "Container/renderer/lighting/SubmittedUploadWait.h"
 #include "Container/renderer/pipeline/RasterShaderInterface.h"
 #include "Container/utility/AllocationManager.h"
+#include "Container/utility/DeviceHeapBudget.h"
 #include "Container/utility/Logger.h"
 #include "Container/utility/PipelineManager.h"
 #include "Container/utility/SceneData.h"
@@ -435,18 +437,17 @@ bool FrameResourceManager::growOitPoolIfNeeded(uint32_t imageIndex) {
 
   uint64_t growthLimit = maxOitNodeCapacity_;
   if (frame.gaussianOitDraws) {
-    // Gaussian coverage can submit many fragments for one pixel. Limit its
-    // growth across every target image while keeping the ordinary viewport pool.
-    constexpr uint64_t kGaussianOitGrowthBudget = 384ull * 1024 * 1024;
-    const uint64_t pixels = uint64_t{sceneExtent_.width} * sceneExtent_.height;
-    const uint64_t baseline = std::min(pixels, growthLimit / kOitAvgNodesPerPixel) * kOitAvgNodesPerPixel;
-    const uint64_t budgetNodes = kGaussianOitGrowthBudget / sizeof(OitNode) / frames_.size();
-    growthLimit = std::min(growthLimit, std::max(baseline, budgetNodes));
+    // The old pools are retired before replacement. Charge only the
+    // increase, once per swapchain image, to their actual heap.
+    const auto heap = gpu::deviceHeapBudget(*device_, allocationMgr_->memoryManager()->allocator(),
+                                            frame.oitNodeBuffer.allocation_info.memoryType);
+    growthLimit = oitPoolGrowthLimit(frame.oitNodeCapacity, maxOitNodeCapacity_,
+                                     heap.available, frames_.size(), sizeof(OitNode));
   }
   if (frame.oitNodeCapacity >= growthLimit) {
     if (!oitPoolOverflowed_)
       spdlog::warn("OIT storage reached the {} limit of {} nodes. Some transparent fragments were dropped.",
-                   frame.gaussianOitDraws && growthLimit < maxOitNodeCapacity_ ? "Gaussian frame budget" : "device",
+                   growthLimit < maxOitNodeCapacity_ ? "available heap memory" : "device",
                    growthLimit);
     oitPoolOverflowed_ = true;
     return false;

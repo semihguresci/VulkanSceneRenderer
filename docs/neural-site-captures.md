@@ -31,8 +31,10 @@ same camera on open. Choose **Return to editor camera** before saving if the
 workspace should open in the fitted scene view. A missing capture file leaves
 the workspace available with the editor camera and a diagnostic.
 Registration manifests can be up to 2 MiB. A workspace can store up to
-8 MiB of combined registration and calibration metadata. The Gaussian site
-captures share a 512 MiB GPU asset budget.
+8 MiB of combined registration and calibration metadata. Gaussian buffers
+use the device allocation limits. [Tiled captures](gaussian-tile-manifest.md)
+admit requests based on available GPU memory and keep a parent visible
+while finer tiles are pending.
 
 See the [real-site replay guide](scan-to-bim-replay.md) for the Belval district
 and ETH3D Pipes validation cases.
@@ -49,6 +51,15 @@ Occlusion** shows capture opacity behind opaque scene geometry in amber and
 exposed capture opacity in cyan. Hide other scene layers to inspect how a
 specific proposal covers the scan.
 
+| Lit viewport | Capture Coverage | Capture Overlap |
+| --- | --- | --- |
+| ![Orange radiance field crossing the left side of a blue glass pane in an IFC doorway](images/neural/doorway-viewport.png) | ![Grayscale field opacity fading to black partway across the doorway](images/neural/doorway-capture-coverage.png) | ![Cyan field, pale overlap in the middle and a red strip of glazing on the right](images/neural/doorway-capture-overlap.png) |
+
+Follow the pane from left to right. The pink area in the lit view combines
+the orange field and blue glazing. Where the field ends, the pane stays
+blue. That strip is black in **Capture Coverage** and red in **Capture
+Overlap** because only the transparent proposal contributes there.
+
 These views report rendered opacity. The capture formats supply density or
 splat opacity as a coverage signal. Use the registration controls and
 independent check residuals to evaluate positional confidence. In a region
@@ -62,6 +73,14 @@ enter its minimum and maximum corners in project XYZ metres, and choose
 the capture's preview placement. The workspace stores up to eight boxes per
 capture. The global section plane and scene clip box also clip the capture.
 Selection and engineering measurements use their IFC or survey sources.
+
+| Capture Occlusion | After excluding the field in front of the glass |
+| --- | --- |
+| ![Cyan exposed field with a pale vertical band over the opaque IFC wall](images/neural/doorway-capture-occlusion.png) | ![Darker cyan rectangle in the opening after removing only the foreground part of the field](images/neural/doorway-masked-capture-occlusion.png) |
+
+The darker rectangle still has some cyan because the box stops at the glass.
+Field samples behind the pane remain visible. The pale band on the left marks
+the IFC wall, where some of the field is hidden by opaque geometry.
 
 Registered Gaussian splats and transparent IFC/glTF geometry share a reverse-Z
 depth order along each view ray. A splat uses the same billboard depth for
@@ -77,18 +96,34 @@ The saved alignment, layer visibility, and exclusion boxes apply to both. See
 transparency limits. Path tracing and Vulkan ray tracing retain the BIM scene
 and the saved registration for later use in a raster view.
 
-Run the [native replay](../tests/validation/bim_neural_compositing_windows_runtime_regression.py)
-from a Visual Studio developer shell with a Ninja Release build to reproduce
-the indoor doorway and outdoor glass and foliage scenes.
+### Reproduce the doorway comparison
+
+The five 480 × 360 images above come from the project's synthetic doorway
+fixture in the Deferred raster viewport at revision `63044b0e`. The
+[native replay](../tests/validation/bim_neural_compositing_windows_runtime_regression.py)
+generates the IFC wall, glTF glass and a uniform radiance field with known
+extinction. Run it from a Visual Studio developer shell with a Ninja Release
+build, Vulkan validation layers, NumPy, Pillow and Python OpenCV with OpenEXR
+support.
 
 ```powershell
-python tests/validation/bim_neural_compositing_windows_runtime_regression.py --build-dir build/release --output-dir build/neural-compositing-replay
+python -B tests/validation/bim_neural_compositing_windows_runtime_regression.py `
+    --build-dir out/build/windows-release --output-dir out/neural-compositing `
+    --technique deferred-raster --case doorway
 ```
 
-The replay records linear EXRs, viewport PNGs, and analytic masks and metric
-depths for three camera positions per scene. It also checks the fixed camera
-at twice the preview resolution, the saved region box, and the IFC selection
-and measurement before and after the edit.
+Open `deferred-raster/doorway/evidence.json` in the generated
+`bim-neural-compositing-*` directory. For the middle camera,
+`frames[1].doorwaySplitError` was 0.00028, the largest absolute linear RGB
+channel error in a 3 × 3 patch where the glass cuts through the field.
+Treating the whole field as foreground or background gave errors of 0.117
+and 0.254 respectively. These checks use the linear EXRs. The viewport PNGs
+show the corresponding display colors.
+
+Omit `--technique` and `--case` to exercise both raster paths and the
+outdoor glass and Gaussian foliage scene. The replay also checks the fixed
+camera at twice the preview resolution, the saved exclusion box and the IFC
+selection and measurement before and after the edit.
 
 ## Registration JSON
 

@@ -1,9 +1,11 @@
 """CPU checks for installer qualification guards and artifact identity."""
 
 import ctypes
+import os
 from pathlib import Path
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -263,6 +265,7 @@ class InstallerPayloadTests(unittest.TestCase):
         image = self.expected / "images/guide view.png"
         image.parent.mkdir()
         image.write_bytes(b"Illustration fixture")
+        self.manifest["runtime_sha256"]["images/guide view.png"] = smoke.sha256(image)
         self.write_help_page("README.md", "[Capture guide](docs/sensor-camera-datasets.md#capture)\n")
         self.write_help_page("docs/sensor-camera-datasets.md",
                              "[`Capture`](../examples/dataset/capture.json) · [Examples](../examples)\n"
@@ -279,6 +282,81 @@ class InstallerPayloadTests(unittest.TestCase):
         shutil.copytree(self.expected, self.install, dirs_exist_ok=True)
         (self.install / "unins000.exe").write_bytes(b"Uninstaller fixture")
         self.assertEqual(smoke.verify_manifest(self.install, installed=True), self.manifest)
+
+    def stage_help(self, source):
+        return subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command",
+             "$ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest; "
+             ". ./cmake/WindowsPackageHelp.ps1; "
+             "Update-ContainerWindowsHelpLinks -SourceDirectory $env:HELP_SOURCE -StagingDirectory $env:HELP_STAGE "
+             "-GuidePaths @{'docs/start.md'='README.md'; 'docs/sensor-camera-datasets.md'='docs/sensor-camera-datasets.md'} "
+             "-SourceCommit ('b' * 40)"],
+            cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=30,
+            env=dict(os.environ, HELP_SOURCE=str(source), HELP_STAGE=str(self.expected)))
+
+    @unittest.skipUnless(shutil.which("pwsh"), "Requires PowerShell 7")
+    def test_help_stages_only_referenced_images_and_rewrites_moved_pages(self):
+        self.add_help_index()
+        source = self.expected.parent / "source tree"
+        images = source / "docs/images/new gallery"
+        images.mkdir(parents=True)
+        for name in ("view.png", "photo.jpg", "unused.png", "capture.json"):
+            (images / name).write_bytes(name.encode())
+        (source / "other.png").write_bytes(b"Outside the image directory")
+        start = ('![View](<images/new gallery/view.png> "Camera")\n'
+                 '[Receipt](images/new%20gallery/capture.json) [Other](../other.png)\n'
+                 '`![Inline](images/new%20gallery/unused.png)`\n')
+        nested = ('![Same view](images/new%20gallery/view.png?size=full#camera)\n'
+                  '[Full photo](images/new%20gallery/photo.jpg)\n'
+                  '~~~markdown\n![Sample](images/absent.png)\n~~~\n')
+        guide = "docs/sensor-camera-datasets.md"
+        for src, dst, text in (("docs/start.md", "README.md", start), (guide, guide, nested)):
+            (source / src).write_text(text, encoding="utf-8")
+            self.write_help_page(dst, text)
+        result = self.stage_help(source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((source / guide).read_text(encoding="utf-8"), nested)
+        self.assertIn("![Same view](../images/new%20gallery/view.png?size=full#camera)",
+                      (self.expected / guide).read_text(encoding="utf-8"))
+        photos = {path.relative_to(self.expected).as_posix(): path.read_bytes()
+                  for path in (self.expected / "images").rglob("*") if path.is_file()}
+        self.assertEqual(photos, {"images/new gallery/view.png": b"view.png", "images/new gallery/photo.jpg": b"photo.jpg"})
+        hashes = self.manifest["runtime_sha256"]
+        for name in self.manifest["offline_help"]:
+            hashes[name] = smoke.sha256(self.expected / name)
+        smoke.write_json(self.expected / "build-info.json", self.manifest)
+        with self.assertRaisesRegex(RuntimeError, "Offline image missing runtime hash"):
+            smoke.verify_manifest(self.expected)
+        for name in photos:
+            hashes[name] = smoke.sha256(self.expected / name)
+        smoke.write_json(self.expected / "build-info.json", self.manifest)
+        self.assertEqual(smoke.verify_manifest(self.expected), self.manifest)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "Requires PowerShell 7")
+    def test_help_rejects_linked_image_ancestors_before_copying(self):
+        self.add_help_index()
+        source = self.expected.parent / "source"
+        outside = self.expected.parent / "outside"
+        outside.mkdir()
+        images = source / "docs/images"
+        (images / "gallery/nested").mkdir(parents=True)
+        (images / "gallery/nested/view.png").write_bytes(b"View")
+        (self.expected / "images").mkdir()
+        try:
+            (images / "alias").symlink_to(images / "gallery", target_is_directory=True)
+            (self.expected / "images/gallery").symlink_to(outside, target_is_directory=True)
+        except (NotImplementedError, OSError) as exc:
+            self.skipTest(f"Cannot create test symlinks: {exc}")
+        (source / "docs/sensor-camera-datasets.md").write_text("# Guide", encoding="utf-8")
+        for folder in ("alias", "gallery"):
+            with self.subTest(folder=folder):
+                content = f"![Image](images/{folder}/nested/view.png)"
+                (source / "docs/start.md").write_text(content, encoding="utf-8")
+                self.write_help_page("README.md", content)
+                result = self.stage_help(source)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("linked file or directory", result.stderr)
+                self.assertFalse(any(outside.iterdir()))
 
     def test_offline_help_index_requires_hashed_core_and_optional_pages(self):
         self.add_help_index()

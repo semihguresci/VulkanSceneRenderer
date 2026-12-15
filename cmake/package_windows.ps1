@@ -659,10 +659,6 @@ Get-ChildItem -LiteralPath (Join-Path $runtimeDirectory 'models') -File |
     Where-Object { $_.Name -eq 'basic_cube.gltf' -or $_.Name -eq 'basic_triangle.gltf' -or $_.Name -like 'cube_*.png' } |
     Copy-Item -Destination $modelsDirectory.FullName
 Copy-Item -LiteralPath (Join-Path $sourceDirectory 'LICENSE') -Destination $stagingDirectory
-$guideImages = New-Item -ItemType Directory -Path (Join-Path $stagingDirectory 'images')
-foreach ($imageFolder in @('fsr', 'screen-space-reflections')) {
-    Copy-Item -LiteralPath (Join-Path $sourceDirectory "docs/images/$imageFolder") -Destination $guideImages.FullName -Recurse
-}
 $captureToolsDirectory = New-Item -ItemType Directory -Path (Join-Path $stagingDirectory 'tools')
 foreach ($captureTool in @('gfxreconstruct.py', 'gfxreconstruct.ps1', 'comfyui_bridge.py')) {
     Copy-Item -LiteralPath (Join-Path $sourceDirectory "tools/$captureTool") -Destination $captureToolsDirectory.FullName
@@ -817,6 +813,8 @@ if ($tinyUsdzEnabled) {
 
 # Bind the build manifest to the staged payload that is actually archived.
 . (Join-Path $PSScriptRoot 'WindowsPackageHelp.ps1')
+# The link pass stages only the images referenced by the selected guides.
+$guideImages = New-Item -ItemType Directory -Path (Join-Path $stagingDirectory 'images')
 Update-ContainerWindowsHelpLinks -SourceDirectory $sourceDirectory -StagingDirectory $stagingDirectory `
     -GuidePaths $helpPaths -SourceCommit $sourceCommit
 
