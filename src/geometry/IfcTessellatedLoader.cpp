@@ -282,7 +282,11 @@ private:
     }
     if (c == '$' || c == '*') {
       ++pos_;
-      return {};
+      // Semantic readers must distinguish a derived attribute (*) from
+      // an unset optional unit ($), which can inherit a project default.
+      StepValue value{};
+      if (semanticValueCount_ && c == '*') value.text = "*";
+      return value;
     }
     return parseTokenOrTypedValue();
   }

@@ -1,7 +1,7 @@
 #include "Container/geometry/IfcTessellatedLoader.h"
 
 #include "Container/utility/ModelImportCancellation.h"
-#include "IfcSemanticValues.h"
+#include "IfcMeasureUnits.h"
 
 #include <cmath>
 #include <map>
@@ -15,21 +15,9 @@ using detail::Entity;
 using detail::SemanticStep;
 using detail::StepValue;
 using namespace detail::semantic;
-using util::BimQuantityKind;
+using namespace detail::measures;
 using util::IfcQuantityProduct;
 using util::IfcScalarQuantity;
-
-struct Dimension {
-  BimQuantityKind kind;
-  std::string_view entity, unitType, siName;
-  int power;
-};
-
-constexpr Dimension dimensions[]{
-    {BimQuantityKind::Length, "IFCQUANTITYLENGTH", "LENGTHUNIT", "METRE", 1},
-    {BimQuantityKind::Area, "IFCQUANTITYAREA", "AREAUNIT", "SQUARE_METRE", 2},
-    {BimQuantityKind::Volume, "IFCQUANTITYVOLUME", "VOLUMEUNIT", "CUBIC_METRE", 3},
-    {BimQuantityKind::Count, "IFCQUANTITYCOUNT", {}, {}, 0}};
 
 bool retain(std::string_view schema, std::string_view type) {
   const auto index = schemaIndex(schema);
@@ -38,8 +26,7 @@ bool retain(std::string_view schema, std::string_view type) {
   return entityLayout(type, *index) || type == "IFCRELDEFINESBYPROPERTIES" ||
       type == "IFCRELDEFINESBYTYPE" || type == "IFCRELCONTAINEDINSPATIALSTRUCTURE" ||
       type == "IFCELEMENTQUANTITY" || type == "IFCPHYSICALCOMPLEXQUANTITY" ||
-      type.starts_with("IFCQUANTITY") || type == "IFCUNITASSIGNMENT" ||
-      type == "IFCMEASUREWITHUNIT" || type == "IFCDIMENSIONALEXPONENTS" || type.ends_with("UNIT");
+      type.starts_with("IFCQUANTITY") || retainUnit(type);
 }
 
 // The shared schema table covers all IfcObjectDefinition descendants. Types,
@@ -62,17 +49,6 @@ bool occurrence(std::string_view type, size_t schema) {
   return std::ranges::find(other, type) == std::end(other);
 }
 
-const Entity* lookup(const SemanticStep& source, const StepValue* reference) {
-  if (!reference || reference->kind != Kind::Ref)
-    return nullptr;
-  const auto it = source.entities.find(reference->ref);
-  return it == source.entities.end() ? nullptr : &it->second;
-}
-
-std::string label(const Entity& row, size_t index) {
-  return stringValue(arg(row, index)).value_or("");
-}
-
 // Keep the browser's dotted path convention without conflating a literal
 // set called A.B with the complex quantity B in set A.
 std::string pathSegment(const Entity& row, size_t index) {
@@ -83,125 +59,6 @@ std::string pathSegment(const Entity& row, size_t index) {
     result += c;
   }
   return result;
-}
-
-bool enumerated(const StepValue* value, std::string_view name) {
-  return value && value->kind == Kind::Enum && value->text == name;
-}
-
-// Recheck the retained token. The geometry reader also accepts C number
-// spellings and can round a tiny nonzero exponent down to zero.
-std::optional<double> scalar(const StepValue* value) {
-  if (!value || value->kind != Kind::Number)
-    return {};
-  std::string_view text = value->text;
-  if (text.starts_with('+'))
-    text.remove_prefix(1);
-  double number{};
-  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
-  if (error != std::errc{} || end != text.data() + text.size() || !std::isfinite(number) || number < 0)
-    return {};
-  return number;
-}
-
-struct Unit {
-  std::string name;
-  double factor{};
-  std::string diagnostic;
-};
-
-Unit siUnit(const Entity& row, const Dimension& dimension) {
-  struct Prefix {
-    std::string_view name, symbol;
-    int exponent;
-  };
-  static constexpr Prefix prefixes[]{
-      {"EXA", "E", 18}, {"PETA", "P", 15}, {"TERA", "T", 12}, {"GIGA", "G", 9},
-      {"MEGA", "M", 6}, {"KILO", "k", 3}, {"HECTO", "h", 2}, {"DECA", "da", 1},
-      {"DECI", "d", -1}, {"CENTI", "c", -2}, {"MILLI", "m", -3}, {"MICRO", "µ", -6},
-      {"NANO", "n", -9}, {"PICO", "p", -12}, {"FEMTO", "f", -15}, {"ATTO", "a", -18}};
-  const auto* prefix = arg(row, 2);
-  const auto* name = arg(row, 3);
-  const std::string raw = (prefix && !omitted(prefix) ? prefix->text + " " : "") +
-      (name ? name->text : "#" + std::to_string(row.id));
-  if (!enumerated(name, dimension.siName))
-    return {raw, 0, "Incompatible IFC SI unit"};
-  const auto suffix = dimension.power == 1 ? "m" : dimension.power == 2 ? "m2" : "m3";
-  if (omitted(prefix))
-    return {suffix, 1};
-  for (const auto& entry : prefixes)
-    if (enumerated(prefix, entry.name))
-      return {std::string(entry.symbol) + suffix, std::pow(10., entry.exponent * dimension.power)};
-  return {raw, 0, "Unsupported IFC SI prefix"};
-}
-
-Unit unitFor(const SemanticStep& source, const StepValue* ref, const Dimension& dimension, int depth = 0) {
-  const auto* row = lookup(source, ref);
-  const std::string id = ref && ref->kind == Kind::Ref ? "#" + std::to_string(ref->ref) : "";
-  if (!row)
-    return {id, 0, "Missing or invalid IFC unit reference"};
-  if (depth >= 16)
-    return {id, 0, "Cyclic or excessively nested IFC unit conversion"};
-  if (!dimension.power || !enumerated(arg(*row, 1), dimension.unitType)) {
-    auto name = label(*row, 2);
-    if (row->type == "IFCSIUNIT")
-      for (const auto& actual : dimensions)
-        if (actual.power && enumerated(arg(*row, 1), actual.unitType))
-          name = siUnit(*row, actual).name;
-    return {name.empty() ? id : name, 0, "Incompatible IFC unit dimension"};
-  }
-  if (row->type == "IFCSIUNIT")
-    return siUnit(*row, dimension);
-  const auto name = label(*row, 2);
-  if (row->type != "IFCCONVERSIONBASEDUNIT" || name.empty())
-    return {name.empty() ? id : name, 0, "Unsupported IFC unit"};
-  if (!omitted(arg(*row, 0))) {
-    const auto* powers = lookup(source, arg(*row, 0));
-    if (!powers || powers->type != "IFCDIMENSIONALEXPONENTS" || powers->args.list.size() != 7)
-      return {name, 0, "Missing IFC conversion unit dimensions"};
-    for (size_t i = 0; i < 7; ++i)
-      if (scalar(arg(*powers, i)) != (i == 0 ? dimension.power : 0))
-        return {name, 0, "Incompatible IFC conversion unit dimensions"};
-  }
-  const auto* measure = lookup(source, arg(*row, 3));
-  if (!measure || measure->type != "IFCMEASUREWITHUNIT")
-    return {name, 0, "Missing IFC conversion factor"};
-  const auto* factor = arg(*measure, 0);
-  if (factor && factor->kind == Kind::List) {
-    if (factor->list.size() != 1 || (factor->text != quantityDataType(dimension.entity) &&
-        factor->text != "IFCREAL" && !(dimension.power == 1 && factor->text == "IFCPOSITIVELENGTHMEASURE")))
-      return {name, 0, "Incompatible IFC conversion factor datatype"};
-    factor = &factor->list.front();
-  }
-  const auto base = unitFor(source, arg(*measure, 1), dimension, depth + 1);
-  if (!base.diagnostic.empty())
-    return {name, 0, base.diagnostic};
-  const double scale = scalar(factor).value_or(0) * base.factor;
-  if (!(scale > 0) || !std::isfinite(scale))
-    return {name, 0, "Invalid IFC conversion factor"};
-  return {name, scale};
-}
-
-Unit projectUnit(const SemanticStep& source, const Entity* assignment, const Dimension& dimension,
-                 std::stop_token stop) {
-  const auto* units = assignment ? arg(*assignment, 0) : nullptr;
-  if (!units || units->kind != Kind::List)
-    return {{}, 0, "Missing IFC project unit assignment"};
-  const StepValue* selected{};
-  for (const auto& ref : units->list) {
-    util::checkModelImportCancellation(stop);
-    const auto* row = lookup(source, &ref);
-    if (!row)
-      return {{}, 0, "Unresolved IFC project unit assignment"};
-    if (!enumerated(arg(*row, 1), dimension.unitType))
-      continue;
-    if (selected)
-      return {{}, 0, "Ambiguous IFC project " + std::string(dimension.unitType)};
-    selected = &ref;
-  }
-  if (!selected)
-    return {{}, 0, "Missing IFC project " + std::string(dimension.unitType)};
-  return unitFor(source, selected, dimension);
 }
 
 struct Links {
@@ -218,27 +75,13 @@ class Reader {
       : source_(source), schema_(schema), stop_(stop) {}
 
   std::vector<IfcQuantityProduct> products() {
-    const Entity* project{};
-    bool ambiguous = false;
     std::map<uint32_t, Links> products;
     for (const auto& [id, entity] : source_.entities) {
       util::checkModelImportCancellation(stop_);
-      if (entity.type == "IFCPROJECT") {
-        ambiguous |= project != nullptr;
-        project = &entity;
-      } else if (occurrence(entity.type, schema_)) {
+      units_.observe(entity);
+      if (occurrence(entity.type, schema_)) {
         products.try_emplace(id);
       }
-    }
-    const auto* assignment = project ? lookup(source_, arg(*project, 8)) : nullptr;
-    for (const auto& dimension : dimensions) {
-      if (!dimension.power)
-        defaults_[0] = {"count", 1};
-      else if (ambiguous)
-        defaults_[dimension.power].diagnostic = "Ambiguous IFC project unit assignments";
-      else
-        defaults_[dimension.power] = projectUnit(source_, assignment && assignment->type == "IFCUNITASSIGNMENT"
-            ? assignment : nullptr, dimension, stop_);
     }
     indexRelations(products);
     std::vector<IfcQuantityProduct> result;
@@ -379,11 +222,11 @@ class Reader {
     }
   }
 
-  IfcScalarQuantity quantity(const Entity& row, const std::string& path, const Dimension& dimension) const {
+  IfcScalarQuantity quantity(const Entity& row, const std::string& path, const Dimension& dimension) {
     const auto* ref = arg(row, 2);
     const auto* value = arg(row, 3);
-    const bool explicitUnit = !omitted(ref);
-    const auto unit = explicitUnit ? unitFor(source_, ref, dimension) : defaults_[dimension.power];
+    const bool explicitUnit = !unsetOptional(ref);
+    const auto unit = units_.resolve(source_, ref, dimension, [this] { visit(); });
     IfcScalarQuantity result{.set = path, .name = label(row, 0), .kind = dimension.kind,
         .datatype = std::string(quantityDataType(row.type)), .originalValue = value && !omitted(value) ? value->text : "$",
         .originalUnit = unit.name, .explicitUnit = explicitUnit};
@@ -405,7 +248,7 @@ class Reader {
   const SemanticStep& source_;
   size_t schema_;
   std::stop_token stop_;
-  std::array<Unit, 4> defaults_;
+  ProjectUnits units_;
   std::set<uint32_t> visiting_;
   size_t visits_{};
 };

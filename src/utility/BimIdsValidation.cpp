@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <ranges>
 #include <span>
 #include <unordered_set>
@@ -260,6 +261,12 @@ struct ChildRule {
 
 enum class BaseType { String, Boolean, Integer, Real, Other };
 
+[[nodiscard]] bool geometricMeasure(std::string_view type) {
+  return type == "IFCLENGTHMEASURE" || type == "IFCPOSITIVELENGTHMEASURE" ||
+         type == "IFCNONNEGATIVELENGTHMEASURE" || type == "IFCAREAMEASURE" ||
+         type == "IFCVOLUMEMEASURE";
+}
+
 [[nodiscard]] BaseType xmlBaseType(std::string_view base) {
   if (base == "string") return BaseType::String;
   if (base == "boolean") return BaseType::Boolean;
@@ -275,7 +282,7 @@ enum class BaseType { String, Boolean, Integer, Real, Other };
   if (std::ranges::contains(strings, type) || type.ends_with("ENUM")) return BaseType::String;
   if (type == "IFCBOOLEAN") return BaseType::Boolean;
   if (type == "IFCINTEGER" || type == "IFCPOSITIVEINTEGER") return BaseType::Integer;
-  if (type == "IFCREAL") return BaseType::Real;
+  if (type == "IFCREAL" || geometricMeasure(type)) return BaseType::Real;
   return BaseType::Other;
 }
 
@@ -330,9 +337,124 @@ struct Integer {
   }
 }
 
+// Work on validated decimal literals only. Integer comparison must preserve
+// the full lexical precision, including values outside native integer ranges.
+[[nodiscard]] int compareInteger(std::string_view lhs, std::string_view rhs) {
+  const auto a = *readInteger(lhs);
+  const auto b = *readInteger(rhs);
+  if (a.negative != b.negative) return a.negative ? -1 : 1;
+  const auto order = a.digits.size() == b.digits.size() ? a.digits <=> b.digits
+                                                        : a.digits.size() <=> b.digits.size();
+  if (order == 0) return 0;
+  return (order < 0) != a.negative ? -1 : 1;
+}
+
+// Compare the source decimals at a tolerance edge. A pair of official IDS
+// 1.0 examples differs by less than one binary64 ULP. A wider floating-point
+// type is not portable (long double is binary64 on MSVC).
+struct Decimal {
+  std::string digits;
+  int power{};
+  int sign{1};
+
+  explicit Decimal(std::string_view text) {
+    if (text.front() == '-' || text.front() == '+') {
+      if (text.front() == '-') sign = -1;
+      text.remove_prefix(1);
+    }
+    const auto exp = text.find_first_of("eE");
+    digits = text.substr(0, exp);
+    if (const auto dot = digits.find('.'); dot != std::string::npos) {
+      power = -static_cast<int>(digits.size() - dot - 1);
+      digits.erase(dot, 1);
+    }
+    if (digits.find_first_not_of('0') == std::string::npos) {
+      power = 0;
+      return;
+    }
+    // Nonzero, finite double literals of bounded length have small exponents.
+    if (exp != std::string_view::npos) {
+      auto exponent = text.substr(exp + 1);
+      if (exponent.starts_with('+')) exponent.remove_prefix(1);
+      int value{};
+      std::from_chars(exponent.data(), exponent.data() + exponent.size(), value);
+      power += value;
+    }
+  }
+};
+
+// Keep the source digits through unit conversion. For example, 1999997 mm²
+// is exactly 1.999997 m² at the tolerance boundary of a 2 m² minimum.
+// Multiplying in binary64 first can place it just outside that boundary.
+[[nodiscard]] std::string convertedDecimal(std::string_view input, double factor) {
+  std::array<char, 64> buffer{};
+  const auto text = std::to_chars(buffer.data(), buffer.data() + buffer.size(), factor,
+                                  std::chars_format::scientific);
+  if (text.ec != std::errc{}) return {};
+  const Decimal scale(std::string_view(buffer.data(), text.ptr - buffer.data()));
+  const Decimal value(input);
+  std::string result;
+  if (value.sign < 0) result += '-';
+  if (scale.digits == "1") {
+    result += value.digits;
+  } else {
+    // At most 17 digits in the positive scale. The full product is
+    // bounded by the existing literal length and binary64 exponent range.
+    std::vector<int> product(value.digits.size() + scale.digits.size());
+    for (size_t i = 0; i < value.digits.size(); ++i)
+      for (size_t j = 0; j < scale.digits.size(); ++j)
+        product[i + j + 1] += (value.digits[i] - '0') * (scale.digits[j] - '0');
+    for (size_t i = product.size() - 1; i > 0; --i) {
+      product[i - 1] += product[i] / 10;
+      product[i] %= 10;
+    }
+    for (int digit : product) result += static_cast<char>('0' + digit);
+  }
+  return result + "e" + std::to_string(value.power + scale.power);
+}
+
+[[nodiscard]] int decimalComparison(const Decimal& a, const Decimal& b, int edge) {
+  // Sign of a - b - edge * (abs(b) + 1) * 10^-6, least significant
+  // column first. The accumulator only ever holds four signed digits.
+  const int origin = std::min({a.power, b.power - 6, -6});
+  std::vector<int> columns(1 + std::max({a.power + int(a.digits.size()),
+                                        b.power + int(b.digits.size()), 0}) - origin);
+  const auto add = [&](const Decimal& term, int shift, int sign) {
+    size_t i = term.power + shift - origin;
+    for (const char digit : std::views::reverse(term.digits))
+      columns[i++] += sign * (digit - '0');
+  };
+  add(a, 0, a.sign);
+  add(b, 0, -b.sign);
+  add(b, -6, -edge);
+  columns[-6 - origin] -= edge;
+  int carry = 0;
+  bool nonzero = false;
+  for (const int column : columns) {
+    const int sum = column + carry;
+    nonzero |= sum % 10 != 0;
+    carry = sum < 0 ? (sum - 9) / 10 : sum / 10;
+  }
+  return carry < 0 ? -1 : nonzero ? 1 : 0;
+}
+
+[[nodiscard]] int compareNumeric(std::string_view actual, std::string_view expected,
+                                 BaseType type, int edge = 0) {
+  if (type == BaseType::Integer) return compareInteger(actual, expected);
+  const double a = *readReal(actual);
+  const double b = *readReal(expected);
+  const double scale = std::abs(b) + 1.0;
+  const double difference = (a - b) - edge * (scale * 1e-6);
+  if (std::abs(difference) <= scale * (8.0 * std::numeric_limits<double>::epsilon()))
+    return decimalComparison(Decimal(actual), Decimal(expected), edge);
+  return difference < 0 ? -1 : 1;
+}
+
 struct Constraint {
   std::vector<std::string> alternatives;
   std::optional<BaseType> restrictionBase;
+  std::optional<NumericBound> lower;
+  std::optional<NumericBound> upper;
 
   [[nodiscard]] std::string describe() const {
     std::string result;
@@ -344,6 +466,14 @@ struct Constraint {
         result += "...";
         break;
       }
+    }
+    if (lower || upper) {
+      if (!result.empty()) result += " and ";
+      result += lower && lower->inclusive ? "[" : "(";
+      result += lower ? lower->value : "-inf";
+      result += ", ";
+      result += upper ? upper->value : "+inf";
+      result += upper && upper->inclusive ? "]" : ")";
     }
     return result;
   }
@@ -365,6 +495,24 @@ struct Facet {
 
 void markUnsupported(Facet& facet, std::string message) {
   if (facet.unsupported.empty()) facet.unsupported = std::move(message);
+}
+
+[[nodiscard]] bool nonFiniteLiteral(std::string_view value) {
+  return value == "NaN" || value == "INF" || value == "+INF" || value == "-INF";
+}
+
+void addBound(const XMLElement& node, std::string_view name, Constraint& result, Facet& facet) {
+  auto& bound = name.starts_with("min") ? result.lower : result.upper;
+  if (bound) invalid(node, "Each end of a numeric range can have only one bound.");
+  const auto base = *result.restrictionBase;
+  if (base == BaseType::String || base == BaseType::Boolean)
+    invalid(node, "Numeric bounds require an integer or double restriction.");
+  const auto value = trim(attribute(node, "value"));
+  if (base == BaseType::Real && nonFiniteLiteral(value))
+    markUnsupported(facet, "Non-finite IDS numeric comparisons are unsupported.");
+  else if (!validLiteral(value, base))
+    invalid(node, "The bound is invalid for its XML Schema numeric type.");
+  bound = NumericBound{std::string(value), name.ends_with("Inclusive")};
 }
 
 [[nodiscard]] Constraint constraint(const XMLElement& node, Facet& facet,
@@ -401,9 +549,16 @@ void markUnsupported(Facet& facet, std::string message) {
       attributes(*part, {"value", "fixed"});
       if (!part->Attribute("value") || !trim(plainText(*part)).empty())
         invalid(*part, "An XML Schema restriction requires a value attribute.");
-      if (partName.local != "enumeration" || part->Attribute("fixed"))
-        markUnsupported(facet, "Only XML Schema enumeration restrictions are supported.");
-      if (partName.local != "enumeration") continue;
+      if (part->Attribute("fixed"))
+        markUnsupported(facet, "Fixed XML Schema restriction facets are unsupported.");
+      if (partName.local.ends_with("Inclusive") || partName.local.ends_with("Exclusive")) {
+        addBound(*part, partName.local, result, facet);
+        continue;
+      }
+      if (partName.local != "enumeration") {
+        markUnsupported(facet, "This XML Schema restriction facet is unsupported.");
+        continue;
+      }
       if (result.alternatives.size() == kMaxAlternatives)
         limit("An IDS enumeration contains too many alternatives.", part->GetLineNum());
       result.alternatives.emplace_back(attribute(*part, "value"));
@@ -412,8 +567,18 @@ void markUnsupported(Facet& facet, std::string message) {
     invalid(*value, "Expected an IDS simpleValue or an XML Schema restriction.");
   }
   const auto base = result.restrictionBase.value_or(expectedType);
-  for (const std::string_view literal : result.alternatives) {
-    if (base == BaseType::Real && (literal == "NaN" || literal == "+INF" || literal == "-INF"))
+  if (result.lower && result.upper && (base == BaseType::Integer || base == BaseType::Real) &&
+      validLiteral(result.lower->value, base) && validLiteral(result.upper->value, base)) {
+    // XML Schema 1.0 sections 4.3.7–10 allow equal endpoints of the
+    // same kind, including the valid but empty open interval (x, x).
+    const auto order = compareNumeric(result.lower->value, result.upper->value, base);
+    if (order > 0 || (order == 0 && result.lower->inclusive != result.upper->inclusive))
+      invalid(*value, "The lower and upper bounds contradict each other.");
+  }
+  for (auto& literal : result.alternatives) {
+    if (base == BaseType::Real || base == BaseType::Integer)
+      literal = std::string(trim(literal));
+    if (base == BaseType::Real && nonFiniteLiteral(literal))
       markUnsupported(facet, "Non-finite IDS numeric comparisons are unsupported.");
     else if (!validLiteral(literal, base))
       invalid(*value, "An IDS value is invalid for its declared data type.");
@@ -522,7 +687,13 @@ void markUnsupported(Facet& facet, std::string message) {
     if (name.nameSpace != kIds || found == order.end() ||
         (!facets.empty() && (index < previous || index == 0u)))
       invalid(*child, "Unknown, duplicated, or out-of-order IDS facet.");
-    facets.push_back(parseFacet(*child, name.local, requirement));
+    try {
+      facets.push_back(parseFacet(*child, name.local, requirement));
+    } catch (XmlError& error) {
+      error.message = (requirement ? "requirement-" : "applicability-") +
+          std::to_string(facets.size() + 1) + " " + error.message;
+      throw;
+    }
     previous = index;
   }
   return facets;
@@ -586,12 +757,17 @@ void validateEntityIntersection(const Specification& spec) {
   if (result.versions.empty()) invalid(node, "An IDS specification needs an IFC version.");
   attributes(*children[0], {"minOccurs", "maxOccurs"});
   result.cardinality = specificationCardinality(*children[0]);
-  result.applicability = parseFacets(*children[0], false, stop);
-  if (children[1]) {
-    if (result.cardinality == Cardinality::Prohibited)
-      invalid(*children[1], "A prohibited IDS specification cannot contain a requirements section.");
-    attributes(*children[1], {"description"});
-    result.requirements = parseFacets(*children[1], true, stop);
+  try {
+    result.applicability = parseFacets(*children[0], false, stop);
+    if (children[1]) {
+      if (result.cardinality == Cardinality::Prohibited)
+        invalid(*children[1], "A prohibited IDS specification cannot contain a requirements section.");
+      attributes(*children[1], {"description"});
+      result.requirements = parseFacets(*children[1], true, stop);
+    }
+  } catch (XmlError& error) {
+    error.message = result.id + "/" + error.message;
+    throw;
   }
   validateEntityIntersection(result);
   return result;
@@ -650,6 +826,7 @@ struct Check {
   std::string_view reason;
   std::string_view message;
   std::string observed;
+  std::optional<NumericEvidence> numeric;
 };
 
 struct Work {
@@ -665,9 +842,16 @@ struct Work {
   }
 
   void add(SpecificationResult& specification, Finding finding) {
-    const size_t added = finding.facet.size() + finding.reason.size() + finding.message.size() +
+    size_t added = finding.facet.size() + finding.reason.size() + finding.message.size() +
         finding.guid.size() + finding.sourceId.size() + finding.elementName.size() +
         finding.expected.size() + finding.observed.size();
+    if (const auto& evidence = finding.numeric) {
+      const auto& units = evidence->measure;
+      added += evidence->rawValue.size() + evidence->dataType.size() + units.rawUnit.size() +
+          units.unitSource.size() + units.canonicalUnit.size() + units.diagnostic.size() +
+          (evidence->lower ? evidence->lower->value.size() : 0) +
+          (evidence->upper ? evidence->upper->value.size() : 0);
+    }
     if (findings == kMaxFindings || added > kMaxEvidenceBytes - evidenceBytes)
       limit("The IDS report reached its evidence limit. Results are incomplete.");
     ++findings;
@@ -698,10 +882,9 @@ struct Work {
       break;
     }
     case BaseType::Real: {
-      const auto actual = readReal(observed);
-      const auto wanted = readReal(expected);
-      if (actual && wanted &&
-          std::abs(*actual - *wanted) < 1e-6 * (std::abs(*wanted) + 1.0))
+      if (readReal(observed) && readReal(expected) &&
+          compareNumeric(observed, expected, base, -1) >= 0 &&
+          compareNumeric(observed, expected, base, 1) <= 0)
         return true;
       break;
     }
@@ -748,7 +931,7 @@ struct Work {
 }
 
 [[nodiscard]] Check checkPropertyValue(const Facet& facet, const ModelProperty& property,
-                                        Work& work) {
+                                        NumericEvidence* numeric, Work& work) {
   constexpr auto unsupported = Outcome::Unsupported;
   if (property.presence == PropertyPresence::Unsupported)
     return {unsupported, "property-evidence-unavailable",
@@ -768,7 +951,42 @@ struct Work {
     if (facet.value->restrictionBase && *facet.value->restrictionBase != base)
       return {Outcome::Fail, "property-type-mismatch",
               "The IFC property is incompatible with the IDS restriction base type.", property.dataType};
-    if (!matches(*facet.value, property.value, base, work))
+    std::string_view actual = property.value;
+    std::string converted;
+    if (numeric) {
+      if (actual.size() > kMaxTextBytes || !validLiteral(actual, base) ||
+          (property.dataType == "IFCPOSITIVEINTEGER" && compareInteger(actual, "0") <= 0))
+        return {unsupported, "property-numeric-invalid",
+                "The numeric IFC value cannot be verified.", property.value};
+      auto& units = numeric->measure;
+      if (geometricMeasure(property.dataType)) {
+        if (!units.factor || !std::isfinite(*units.factor) || *units.factor <= 0 ||
+            !units.canonicalValue || !std::isfinite(*units.canonicalValue) || !units.diagnostic.empty())
+          return {unsupported, "property-unit-unsupported",
+                  "The IFC value cannot be converted to the required SI unit.", property.value};
+        if (*units.factor != 1.) {
+          converted = convertedDecimal(actual, *units.factor);
+          actual = converted;
+        }
+        units.canonicalValue = readReal(actual);
+        if (!units.canonicalValue)
+          return {unsupported, "property-numeric-invalid", "The converted number is out of range.", property.value};
+      }
+      const auto outside = [&](const NumericBound& bound, int direction) {
+        work.count();
+        const int edge = bound.inclusive ? -direction : direction;
+        const int order = compareNumeric(actual, bound.value, base, edge);
+        if (order == 0) return base == BaseType::Integer && !bound.inclusive;
+        return direction > 0 ? order < 0 : order > 0;
+      };
+      if (numeric->lower && outside(*numeric->lower, 1))
+        return {Outcome::Fail, "property-below-minimum",
+                "The IFC property does not satisfy the lower bound.", property.value};
+      if (numeric->upper && outside(*numeric->upper, -1))
+        return {Outcome::Fail, "property-above-maximum",
+                "The IFC property does not satisfy the upper bound.", property.value};
+    }
+    if (!facet.value->alternatives.empty() && !matches(*facet.value, actual, base, work))
       return {Outcome::Fail, "property-value-mismatch",
               "The IFC property has a different value.", property.value};
   }
@@ -787,14 +1005,37 @@ struct Work {
     if (!matches(*facet.propertySet, property.propertySet, BaseType::String, work) ||
         !matches(facet.name, property.name, BaseType::String, work))
       continue;
-    auto result = checkPropertyValue(facet, property, work);
+    std::optional<NumericEvidence> numeric;
+    const auto type = ifcBaseType(property.dataType);
+    if (facet.value && (type == BaseType::Integer || type == BaseType::Real)) {
+      auto& evidence = numeric.emplace();
+      evidence.rawValue = property.value;
+      evidence.dataType = property.dataType;
+      evidence.lower = facet.value->lower;
+      evidence.upper = facet.value->upper;
+      if (geometricMeasure(property.dataType)) {
+        if (property.measure)
+          evidence.measure = *property.measure;
+        else
+          evidence.measure.diagnostic = "No IFC measure unit evidence";
+      } else if (property.presence == PropertyPresence::Value &&
+                 validLiteral(property.value, type) &&
+                 (property.dataType != "IFCPOSITIVEINTEGER" || compareInteger(property.value, "0") > 0)) {
+        evidence.measure.factor = 1.;
+        evidence.measure.canonicalValue = readReal(property.value);
+      } else {
+        evidence.measure.diagnostic = "Invalid or missing numeric IFC value";
+      }
+    }
+    auto result = checkPropertyValue(facet, property, numeric ? &*numeric : nullptr, work);
+    result.numeric = std::move(numeric);
     if (result.outcome == Outcome::Unsupported) {
       if (!unsupported) unsupported = std::move(result);
     } else if (result.outcome == Outcome::Fail) {
       if (!failure) failure = std::move(result);
     } else if (facet.cardinality == Cardinality::Prohibited) {
       return {Outcome::Fail, "prohibited-property", "An IFC property matches the prohibition.",
-              std::move(result.observed)};
+              std::move(result.observed), std::move(result.numeric)};
     } else if (!satisfied) {
       satisfied = std::move(result);
     }
@@ -802,13 +1043,15 @@ struct Work {
   if (unsupported) return std::move(*unsupported);
   if (facet.cardinality == Cardinality::Prohibited)
     return {Outcome::Pass, "no-prohibited-property", "No IFC property matches the prohibition.",
-            failure ? std::move(failure->observed) : std::string{}};
+            failure ? std::move(failure->observed) : std::string{},
+            failure ? std::move(failure->numeric) : std::nullopt};
   // A pinned IDS 1.0 optional property does not cause failure. Preserve its
   // observed mismatch so the reviewer can still inspect the recommendation.
   if (facet.cardinality == Cardinality::Optional && (failure || !satisfied))
     return {Outcome::Pass, "optional-property-not-satisfied",
             failure ? failure->message : "The optional IFC property is absent.",
-            failure ? std::move(failure->observed) : std::string{}};
+            failure ? std::move(failure->observed) : std::string{},
+            failure ? std::move(failure->numeric) : std::nullopt};
   if (failure) return std::move(*failure);
   if (satisfied) return std::move(*satisfied);
   return {Outcome::Fail, "property-missing", "The IFC property is absent.", {}};
@@ -833,6 +1076,7 @@ struct Work {
       .elementName = model ? model->name : std::string{},
       .expected = std::move(expected),
       .observed = std::move(check.observed),
+      .numeric = std::move(check.numeric),
   };
 }
 

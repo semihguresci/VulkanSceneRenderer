@@ -7,12 +7,32 @@
 #include "Container/utility/Platform.h"
 
 #include <algorithm>
+#include <format>
 #include <stdexcept>
 
 namespace container::renderer {
 namespace {
 
 namespace ids = util::ids;
+
+std::string ObservedValue(const ids::Finding& finding) {
+  if (!finding.numeric || finding.numeric->measure.canonicalUnit.empty())
+    return finding.observed;
+  const auto& units = finding.numeric->measure;
+  std::string observed = finding.numeric->rawValue;
+  if (!units.rawUnit.empty()) observed += " " + units.rawUnit;
+  if (units.canonicalValue)
+    observed += std::format(" = {} {}", *units.canonicalValue, units.canonicalUnit);
+  if (!units.unitSource.empty()) observed += " (" + units.unitSource + ")";
+  if (!units.diagnostic.empty()) observed += " / " + units.diagnostic;
+  return observed;
+}
+
+std::string ExpectedValue(const ids::Finding& finding) {
+  if (!finding.numeric || finding.numeric->measure.canonicalUnit.empty())
+    return finding.expected;
+  return finding.expected + " " + finding.numeric->measure.canonicalUnit;
+}
 
 bool HasExtension(const std::filesystem::path& path, std::string_view extension) {
   auto actual = util::pathToUtf8(path.extension());
@@ -144,8 +164,8 @@ void RendererFrontend::publishBimIdsValidationUi() {
         if (finding.requirementIndex)
           row.requirementId = ids::RequirementIdentifier(spec, *finding.requirementIndex);
         row.facet = finding.facet;
-        row.expected = finding.expected;
-        row.observed = finding.observed;
+        row.expected = ExpectedValue(finding);
+        row.observed = ObservedValue(finding);
         row.reason = finding.message;
         row.elementName = finding.elementName;
         row.elementIdentity = finding.guid;
@@ -225,6 +245,8 @@ void RendererFrontend::processBimIdsValidationUi() {
         const auto& finding = *location.finding;
         auto snapshot = currentViewpointSnapshot(false);
         snapshot.label = "IDS " + location.spec->name + " / " + finding.message;
+        if (finding.numeric)
+          snapshot.label += " Observed " + ObservedValue(finding) + ". Expected " + ExpectedValue(finding);
         snapshot.selectedBimObjectIndex = target->object;
         snapshot.selectedBimGuid = metadata->guid;
         snapshot.selectedBimSourceId = metadata->sourceId;

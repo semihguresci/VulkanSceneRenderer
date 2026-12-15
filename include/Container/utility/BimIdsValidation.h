@@ -14,12 +14,23 @@ namespace container::util::ids {
 
 enum class PropertyPresence { Value, Empty, Unsupported };
 
+struct MeasureEvidence {
+  std::string rawUnit;
+  std::string unitSource;
+  std::string canonicalUnit;
+  std::optional<double> factor;
+  std::optional<double> canonicalValue;
+  std::string diagnostic;
+  bool operator==(const MeasureEvidence&) const = default;
+};
+
 struct ModelProperty {
   std::string propertySet;
   std::string name;
   std::string value;
   std::string dataType;
   PropertyPresence presence{PropertyPresence::Value};
+  std::optional<MeasureEvidence> measure;
 };
 
 struct ModelElement {
@@ -46,6 +57,19 @@ struct ModelSource {
 
 enum class Outcome { Pass, Fail, InvalidIds, Unsupported };
 
+struct NumericBound {
+  std::string value;
+  bool inclusive{};
+};
+
+struct NumericEvidence {
+  std::string rawValue;
+  std::string dataType;
+  MeasureEvidence measure;
+  std::optional<NumericBound> lower;
+  std::optional<NumericBound> upper;
+};
+
 struct Finding {
   std::optional<size_t> requirementIndex;
   Outcome outcome{Outcome::Pass};
@@ -57,6 +81,7 @@ struct Finding {
   std::string elementName;
   std::string expected;
   std::string observed;
+  std::optional<NumericEvidence> numeric;
 };
 
 struct SpecificationResult {

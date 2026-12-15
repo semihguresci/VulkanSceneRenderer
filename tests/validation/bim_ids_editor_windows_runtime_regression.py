@@ -15,7 +15,7 @@ from shutil import copyfile
 from tempfile import mkdtemp
 from xml.etree import ElementTree
 
-from bim_ids_cli_regression import FIXTURES, PROPERTY_WALL, check_source, read_report, run
+from bim_ids_cli_regression import FIXTURES, IDS, PROPERTY_WALL, check_source, read_report, run
 from keyboard_review_windows_runtime_regression import compile_copy, replace_once
 from review_project_windows_runtime_regression import REPO, ReviewEditor, digest, link_probe, release_ninja
 
@@ -70,6 +70,7 @@ REQUEST = r'''
       else if (action == "unlock-camera") handleRenderSetup({ui::RenderSetupAction::Deactivate, {}, {}, {}});
       else if (action == "export-json") request.exportJsonPath = data.at("path").get<std::string>();
       else if (action == "export-bcf") request.exportBcfPath = data.at("path").get<std::string>();
+      else if (action == "screenshot") requestScreenshot(util::pathFromUtf8(data.at("path").get<std::string>()));
       else if (action == "close") glfwSetWindowShouldClose(svc_.nativeWindow, GLFW_TRUE);
       else if (action != "snapshot") throw std::runtime_error("Unknown IDS editor test action");
     } catch (const std::exception& failure) {
@@ -121,7 +122,7 @@ OBSERVATION = r'''
 '''
 
 
-def build_probe(build, work):
+def build_probe(build, work, capture_panel=False):
     ninja = release_ninja(build)
     unit = REPO / 'src/renderer/core/RendererFrontendBimIdsValidation.cpp'
     code = unit.read_text(encoding='utf-8')
@@ -141,14 +142,32 @@ def build_probe(build, work):
             '#include <atomic>\n#include <condition_variable>\n#include <latch>\n#include <mutex>\n'
             '#include <fstream>\n#include <GLFW/glfw3.h>\n' + code)
     target = 'src/CMakeFiles/VulkanSceneRenderer_renderer.dir/renderer/core/' + unit.name + '.obj'
-    return link_probe(ninja, build, work, [compile_copy(ninja, build, work, unit, code, target)])
+    objects = [compile_copy(ninja, build, work, unit, code, target)]
+    if capture_panel:
+        # Expand and scroll the native controls in the private probe. The
+        # product draws its own findings, selected row, and framed viewport.
+        gui = REPO / 'src/utility/GuiManager.cpp'
+        text = gui.read_text(encoding='utf-8')
+        anchor = '  if (expandControls)\n    sceneControlsVisible_ = *expandControls;\n'
+        text = replace_once(text, anchor,
+                            '  const bool showIds = bimIdsValidationUiState_.selectedFinding &&\n'
+                            '      std::filesystem::exists("capture-ids-panel");\n'
+                            '  if (showIds) expandControls = true;\n' + anchor)
+        anchor = '    if (ImGui::TreeNode("BIM")) {'
+        text = replace_once(text, anchor, '    if (showIds) ImGui::SetNextItemOpen(true);\n' + anchor)
+        anchor = '      drawBimIdsValidationPanel();'
+        text = replace_once(text, anchor, '      if (showIds) ImGui::SetNextItemOpen(true);\n' + anchor +
+                            '\n      if (showIds) ImGui::SetScrollHereY(1.0f);')
+        objects.append(compile_copy(ninja, build, work, gui, text,
+                                    'src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/GuiManager.cpp.obj'))
+    return link_probe(ninja, build, work, objects)
 
 
-def verify_bcf(viewpoint, source, reason, camera_type='PerspectiveCamera'):
+def verify_bcf(viewpoint, source, reason, camera_type='PerspectiveCamera', *, guid=PROPERTY_WALL, source_id=SOURCE_ID):
     standard = ElementTree.parse(viewpoint).getroot()
     assert standard.tag == 'VisualizationInfo', viewpoint
     selected, = standard.findall('.//Selection/Component')
-    assert selected.get('IfcGuid') == PROPERTY_WALL, selected.attrib
+    assert selected.get('IfcGuid') == guid, selected.attrib
     camera = standard.find(camera_type)
     assert camera is not None and camera.find('CameraViewPoint') is not None, viewpoint
 
@@ -157,10 +176,10 @@ def verify_bcf(viewpoint, source, reason, camera_type='PerspectiveCamera'):
     proof, = sidecar.findall('./ContainerSnapshot/BimModelSource')
     assert (proof.get('Sha256'), int(proof.get('ByteSize'))) == (digest(source), source.stat().st_size), proof.attrib
     identity = sidecar.find('./ContainerSnapshot/SelectionState')
-    assert identity is not None and (identity.get('BimGuid'), identity.get('BimSourceId')) == (PROPERTY_WALL, SOURCE_ID)
+    assert identity is not None and (identity.get('BimGuid'), identity.get('BimSourceId')) == (guid, source_id)
     assert Path(identity.get('BimModelPath')).resolve() == source, identity.attrib
     pin, = sidecar.findall('./ContainerMarkup/Pin')
-    assert (pin.get('IfcGuid'), pin.get('AuthoringToolId')) == (PROPERTY_WALL, SOURCE_ID), pin.attrib
+    assert (pin.get('IfcGuid'), pin.get('AuthoringToolId')) == (guid, source_id), pin.attrib
     assert pin.get('Guid') and reason in pin.get('Label', '') and pin.find('Location') is not None, pin.attrib
     return camera, pin
 
@@ -189,7 +208,7 @@ def compare_report(editor, validator, model, ids_path, destination, status):
     return report
 
 
-def exercise(probe, validator, work, expected_revision):
+def exercise(probe, validator, work, expected_revision, capture_panel):
     model = work / 'murs-échantillon.ifc'
     failing = work / 'exigences-feu-école.IDS'
     invalid = work / 'exigences-invalides.ids'
@@ -262,6 +281,91 @@ def exercise(probe, validator, work, expected_revision):
             editor.process.kill()
             editor.process.wait(30)
     print('Verified native IDS framing, source-qualified BCF, and editor/CLI JSON parity for failed and invalid IDS.', flush=True)
+    exercise_numeric(probe, validator, work, environment, options, capture_panel)
+
+
+def exercise_numeric(probe, validator, work, environment, options, capture_panel):
+    guid, source_id = '3100000000000000000040', '#40'
+    passing, tighter = IDS / 'numeric-ranges.ids', IDS / 'numeric-tight.ids'
+    model = work / 'numeric-millimetres.ifc'
+    copyfile(IDS / model.name, model)
+    # Keep the wall drawable in the unsupported case. Only the occurrence's
+    # height uses the conversion chain with a context-dependent base unit.
+    unresolved = work / 'unresolved-wall.ifc'
+    height = "#50=IFCPROPERTYSINGLEVALUE('ClearHeight',$,IFCLENGTHMEASURE(2000.0),$);"
+    unresolved.write_text(replace_once(model.read_text(encoding='utf-8'), height, """\
+#70=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);
+#71=IFCCONTEXTDEPENDENTUNIT(#70,.LENGTHUNIT.,'Survey scale');
+#72=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(0.3048),#71);
+#73=IFCCONVERSIONBASEDUNIT(#70,.LENGTHUNIT.,'SITE_FOOT',#72);
+#50=IFCPROPERTYSINGLEVALUE('ClearHeight',$,IFCLENGTHMEASURE(7.0),#73);"""), encoding='utf-8')
+    source_hashes = {path: digest(path) for path in (model, unresolved, passing, tighter)}
+    for active in (model, unresolved):
+        flags = options.copy()
+        for option, value in [('--bim-model', str(active)), ('--width', '1920' if capture_panel else '1440'),
+                              ('--height', '1152' if capture_panel else '900'),
+                              ('--review-recovery-dir', str(work / (active.stem + '-recovery')))]:
+            flags[flags.index(option) + 1] = value
+        flags += ['--model', '', '--bim-import-scale', '1', '--camera-position', '3', '2', '6',
+                  '--camera-target', '0', '1', '0', '--background-color', '.46', '.54', '.64',
+                  '--editor-layout', str(work / f'{active.stem}.ini')]
+        editor = ReviewEditor(probe, work / active.stem, environment, flags)
+        try:
+            editor.state('the numeric wall loads', lambda s: s['model'] and Path(s['model']) == active)
+            if active == unresolved:
+                state = validate(editor, tighter, 'Unsupported evaluation')
+                row, = state['findings']
+                assert not row['canFrame'] and not row['canExportBcf'], row
+                report = compare_report(editor, validator, active, tighter, work / 'numeric-unsupported.json', 3)
+                failure, = report['specifications'][0]['findings']
+                assert failure['reason'] == 'property-unit-unsupported', failure
+                evidence = failure['numeric']
+                assert evidence['canonicalValue'] is None and evidence['factor'] is None, evidence
+                assert '7.0 SITE_FOOT' in row['observed'] and evidence['diagnostic'] in row['observed'], row
+            else:
+                state = validate(editor, tighter, 'Failed')
+                row, = state['findings']
+                assert row['requirement'] == 'clear-height/requirement-1', row
+                assert row['identity'] == f'{guid} / {source_id}' and row['canFrame'] and row['canExportBcf'], row
+                assert row['observed'] == '2000.0 mm = 2 m (project)' and '(2.0, 2.5] m' in row['expected'], row
+                selected = editor.command('select', row=0)
+                assert selected['selectedRow'] == 0 and selected['camera'] == state['camera'], selected
+                framed = editor.command('frame', row=0)
+                assert not framed['failed'] and framed['selectedElement'] == {'guid': guid, 'sourceId': source_id}, framed
+                assert framed['camera'] != selected['camera'] and visible(project(framed['camera'], (0., 1., 0.))), framed
+                if capture_panel:
+                    from bim_ifc_federation_windows_runtime_regression import wait_for_png
+
+                    (editor.work / 'capture-ids-panel').touch()
+                    # Let ImGui apply tab focus, expansion and scrolling before the full-frame capture.
+                    for _ in range(4):
+                        editor.command('snapshot')
+                    screenshot = wait_for_png(editor, editor.capture('ids-numeric-review.png'))
+                    print(f'Numeric review capture {screenshot}', flush=True)
+
+                viewpoint = work / 'numeric-finding.bcfv'
+                saved = editor.command('export-bcf', path=str(viewpoint))
+                assert not saved['failed'] and saved['camera'] == framed['camera'], saved
+                _, pin = verify_bcf(viewpoint, active, row['reason'], guid=guid, source_id=source_id)
+                assert row['observed'] in pin.get('Label') and row['expected'] in pin.get('Label'), pin.attrib
+                position = tuple(float(pin.find(f'Location/{axis}').text) for axis in 'XYZ')
+                assert math.dist(position, (0., 1., 0.)) < 1.e-5, position
+                report = compare_report(editor, validator, active, tighter, work / 'numeric-failure.json', 1)
+                failure, = report['specifications'][0]['findings']
+                assert failure['reason'] == 'property-below-minimum' and failure['numeric']['canonicalValue'] == 2, failure
+
+                passed = validate(editor, passing, 'Passed')
+                assert passed['selectedRow'] is None and len(passed['findings']) == 7, passed
+                assert all(not item['canFrame'] and not item['canExportBcf'] for item in passed['findings']), passed
+                report = compare_report(editor, validator, active, passing, work / 'numeric-pass.json', 0)
+                assert report['outcome'] == 'pass', report
+            editor.close()
+        finally:
+            if editor.process.poll() is None:
+                editor.process.kill()
+                editor.process.wait(30)
+    assert all(digest(path) == old for path, old in source_hashes.items()), source_hashes
+    print('Verified numeric editor and CLI parity, framed wall, measured BCF pin and unsupported conversion.', flush=True)
 
 
 def project(matrix, point):
@@ -414,6 +518,7 @@ def main():
     parser.add_argument('--probe-exe', type=Path)
     parser.add_argument('--expected-revision')
     parser.add_argument('--authored-focus', action='store_true', help='Qualify IDS framing from an authored camera')
+    parser.add_argument('--capture-panel', action='store_true', help='Capture the native numeric IDS review panel')
     parser.add_argument('--layer-dir', type=Path, help='Khronos validation layer directory for --authored-focus')
     args = parser.parse_args()
     if os.name != 'nt':
@@ -421,15 +526,17 @@ def main():
     build = args.build_dir.resolve(strict=True)
     if args.authored_focus and not args.layer_dir:
         parser.error('--authored-focus requires --layer-dir')
+    if args.authored_focus and args.capture_panel:
+        parser.error('--capture-panel applies to the standard IDS regression')
     validator = None if args.authored_focus else (build / 'BimIdsValidator.exe').resolve(strict=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     work = Path(mkdtemp(prefix='bim-ids-editor-', dir=args.output_dir.resolve()))
     print(f'Evidence {work}', flush=True)
-    probe = args.probe_exe or build_probe(build, work)
+    probe = args.probe_exe or build_probe(build, work, args.capture_panel)
     if args.authored_focus:
         exercise_authored_focus(probe.resolve(strict=True), work, args.layer_dir.resolve(strict=True), args.expected_revision)
     else:
-        exercise(probe.resolve(strict=True), validator, work, args.expected_revision)
+        exercise(probe.resolve(strict=True), validator, work, args.expected_revision, args.capture_panel)
 
 
 if __name__ == '__main__':
