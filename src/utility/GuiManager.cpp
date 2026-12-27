@@ -318,8 +318,8 @@ constexpr std::array<KnownSampleAsset, 4> kKnownAuxiliarySampleAssets = {{
      "models/OpenUSD-Sample-Assets/PointInstancedMedCity/"
      "PointInstancedMedCity.usd"},
     {"IFC / Tessellated Item",
-     "models/buildingSMART-Sample-Test-Files/IFC 4.0.2.1 (IFC 4)/ISO Spec - "
-     "ReferenceView_V1.2/tessellated-item.ifc"},
+     "models/buildingSMART-Sample-Test-Files/IFC 4.0.2.1 (IFC 4)/ISO Spec "
+     "archive/tessellated-item.ifc"},
 }};
 
 constexpr std::array<KnownSampleDirectory, 3> kKnownAuxiliarySampleDirectories =

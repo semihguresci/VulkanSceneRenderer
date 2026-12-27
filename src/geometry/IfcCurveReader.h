@@ -78,6 +78,11 @@ struct ParametricSurface {
   std::vector<double> creaseU, creaseV;
 };
 [[nodiscard]] bool isCurveEntity(std::string_view type);
+[[nodiscard]] std::optional<CurveFrame>
+readIfcLinearPlacement(const std::unordered_map<uint32_t, Entity> &entities,
+                       uint32_t id, double metersPerUnit,
+                       std::optional<double> radiansPerAngleUnit,
+                       std::stop_token stop = {});
 // Extract exact line and circular arc pieces in the authored traversal order.
 [[nodiscard]] std::vector<IfcCenterLineSegment>
 readIfcCenterLineSegments(const std::unordered_map<uint32_t, Entity> &entities,

@@ -80,10 +80,112 @@ and run the `ifc_tessellated_loader_tests` and `bim_relationship_graph_tests`
 CTest targets. The checks cover unique mesh owners, stair membership and
 the height of every vertex referenced by the five plan views.
 
-The screenshots are new renderer views of the unmodified IFC by Josefina
+### Inspect the roof
+
+| Before | Corrected geometry, all layers | Structure view |
+| --- | --- | --- |
+| ![Wall profiles cross the roof and thin faces fill the gaps above the openings](images/rame-tower/roof-before.png) | ![Clear parapet openings with the pale survey overlay still visible at the front](images/rame-tower/roof-all.png) | ![The same parapet without overlapping survey surfaces](images/rame-tower/roof-structure.png) |
+
+These are 4× MSAA captures from the same camera. Look at the gaps along the
+tops of the parapet walls. Nearly flush Boolean cuts left opposing sheets
+of material across some gaps. The display importer removes only the
+overlapping parts from separate operands, within a tenth of the declared
+precision and at most 10 µm. The solid used for further cuts stays intact.
+The viewer also omits alternate 2D profiles, footprints and 2D axes where a
+mesh body already exists. Curve-only drawings and 3D service axes remain.
+
+To inspect the roof, load the tower at 1× and import
+[the roof viewpoint](images/rame-tower/roof.bcfv). It hides 22 `Degrado`
+survey proxies by IFC GUID. Some lie directly on the masonry, which causes
+the pale flicker visible in the middle image. Opening the IFC normally
+preserves these survey records.
+
+The model regression checks wall `#220474`. Its bounds and volume were
+already plausible with the unwanted sheets. Its surface area fell from
+2.29552 m² to 2.00934 m², matching the reference within 0.001 m².
+As a separate check, we projected the 274 non-proxy products extending
+above 13.84 m into the 1080 × 1080 exterior camera. The two silhouette
+masks differed at 702 pixels before the fix and two afterwards. This
+comparison only measures the outline of products with geometry. Both
+readers miss the same walls when an IFC export omits their shapes.
+
+### Restore the four roof corners from the companion OBJ
+
+| Published IFC | Display copy with OBJ surfaces |
+| --- | --- |
+| ![The front left corner has a floating moulding above a missing wall](images/rame-tower/corner-ifc.png) | ![Masonry joins the moulding and surrounds the narrow window](images/rame-tower/corner-restored.png) |
+
+The IFC contains 32 `IfcWall` records without a shape. Sixteen belong to
+the four roof corners. At the front left, `#216323` has a placement,
+material and two openings, but its `Representation` is `$`. The companion
+OBJ contains the crown in `Entity_53_Mesh_0`. The two notch positions and
+the wall placement agree to within 0.001 mm. The shorter front parapet
+between the corners is unchanged.
+
+To reproduce the right-hand view, put the original IFC and OBJ from
+[Zenodo](https://zenodo.org/records/10937432) together. With IfcOpenShell
+and NumPy installed, run the following from the repository root, adjusting
+the paths to the two inputs and choosing an unused output path.
+
+```powershell
+python tools/restore_rame_tower_corners.py Rame_Tower.ifc "Torre del Rame.obj" Rame_Tower_roof.ifc
+```
+
+The optional tool verifies both SHA-256 hashes before using the 16 known
+matches. It writes the 733 triangles in each wall's local coordinates,
+preserves the IFC identifiers and marks the eight existing notches as
+[`Reference` openings](https://standards.buildingsmart.org/IFC/DEV/IFC4_3/HTML/lexical/IfcOpeningElement.html).
+The renderer retains these relationships and subtracts only the openings
+that need cutting. Open `Rame_Tower_roof.ifc` at 1× with the same
+[roof viewpoint](images/rame-tower/roof.bcfv). The review copy draws
+1,129 products and retains the original 27 partial imports. The added
+faces have open edges. Use them for visual review only and exclude them
+from solid volume calculations. The other 16 unrepresented walls stay
+unchanged.
+
+These captures use the IFC and, for the restored corner, the OBJ by Josefina
 Garcia-Leon, Patrizia Murrieri and Manuel Torres Picazo,
 [HBIM models in IFC and OBJ format](https://zenodo.org/records/10937432),
 licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+## What the public IFC samples cover
+
+The display importer was exercised on the
+[community sample files](https://github.com/buildingsmart-community/Community-Sample-Test-Files/tree/9246c02f479e39f928ce11545f89c9b53023a932)
+and [IFC5 examples](https://github.com/buildingSMART/IFC5-development/tree/1a63082ada967c683cfacee2005f8f749c8e1b79/examples).
+The CPU checks covered 181 standalone STEP files, 28 STEP files extracted
+from archives, and 47 IFCX files. Extract archives before opening them.
+Product counts include separate drawable products. The alignment's own
+station profiles and terminal markers are evaluated with the parent curve.
+
+Of the 209 STEP files, **189 produced drawables**, up from 172. Of those,
+124 had no import diagnostics and 65 were partial. Thirteen files with
+represented products produced no geometry, and seven had no represented
+products. All 36 standalone IFCX scenes produced drawables. The remaining
+11 are site, schema or dependent layers. These are import results. The
+roof comparison above separately checks the shape of the rendered model.
+
+| Sample | What to check in the viewer |
+| --- | --- |
+| Linear placement of signals | Both signals sit along the railway. The horizontal scene spans roughly 933 × 428 m. The projected survey offset remains available for coordinate readout. |
+| Roadway | All 368 drawable products load. The report flags 226 recovered products. Lightly warped polygons retain their 3D vertices, and invalid faces remain omitted. |
+| IFC Hero | All 48 STEP products produce geometry. Seven still have surface diagnostics. |
+| Slab openings | `slab-openings.ifc` draws a single slab with a through opening and a recess. Its two `IfcOpeningStandardCase` records act as cutters and stay available for navigation. |
+| Georeferencing TIN | The nine terrain examples preserve elevation. The common surface has 1,407 visible triangles and the one-hole variant has 1,356. Negative [IFC terrain flags](https://ifc43-docs.standards.buildingsmart.org/IFC/RELEASE/IFC4x3/HTML/lexical/IfcTriangulatedIrregularNetwork.htm) exclude faces without shifting the colours of later triangles. |
+| Weka Hills GI | All eight borehole segments retain their native curves and 96 non-collapsed picking triangles in mesh space. |
+
+The report distinguishes unsupported geometry from geometry drawn with
+warnings. For example, Old Faithful still skips 73 horizontal sectioned
+solids. Some archived advanced faces have inconsistent trims, missing
+surface references or invalid edges. If an omitted association has an
+explicit 3D master curve, display import can use that curve after the
+edge, trim and surface checks pass. The recovered faces remain excluded
+from solid operations. Strict imports retain the original validation.
+
+For the optional native regressions, point `CONTAINER_IFC_SAMPLE_ROOT` at
+the IFC5 `examples` directory and `CONTAINER_IFC_BREP_SAMPLE_ROOT` at
+`IFC 4.0.2.1 (IFC 4)/ISO Spec archive` in the community collection. Run
+`ifc_tessellated_loader_tests` and `ifcx_loader_tests` with CTest.
 
 ## Review several IFC disciplines together
 

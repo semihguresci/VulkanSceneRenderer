@@ -801,6 +801,44 @@ TEST(IfcxLoader, LoadsBasisCurvesAndPointArrays) {
   EXPECT_FALSE(model.indices.empty());
 }
 
+TEST(IfcxLoader, SurveyCurvesKeepPickableStrokesAndPreciseInstancePlacements) {
+  // At this northing a float cannot distinguish centimetre offsets.
+  constexpr auto source = R"json({"data":[
+    {"path":"first","attributes":{"bsi::ifc::class":"IfcBorehole"},
+     "children":{"Axis":"axis"}},
+    {"path":"second","attributes":{"bsi::ifc::class":"IfcBorehole",
+      "usd::xformop":{"transform":[[1,0,0,0],[0,1,0,0],[0,0,1,0],[10,20,3,1]]}},
+     "children":{"Axis":"axis"}},
+    {"path":"axis","attributes":{"usd::usdgeom::basiscurves":{
+      "points":[[1166184.11,4888296.167,546.00963],[1166184.11,4888296.167,517.34363]]}}}
+  ]})json";
+  const auto model = container::geometry::ifcx::LoadFromJson(source, 2.f);
+  ASSERT_EQ(model.elements.size(), 2u);
+  ASSERT_EQ(model.nativeCurveRanges.size(), 1u);
+  ASSERT_EQ(model.meshRanges.size(), 1u);
+  const auto point = [&](size_t i) { return model.vertices.at(model.indices.at(i)).position; };
+  const auto &mesh = model.meshRanges.front();
+  ASSERT_EQ(mesh.indexCount, 36u);
+  for (size_t i = mesh.firstIndex; i < mesh.firstIndex + mesh.indexCount; i += 3)
+    EXPECT_GT(glm::length(glm::cross(point(i + 1) - point(i), point(i + 2) - point(i))), 0.f);
+  const auto &axis = model.nativeCurveRanges.front();
+  ASSERT_EQ(axis.indexCount, 2u);
+  for (const auto &element : model.elements) {
+    ASSERT_TRUE(element.authoredPlacement);
+    ASSERT_TRUE(element.authoredPlacement->rendererWorldFromLocal);
+    const auto &placement = *element.authoredPlacement->rendererWorldFromLocal;
+    const auto shift = element.sourceId == "second/axis"
+                           ? glm::dvec3(10, 3, -20) : glm::dvec3(0);
+    for (size_t i = 0; i < 2; ++i) {
+      const auto p = point(axis.firstIndex + i);
+      const glm::dvec3 expected(1166184.11, i ? 517.34363 : 546.00963, -4888296.167);
+      const auto world = glm::dvec3(placement * glm::dvec4(p, 1));
+      EXPECT_LT(glm::length(world - 2. * (expected + shift)), 1e-5);
+      EXPECT_EQ(element.transform * glm::vec4(p, 1), glm::vec4(glm::vec3(world), 1));
+    }
+  }
+}
+
 TEST(IfcxLoader, ServiceRoutesPreserveSourcePathsAndTheirOwningOccurrence) {
   using namespace container::geometry::dotbim;
   constexpr auto source = R"json({"data":[

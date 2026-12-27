@@ -15,8 +15,9 @@ namespace container::geometry::ifc {
 // polyline-profile extrusions. Model::importReport records omitted shapes.
 using Model = container::geometry::dotbim::Model;
 
-// Display may retain readable faces of an invalid faceted shell. Such
-// products remain incomplete in the report and cannot supply solid operands.
+// Display may retain readable shell faces and lightly warped polygonal
+// surfaces. Recovered geometry stays incomplete and cannot be a solid
+// operand. With a drawable body, omit alternate 2D drafting linework.
 enum class SurfaceRecovery { Strict, Display };
 
 struct RevisionSourceEvidence {
