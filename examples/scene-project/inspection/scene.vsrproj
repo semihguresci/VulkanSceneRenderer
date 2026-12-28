@@ -1,0 +1,217 @@
+{
+  "schema": "container.scene-project",
+  "version": 1,
+  "id": "inspection-corner",
+  "name": "Inspection corner",
+  "frame": "RH_Y_UP_METRES",
+  "assets": [
+    {
+      "id": "corner-ifc",
+      "kind": "bim",
+      "path": "assets/lidar-corner.ifc",
+      "sha256": "4cd752cdef28b61ae47fce79d8e6b458d31fa13f22fadc76c73a9a581dc1664c"
+    },
+    {
+      "id": "instrument-mesh",
+      "kind": "mesh",
+      "path": "assets/instrument.gltf",
+      "sha256": "e5144abe40998b183f181a0ff58ae186984c2cca94f15c12f8237b5c50e76422"
+    },
+    {
+      "id": "target-png",
+      "kind": "image",
+      "path": "assets/inspection-target.png",
+      "sha256": "9c52685ae96fabf83c4fe2d7d86e9b1fb900920e5fcf77012cb605c195bd27f0"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "corner",
+      "name": "LiDAR corner building",
+      "type": "bim",
+      "assetId": "corner-ifc",
+      "transform": {
+        "translation": [
+          0,
+          0,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "visible": true
+    },
+    {
+      "id": "instrument",
+      "name": "Inspection instrument",
+      "type": "mesh",
+      "assetId": "instrument-mesh",
+      "transform": {
+        "translation": [
+          2,
+          0,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "id": "floor-origin",
+      "name": "Floor reference point",
+      "type": "point",
+      "parentId": "corner",
+      "anchor": {
+        "sourceNodeId": "corner",
+        "occurrenceId": "0000000000000000000017"
+      },
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "color": [
+        0.12,
+        0.75,
+        0.76,
+        1
+      ]
+    },
+    {
+      "id": "baseline",
+      "name": "Two-metre inspection baseline",
+      "type": "line",
+      "parentId": "corner",
+      "anchor": {
+        "sourceNodeId": "corner",
+        "occurrenceId": "0000000000000000000017"
+      },
+      "vertices": [
+        [
+          0,
+          0.005,
+          0
+        ],
+        [
+          2,
+          0.005,
+          0
+        ]
+      ],
+      "color": [
+        1,
+        0.72,
+        0.12,
+        1
+      ]
+    },
+    {
+      "id": "station-sign",
+      "name": "Station label",
+      "type": "sign",
+      "parentId": "instrument",
+      "transform": {
+        "translation": [
+          0,
+          0.48,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "text": "Station A",
+      "sizeMeters": 0.12,
+      "color": [
+        0.95,
+        0.95,
+        0.95,
+        1
+      ]
+    },
+    {
+      "id": "target-image",
+      "name": "Inspection target",
+      "type": "image",
+      "parentId": "instrument",
+      "assetId": "target-png",
+      "transform": {
+        "translation": [
+          0,
+          0.31,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "sizeMeters": [
+        0.16,
+        0.16
+      ]
+    },
+    {
+      "id": "baseline-note",
+      "name": "Baseline reference",
+      "type": "note",
+      "parentId": "corner",
+      "anchor": {
+        "sourceNodeId": "corner",
+        "occurrenceId": "0000000000000000000017"
+      },
+      "transform": {
+        "translation": [
+          1,
+          0.1,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "text": "The baseline runs 2.000 m in the project +X direction from the floor reference to Station A."
+    }
+  ]
+}

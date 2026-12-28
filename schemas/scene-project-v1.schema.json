@@ -1,0 +1,150 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "VulkanSceneRenderer scene project, version 1",
+  "type": "object",
+  "required": ["schema", "version", "id", "name", "frame", "assets", "nodes"],
+  "properties": {
+    "schema": { "const": "container.scene-project" },
+    "version": { "const": 1 },
+    "id": { "$ref": "#/$defs/id" },
+    "name": { "type": "string" },
+    "frame": { "const": "RH_Y_UP_METRES" },
+    "assets": { "type": "array", "items": { "$ref": "#/$defs/asset" } },
+    "nodes": { "type": "array", "items": { "$ref": "#/$defs/node" } }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9._-]*(?![\\s\\S])"
+    },
+    "asset": {
+      "type": "object",
+      "required": ["id", "kind", "path", "sha256"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "kind": { "enum": ["mesh", "bim", "image"] },
+        "path": {
+          "type": "string",
+          "description": "A literal, slash-separated path relative to the manifest directory. Empty segments, dot segments, drive prefixes, backslashes and control characters are invalid.",
+          "pattern": "^(?!\\.\\.?(?:/|$))(?![^\\u0000-\\u001F]*/\\.\\.?(?:/|$))[^/\\\\:\\u0000-\\u001F\\u007F<>\"|?*]+(?:/[^/\\\\:\\u0000-\\u001F\\u007F<>\"|?*]+)*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "vec3": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "number" }
+    },
+    "transform": {
+      "type": "object",
+      "properties": {
+        "translation": { "$ref": "#/$defs/vec3" },
+        "rotation": {
+          "description": "Quaternion in [x, y, z, w] component order.",
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": { "type": "number" }
+        },
+        "scale": { "$ref": "#/$defs/vec3" }
+      },
+      "additionalProperties": false
+    },
+    "anchor": {
+      "type": "object",
+      "required": ["sourceNodeId", "occurrenceId"],
+      "properties": {
+        "sourceNodeId": { "$ref": "#/$defs/id" },
+        "occurrenceId": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "positiveNumber": { "type": "number", "exclusiveMinimum": 0 },
+    "text": { "type": "string", "minLength": 1 },
+    "node": {
+      "type": "object",
+      "required": ["id", "name", "type"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string" },
+        "parentId": { "$ref": "#/$defs/id" },
+        "transform": { "$ref": "#/$defs/transform" },
+        "visible": { "type": "boolean" },
+        "color": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "type": { "enum": ["mesh", "bim"] },
+            "assetId": { "$ref": "#/$defs/id" }
+          },
+          "required": ["assetId"]
+        },
+        {
+          "properties": {
+            "type": { "const": "point" },
+            "position": { "$ref": "#/$defs/vec3" }
+          },
+          "required": ["position"]
+        },
+        {
+          "properties": {
+            "type": { "const": "line" },
+            "vertices": {
+              "type": "array",
+              "minItems": 2,
+              "items": { "$ref": "#/$defs/vec3" }
+            }
+          },
+          "required": ["vertices"]
+        },
+        {
+          "properties": {
+            "type": { "const": "sign" },
+            "text": { "$ref": "#/$defs/text" },
+            "sizeMeters": { "$ref": "#/$defs/positiveNumber" }
+          },
+          "required": ["text", "sizeMeters"]
+        },
+        {
+          "properties": {
+            "type": { "const": "image" },
+            "assetId": { "$ref": "#/$defs/id" },
+            "sizeMeters": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": { "$ref": "#/$defs/positiveNumber" }
+            }
+          },
+          "required": ["assetId", "sizeMeters"]
+        },
+        {
+          "properties": {
+            "type": { "const": "note" },
+            "text": { "$ref": "#/$defs/text" }
+          },
+          "required": ["text"]
+        }
+      ],
+      "if": { "properties": { "type": { "enum": ["point", "line", "sign", "image", "note"] } } },
+      "then": { "properties": { "anchor": { "$ref": "#/$defs/anchor" } } },
+      "dependentRequired": { "anchor": ["parentId"] },
+      "unevaluatedProperties": false
+    }
+  }
+}
