@@ -69,11 +69,11 @@ when it lacks a unique horizontal placement. The two perspective views
 use path tracing at 512 samples per pixel with the curve layer hidden.
 
 The native viewer now draws **1,113 of 1,113 represented products**, up
-from 1,025. The report still says **Partial**. Twenty-seven products include
+from 1,025. The report still says **Partial**. Twenty-six products include
 surfaces that could not be verified as closed solids. The viewer keeps
 readable faces and omits five self-crossing faces on three `Degrado` survey
 objects. Those recovered surfaces cannot cut openings or act as Boolean
-solids. The separate strict loader skips 25 products and flags two others.
+solids. Strict import continues to require the authored solid orientation.
 
 To repeat the model checks, set `CONTAINER_RAME_TOWER_IFC` to the IFC file
 and run the `ifc_tessellated_loader_tests` and `bim_relationship_graph_tests`
@@ -138,7 +138,7 @@ preserves the IFC identifiers and marks the eight existing notches as
 The renderer retains these relationships and subtracts only the openings
 that need cutting. Open `Rame_Tower_roof.ifc` at 1× with the same
 [roof viewpoint](images/rame-tower/roof.bcfv). The review copy draws
-1,129 products and retains the original 27 partial imports. The added
+1,129 products and retains the same partial imports as the source. The added
 faces have open edges. Use them for visual review only and exclude them
 from solid volume calculations. The other 16 unrepresented walls stay
 unchanged.
@@ -158,10 +158,12 @@ from archives, and 47 IFCX files. Extract archives before opening them.
 Product counts include separate drawable products. The alignment's own
 station profiles and terminal markers are evaluated with the parent curve.
 
-Of the 209 STEP files, **189 produced drawables**, up from 172. Of those,
-124 had no import diagnostics and 65 were partial. Thirteen files with
-represented products produced no geometry, and seven had no represented
-products. All 36 standalone IFCX scenes produced drawables. The remaining
+Of the 209 STEP files, **190 produced drawables**, up from 189. Of those,
+135 had no import diagnostics and 55 were partial. The additional drawable
+comes from the air-terminal library object, which has a shape without a
+product instance. Thirteen files with represented products produced no
+geometry, and six had neither represented products nor drawables.
+All 36 standalone IFCX scenes produced drawables. The remaining
 11 are site, schema or dependent layers. These are import results. The
 roof comparison above separately checks the shape of the rendered model.
 
@@ -170,13 +172,14 @@ roof comparison above separately checks the shape of the rendered model.
 | Linear placement of signals | Both signals sit along the railway. The horizontal scene spans roughly 933 × 428 m. The projected survey offset remains available for coordinate readout. |
 | Roadway | All 368 drawable products load. The report flags 226 recovered products. Lightly warped polygons retain their 3D vertices, and invalid faces remain omitted. |
 | IFC Hero | All 48 STEP products produce geometry. Seven still have surface diagnostics. |
+| Old Faithful interchange | All 303 products load. The 73 horizontal sectioned solids follow the road grades through the bends. The earlier import showed the alignment curves with these solids missing. |
+| Air terminal | The hollow diffuser narrows to half its initial dimensions. The duct and diffuser both draw, including the opening through the diffuser. |
 | Slab openings | `slab-openings.ifc` draws a single slab with a through opening and a recess. Its two `IfcOpeningStandardCase` records act as cutters and stay available for navigation. |
 | Georeferencing TIN | The nine terrain examples preserve elevation. The common surface has 1,407 visible triangles and the one-hole variant has 1,356. Negative [IFC terrain flags](https://ifc43-docs.standards.buildingsmart.org/IFC/RELEASE/IFC4x3/HTML/lexical/IfcTriangulatedIrregularNetwork.htm) exclude faces without shifting the colours of later triangles. |
 | Weka Hills GI | All eight borehole segments retain their native curves and 96 non-collapsed picking triangles in mesh space. |
 
 The report distinguishes unsupported geometry from geometry drawn with
-warnings. For example, Old Faithful still skips 73 horizontal sectioned
-solids. Some archived advanced faces have inconsistent trims, missing
+warnings. Some archived advanced faces have inconsistent trims, missing
 surface references or invalid edges. If an omitted association has an
 explicit 3D master curve, display import can use that curve after the
 edge, trim and surface checks pass. The recovered faces remain excluded
@@ -694,8 +697,10 @@ checks are free of validation and synchronization errors.
 | --- | --- |
 | `IFCTRIANGULATEDFACESET` | Triangles, indexed colors and optional `PnIndex` remapping. Invalid coordinate/index rows reject the face set atomically. |
 | `IFCPOLYGONALFACESET` | Planar convex/concave faces, indexed polygonal faces with voids, indexed colors, optional `PnIndex`. Authored outer-face winding is retained. |
-| `IFCFACEBASEDSURFACEMODEL` | Planar `IFCFACE`/polyloop bounds in connected face sets, including open sets. Direct and mapped surfaces preserve holes, bound orientation and authored colors. Opening subtraction uses the solid representations alongside these surface meshes. The importer skips invalid faces with a source diagnostic and retains valid neighboring faces. |
-| `IFCFACETEDBREP` | Connected closed shells with planar `IFCFACE`/polyloop bounds, inner loops, bound orientation and per-face surface colors. The viewer can retain readable faces of an invalid shell as a flagged surface. |
+| `IFCFACEBASEDSURFACEMODEL` | Connected face sets preserve holes, orientation and colors. Display import draws repeated references in a set once. For slightly warped fittings it can triangulate a projection within 0.5 mm and 2.5% of the face extent while retaining the original 3D points. The report gives the number of skipped faces or sets and the first reason. Valid neighboring faces remain visible. These surfaces cannot cut openings. |
+| `IFCFACETEDBREP` | Connected closed shells with planar polyloop bounds, holes and per-face colors. Display import can reverse an inward outer shell if it passes the same closure, volume and connectivity checks. Invalid shells retain readable faces as flagged surfaces. |
+| `IFCEXTRUDEDAREASOLIDTAPERED` | The end area must derive from the starting profile by positive uniform scaling and translation. Both caps share edge samples with the walls, including inner rings. |
+| `IFCSECTIONEDSOLIDHORIZONTAL` | The supported IFC4.3 form uses matching closed polyline areas at increasing stations on a bounded 3D directrix, with default linear placements and no offsets. The loader interpolates sections by horizontal distance and validates the capped mesh before drawing it. |
 | `IFCFACETEDBREPWITHVOIDS` | Faceted outer shells with inward-facing cavity shells. Cavities must be strictly enclosed, disjoint and unnested. Repeated shells/faces, open shells and incorrect winding reject atomically. |
 | `IFCADVANCEDBREP`, `IFCADVANCEDBREPWITHVOIDS` | Planar and curved `IFCADVANCEDFACE` geometry on planes, cylinders, spheres, tori, explicit-knot polynomial/rational spline surfaces and supported extrusion/revolution surfaces. Shared `IFCEDGECURVE`/`IFCORIENTEDEDGE` topology, face holes, periodic bands with independent seams, seam curves and cavity validation are retained. Authored spline trims can use either periodic axis and primitive doubly periodic bands. Spherical pole vertex loops, pole-crossing edge loops and closed spherical faces with a single ordinary edge bound mesh through regular local charts. Edge vertices trim their native 3D curves. The importer checks SameSense, boundary orientation, surface membership and opposite edge reuse. |
 | `IFCEXTRUDEDAREASOLID` | Arbitrary supported closed 2D curves with voids, sharp/rounded/hollow rectangles, circles/hollow circles, ellipses, trapezia, capped straight and circular-arc centerlines, disjoint area composites and L/U/I/asymmetric I/C/T/Z sections. Caps and side walls face outward, including negative extrusion directions. |
