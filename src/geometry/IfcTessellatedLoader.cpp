@@ -40,6 +40,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -4143,7 +4144,9 @@ private:
       for (const auto &item : asList(argAt(rep, 3))) {
         const auto *shape = item.kind == StepValue::Kind::Ref ? entity(item.ref) : nullptr;
         if (shape && (shape->type == "IFCFACETEDBREP" ||
+                      shape->type == "IFCFACEBASEDSURFACEMODEL" ||
                       shape->type == "IFCEXTRUDEDAREASOLID" ||
+                      shape->type == "IFCEXTRUDEDAREASOLIDTAPERED" ||
                       shape->type == "IFCBOOLEANCLIPPINGRESULT" ||
                       shape->type == "IFCBOOLEANRESULT")) {
           auto [entry, added] = shapePrecision.try_emplace(shape->id, precision);
@@ -4168,7 +4171,10 @@ private:
       } else if (faceSet->type == "IFCPOLYGONALFACESET") {
         groups = appendPolygonalFaceSetGeometry(*faceSet);
       } else if (faceSet->type == "IFCFACEBASEDSURFACEMODEL") {
-        groups = appendFaceBasedSurfaceGeometry(*faceSet);
+        const auto precision = shapePrecision.find(id);
+        groups = appendFaceBasedSurfaceGeometry(
+            *faceSet, recovery_ == SurfaceRecovery::Display && precision != shapePrecision.end()
+                          ? precision->second : 0.);
       } else if (faceSet->type == "IFCSHELLBASEDSURFACEMODEL") {
         groups = appendBrepGeometry(*faceSet, 0.);
         if (const auto error = conversionErrors_.find(id);
@@ -4209,10 +4215,14 @@ private:
 
   // IFC face loops are planar and preserve authored outward winding. Project
   // onto their dominant plane for Earcut, then restore the 3D orientation.
+  // Test planarity in the source precision. Rounding a tilted face far
+  // from the origin first can make a planar IfcPolyLoop appear twisted.
+  template <typename Position = glm::vec3>
   std::optional<std::vector<TriangleVertices>>
-  triangulatePlanarLoops(std::vector<std::vector<glm::vec3>> loops,
+  triangulatePlanarLoops(std::vector<std::vector<Position>> loops,
                          bool allowProfileContacts = false,
-                         bool *displayProjection = nullptr) const {
+                         bool *displayProjection = nullptr,
+                         double maxProjectionMetres = .02) const {
     checkCancellation();
     if (loops.empty() || loops.front().size() < 3u)
       return std::nullopt;
@@ -4237,6 +4247,21 @@ private:
     if (glm::length(normal) <= std::max(1e-20, extent * extent * 1e-12))
       return std::nullopt;
     normal = glm::normalize(normal);
+    const auto sourceNormal = normal;
+    const glm::dvec3 renderOrigin{glm::vec3(origin)};
+    if constexpr (std::is_same_v<Position, glm::dvec3>) {
+      // Narrow faces can change dominant axis after rounding. Choose the
+      // projection from the actual mesh without accepting a flipped face.
+      normal = glm::dvec3(0.);
+      for (size_t i = 0; i < outer.size(); ++i) {
+        const auto a = glm::dvec3(glm::vec3(outer[i])) - renderOrigin;
+        const auto b = glm::dvec3(glm::vec3(outer[(i + 1) % outer.size()])) - renderOrigin;
+        normal += glm::cross(a, b);
+      }
+      if (!(glm::dot(normal, sourceNormal) > 0.))
+        return std::nullopt;
+      normal = glm::normalize(normal);
+    }
     int drop = 0;
     if (std::abs(normal.y) > std::abs(normal[drop]))
       drop = 1;
@@ -4250,17 +4275,26 @@ private:
       auto &projected = polygon.emplace_back();
       for (const auto &p : loops[ring]) {
         const auto delta = glm::dvec3(p) - origin;
-        const double distance = std::abs(glm::dot(delta, normal));
+        const double distance = std::abs(glm::dot(delta, sourceNormal));
         if (distance > std::max(1e-7, extent * 1e-5)) {
-          // Road and rail strips can twist slightly between stations. Only
-          // project for display, within 2.5% of the face extent and 2 cm.
+          // Road and rail strips and small fittings can twist slightly.
+          // Bound display projection by both extent and a physical distance.
           // Earcut still indexes the original 3D points, including holes.
-          if (!displayProjection || distance > std::min(extent * .025, .02 / unitScale_))
+          if (!displayProjection ||
+              distance > std::min(extent * .025, maxProjectionMetres / unitScale_))
             return std::nullopt;
           *displayProjection = true;
         }
-        projected.push_back({delta[axisA], delta[axisB]});
-        flattened.push_back(p);
+        // Use the actual mesh coordinates for edge tests and Earcut.
+        // Sub-float offsets on collinear edges otherwise produce sliver
+        // triangles that collapse when emitted to the vertex buffer.
+        const glm::vec3 vertex(p);
+        if (!std::isfinite(vertex.x) || !std::isfinite(vertex.y) ||
+            !std::isfinite(vertex.z))
+          return std::nullopt;
+        const auto relative = glm::dvec3(vertex) - renderOrigin;
+        projected.push_back({relative[axisA], relative[axisB]});
+        flattened.push_back(vertex);
       }
       double area = 0.0;
       for (size_t i = 0; i < projected.size(); ++i) {
@@ -4380,7 +4414,7 @@ private:
       if (used[vertex])
         continue;
       const auto &p = flattened[vertex];
-      const auto delta = glm::dvec3(p) - origin;
+      const auto delta = glm::dvec3(p) - renderOrigin;
       const Point projected{delta[axisA], delta[axisB]};
       bool inserted = false;
       for (size_t i = 0; i < triangles.size() && !inserted; ++i) {
@@ -4390,7 +4424,7 @@ private:
           const auto a = triangles[i].positions[j];
           const auto b = triangles[i].positions[(j + 1) % 3];
           const auto c = triangles[i].positions[(j + 2) % 3];
-          const auto da = glm::dvec3(a) - origin, db = glm::dvec3(b) - origin;
+          const auto da = glm::dvec3(a) - renderOrigin, db = glm::dvec3(b) - renderOrigin;
           if (hasContacts && p == a) {
             inserted = true; // Earcut used another occurrence of this point.
             break;
@@ -4408,8 +4442,10 @@ private:
       if (!inserted)
         return std::nullopt;
     }
-    if (hasContacts && !matchesProfileBoundary(loops, triangles))
-      return std::nullopt;
+    if constexpr (std::is_same_v<Position, glm::vec3>) {
+      if (hasContacts && !matchesProfileBoundary(loops, triangles))
+        return std::nullopt;
+    }
     return triangles;
   }
 
@@ -4528,10 +4564,10 @@ private:
     return glm::dvec3(coordinates[0], coordinates[1], coordinates[2]);
   }
 
-  static void putLargestPlanarLoopFirst(std::vector<std::vector<glm::vec3>> &loops) {
+  static void putLargestPlanarLoopFirst(std::vector<std::vector<glm::dvec3>> &loops) {
     // IfcFace.Bounds is an unordered set. Without an explicit outer bound,
     // use the largest loop and validate containment during triangulation.
-    const auto areaSquared = [](const std::vector<glm::vec3> &loop) {
+    const auto areaSquared = [](const std::vector<glm::dvec3> &loop) {
       glm::dvec3 area(0);
       if (loop.empty())
         return 0.;
@@ -4628,7 +4664,7 @@ private:
 
   std::optional<std::vector<TriangleVertices>>
   readPlanarSurfaceFace(uint32_t faceRef, std::string &reason,
-                        double displayPrecision) const {
+                        double displayPrecision, bool displaySurface = false) const {
     const auto fail = [&](std::string message) -> std::optional<std::vector<TriangleVertices>> {
       reason = "Face #" + std::to_string(faceRef) + ": " + std::move(message);
       return std::nullopt;
@@ -4641,7 +4677,7 @@ private:
         bounds.size() != asList(argAt(*face, 0)).size())
       return fail("Invalid face bounds");
 
-    std::vector<std::vector<glm::vec3>> loops;
+    std::vector<std::vector<glm::dvec3>> loops;
     bool hasOuter = false;
     size_t faceVertices = 0;
     for (const uint32_t boundRef : bounds) {
@@ -4663,7 +4699,7 @@ private:
           points.size() != asList(argAt(*poly, 0)).size())
         return fail("Invalid or excessive loop entries");
       faceVertices += points.size();
-      std::vector<glm::vec3> loop;
+      std::vector<glm::dvec3> loop;
       loop.reserve(points.size());
       for (const uint32_t pointRef : points) {
         const auto point = readBrepPoint(pointRef);
@@ -4682,9 +4718,18 @@ private:
     }
     if (!hasOuter && loops.size() > 1)
       putLargestPlanarLoopFirst(loops);
-    auto triangles = triangulatePlanarLoops(displayPrecision > 0 ? loops : std::move(loops));
-    if (!triangles && displayPrecision > 0)
-      triangles = triangulateDisplayFace(loops, displayPrecision);
+    // Surface-model fittings may have slightly warped rims. Permit up to
+    // 0.5 mm for triangulation only, keeping every authored 3D point.
+    bool projected = false;
+    auto triangles = triangulatePlanarLoops(
+        displayPrecision > 0 ? loops : std::move(loops), false,
+        displaySurface ? &projected : nullptr, .0005);
+    if (!triangles && displayPrecision > 0) {
+      std::vector<std::vector<glm::vec3>> displayLoops;
+      for (const auto &loop : loops)
+        displayLoops.emplace_back(loop.begin(), loop.end());
+      triangles = triangulateDisplayFace(displayLoops, displayPrecision);
+    }
     if (!triangles || !std::ranges::all_of(*triangles, validMeshTriangle))
       return fail("Invalid planar face loops or triangulation");
     return triangles;
@@ -4711,6 +4756,8 @@ private:
 
   std::vector<MeshGroup> appendFaceBasedSurfaceGeometry(
       const Entity &item, double displayPrecision = 0.) {
+    const bool displaySurface = item.type == "IFCFACEBASEDSURFACEMODEL" &&
+                                recovery_ == SurfaceRecovery::Display;
     const auto fail = [&](std::string reason) -> std::vector<MeshGroup> {
       faceBasedSurfaceErrors_[item.id] = std::move(reason);
       return {};
@@ -4765,11 +4812,14 @@ private:
           continue;
         }
         if (!seenFaces.insert(*faceRef).second) {
-          reject("Repeated face #" + std::to_string(*faceRef));
+          // CfsFaces is a SET. A second reference to the same face adds
+          // no surface and should never generate coincident triangles.
+          if (!displaySurface)
+            reject("Repeated face #" + std::to_string(*faceRef));
           continue;
         }
         std::string reason;
-        auto triangles = readPlanarSurfaceFace(*faceRef, reason, displayPrecision);
+        auto triangles = readPlanarSurfaceFace(*faceRef, reason, displayPrecision, displaySurface);
         if (!triangles) {
           reject(std::move(reason));
           continue;
@@ -6020,6 +6070,22 @@ private:
       BrepEdges edgeCache;
       std::vector<TriangleVertices> shellTriangles;
       std::map<uint32_t, std::pair<unsigned, int>> edgeUses;
+      const auto appendFace = [&](uint32_t faceRef,
+                                  std::vector<TriangleVertices> &triangles) {
+        if ((triangleCount += triangles.size()) > 1000000)
+          return false;
+        assignSurfaceVertexIds(triangles, shellVertexIds, nextShellVertexId);
+        shellTriangles.insert(shellTriangles.end(), triangles.begin(),
+                              triangles.end());
+        const auto color = styleColorByItem_.contains(faceRef)
+                               ? styleColorByItem_.at(faceRef)
+                               : baseColor;
+        auto &group = groups[packColor(color)];
+        group.color = color;
+        group.triangles.insert(group.triangles.end(), triangles.begin(),
+                               triangles.end());
+        return true;
+      };
       for (uint32_t faceRef : faces) {
         const auto faceFail = [&](std::string reason) {
           return fail("Face #" + std::to_string(faceRef) + ": " + reason);
@@ -6028,7 +6094,16 @@ private:
         if (!face || face->type != (advanced ? "IFCADVANCEDFACE" : "IFCFACE") ||
             !faceIds.insert(faceRef).second)
           return faceFail("Invalid or repeated face");
-        const auto basisRef = advanced ? firstRef(*face, 1) : std::nullopt;
+        if (!advanced) {
+          std::string reason;
+          auto triangles = readPlanarSurfaceFace(faceRef, reason, 0.);
+          if (!triangles)
+            return fail(reason);
+          if (!appendFace(faceRef, *triangles))
+            return faceFail("Excessive triangulation");
+          continue;
+        }
+        const auto basisRef = firstRef(*face, 1);
         const auto *basis = basisRef ? entity(*basisRef) : nullptr;
         const bool spherical = basis && basis->type == "IFCSPHERICALSURFACE";
         const bool revolved = basis && basis->type == "IFCSURFACEOFREVOLUTION";
@@ -6052,7 +6127,7 @@ private:
             return faceFail("Invalid boundary orientation");
           const auto loopRef = firstRef(*bound, 0);
           const auto *poly = loopRef ? entity(*loopRef) : nullptr;
-          if (advanced && poly && poly->type == "IFCVERTEXLOOP") {
+          if (poly && poly->type == "IFCVERTEXLOOP") {
             const auto vertexRef = firstRef(*poly, 0);
             const auto *vertex = vertexRef ? entity(*vertexRef) : nullptr;
             const auto pointRef = vertex && vertex->type == "IFCVERTEXPOINT"
@@ -6074,7 +6149,7 @@ private:
               loops.push_back({glm::vec3(*point)});
             continue;
           }
-          if (!poly || poly->type != (advanced ? "IFCEDGELOOP" : "IFCPOLYLOOP"))
+          if (!poly || poly->type != "IFCEDGELOOP")
             return faceFail("Unsupported boundary loop");
           const auto refs = refList(argAt(*poly, 0));
           if (refs.empty() || refs.size() > 8192 ||
@@ -6085,14 +6160,6 @@ private:
           const auto firstSeamUse = seamUses.size();
           uint32_t firstVertex = 0, lastVertex = 0;
           for (uint32_t entry : refs) {
-            if (!advanced) {
-              const auto p = readBrepPoint(entry);
-              if (!p)
-                return faceFail("Invalid Cartesian point #" +
-                                std::to_string(entry));
-              loop.emplace_back(*p);
-              continue;
-            }
             const auto *oriented = entity(entry);
             const auto edgeRef = oriented && oriented->type == "IFCORIENTEDEDGE"
                                      ? firstRef(*oriented, 2)
@@ -6144,7 +6211,7 @@ private:
             if (loop.size() > 8192)
               return faceFail("Face loop exceeds its vertex budget");
           }
-          if (advanced && firstVertex != lastVertex)
+          if (firstVertex != lastVertex)
             return faceFail("Edge loop is not closed");
           if (orientation == "F")
             for (auto &use : std::span(seamUses).subspan(firstSeamUse))
@@ -6171,10 +6238,8 @@ private:
               chartBounds.push_back(std::move(chartBound));
           }
         }
-        if (!hasOuterBound && !advanced && loops.size() > 1)
-          putLargestPlanarLoopFirst(loops);
         std::optional<std::vector<TriangleVertices>> triangles;
-        if (advanced) {
+        {
           const auto surfaceRef = firstRef(*face, 1);
           const auto *surface = surfaceRef ? entity(*surfaceRef) : nullptr;
           const auto sameSense = enumValue(argAt(*face, 2)).value_or("");
@@ -6334,18 +6399,8 @@ private:
         }
         if (!triangles)
           triangles = triangulatePlanarLoops(std::move(loops));
-        if (!triangles || (triangleCount += triangles->size()) > 1000000)
+        if (!triangles || !appendFace(faceRef, *triangles))
           return faceFail("Invalid face loops or excessive triangulation");
-        assignSurfaceVertexIds(*triangles, shellVertexIds, nextShellVertexId);
-        shellTriangles.insert(shellTriangles.end(), triangles->begin(),
-                              triangles->end());
-        const auto color = styleColorByItem_.contains(faceRef)
-                               ? styleColorByItem_.at(faceRef)
-                               : baseColor;
-        auto &group = groups[packColor(color)];
-        group.color = color;
-        group.triangles.insert(group.triangles.end(), triangles->begin(),
-                               triangles->end());
       }
       // Shell surface models share the B-rep face and trim rules but do
       // not enclose a volume. Never feed their triangles to a solid cutter.
@@ -6382,6 +6437,25 @@ private:
           mesh.triVerts.push_back(it->second);
         }
       }
+      // Some exporters wind every face of a plain outer shell inwards.
+      // Reverse the entire candidate in both buffers before validating it.
+      // This preserves shared edges and styles and cannot close an open seam
+      // or resolve a conflict between two adjacent faces.
+      const bool reverseOuter = recovery_ == SurfaceRecovery::Display &&
+                                !advanced && !hasVoids && signedVolume < 0;
+      if (reverseOuter) {
+        for (size_t i = 0; i < mesh.triVerts.size(); i += 3)
+          std::swap(mesh.triVerts[i + 1], mesh.triVerts[i + 2]);
+        for (auto &[_, group] : groups) {
+          for (auto &triangle : group.triangles) {
+            std::swap(triangle.positions[1], triangle.positions[2]);
+            std::swap(triangle.sourceVertexIds[1], triangle.sourceVertexIds[2]);
+            // Plain planar faces derive their normals from the final winding.
+            triangle.normals.reset();
+          }
+        }
+        signedVolume = -signedVolume;
+      }
       if (!std::isfinite(signedVolume) ||
           (shellIndex == 0 ? signedVolume <= 0 : signedVolume >= 0))
         return fail("Shell #" + std::to_string(shellRef) +
@@ -6398,7 +6472,8 @@ private:
                       " has incorrect orientation or zero volume after stitching");
       }
       if (solid.Status() != manifold::Manifold::Error::NoError ||
-          solid.IsEmpty() || solid.Decompose().size() != 1)
+          solid.IsEmpty() || (reverseOuter && !(solid.Volume() > 0)) ||
+          solid.Decompose().size() != 1)
         return fail("Shell #" + std::to_string(shellRef) +
                     " is not a connected closed manifold");
       solids.push_back(std::move(solid));
@@ -6679,7 +6754,8 @@ private:
         continue;
       }
       std::optional<MeshGroup> group;
-      if (solid->type == "IFCEXTRUDEDAREASOLID") {
+      if (solid->type == "IFCEXTRUDEDAREASOLID" ||
+          solid->type == "IFCEXTRUDEDAREASOLIDTAPERED") {
         const auto precision = shapePrecision.find(id);
         group = appendExtrudedAreaSolidGeometry(
             *solid, precision == shapePrecision.end() ? 0. : precision->second);
@@ -6687,10 +6763,94 @@ private:
         group = appendSweptDiskGeometry(*solid);
       else if (solid->type == "IFCSWEPTDISKSOLIDPOLYGONAL")
         group = appendParametricSweptDiskGeometry(*solid);
+      else if (solid->type == "IFCSECTIONEDSOLIDHORIZONTAL")
+        group = appendSectionedSolidGeometry(*solid);
       if (group) {
         groupsByItem_[id] = {*group};
       }
     }
+  }
+
+  std::optional<MeshGroup> appendSectionedSolidGeometry(const Entity &solid) {
+    const auto fail = [&](std::string reason) -> std::optional<MeshGroup> {
+      conversionErrors_[solid.id] = std::move(reason);
+      return std::nullopt;
+    };
+    std::string error;
+    const auto sections = detail::readIfcSolidSections(
+        entities_, solid.id, unitScale_, projectPlaneAngleScale(), error, stop_);
+    if (sections.empty())
+      return fail(std::move(error));
+    std::vector<TriangleVertices> triangles;
+    std::vector<glm::vec3> previous;
+    bool ccw = false;
+    for (size_t i = 0; i < sections.size(); ++i) {
+      checkCancellation();
+      const auto &[frame, ring] = sections[i];
+      std::vector<glm::vec3> local;
+      for (auto p : ring)
+        local.emplace_back(p, 0.f);
+      const auto caps = triangulatePlanarLoops({local});
+      if (!caps)
+        return fail("Invalid or self-intersecting section profile");
+      const bool positive = profileTwiceArea(local) > 0;
+      if (i && positive != ccw)
+        return fail("Section profiles have inconsistent winding");
+      ccw = positive;
+      const auto placed = [&](glm::vec3 p) {
+        return glm::vec3(frame.origin + frame.y * double(p.x) +
+                         frame.z * double(p.y));
+      };
+      if (i == 0 || i + 1 == sections.size()) {
+        for (auto &cap : *caps) {
+          auto corners = cap.positions;
+          for (auto &p : corners)
+            p = placed(p);
+          appendCapTriangle(triangles, corners, glm::vec3(i ? frame.x : -frame.x));
+        }
+      }
+      if (!ccw)
+        std::ranges::reverse(local);
+      for (auto &p : local)
+        p = placed(p);
+      if (i) {
+        for (size_t k = 0; k < local.size(); ++k) {
+          const auto next = (k + 1) % local.size();
+          const glm::dvec3 travel = glm::dvec3(local[k]) - glm::dvec3(previous[k]);
+          if (glm::dot(travel, frame.x) <= 0 ||
+              glm::dot(travel, sections[i - 1].frame.x) <= 0)
+            return fail("Overlapping or collapsed section stations");
+          triangles.push_back({{previous[k], previous[next], local[next]}});
+          triangles.push_back({{previous[k], local[next], local[k]}});
+        }
+      }
+      previous = std::move(local);
+    }
+
+    // Validate the capped shell at renderer precision before appending any
+    // mesh ranges. Reuse exactly the same topology for the drawable.
+    std::map<std::array<float, 3>, uint32_t> vertices;
+    uint32_t nextId = 1;
+    assignSurfaceVertexIds(triangles, vertices, nextId);
+    manifold::MeshGL64 mesh;
+    mesh.vertProperties.resize(vertices.size() * 3);
+    for (const auto &[p, id] : vertices)
+      std::copy(p.begin(), p.end(), mesh.vertProperties.begin() + 3 * (id - 1));
+    for (const auto &triangle : triangles) {
+      if (!validMeshTriangle(triangle))
+        return fail("Invalid or collapsed section triangles");
+      for (auto id : triangle.sourceVertexIds)
+        mesh.triVerts.push_back(id - 1);
+    }
+    const manifold::Manifold shell(mesh);
+    if (shell.Status() != manifold::Manifold::Error::NoError ||
+        !(shell.Volume() > 0) || shell.Decompose().size() != 1)
+      return fail("Sectioned solid does not form a closed shell");
+    const auto color = styleColorByItem_.contains(solid.id)
+                           ? styleColorByItem_.at(solid.id)
+                           : defaultColor();
+    std::unordered_map<uint32_t, uint32_t> sourceVertexMap;
+    return appendTriangleMesh(triangles, color, std::nullopt, &sourceVertexMap);
   }
 
   struct StraightCurve {
@@ -7518,7 +7678,25 @@ private:
       return profile ? profileLabel(*profile) : "Profile #" + std::to_string(ref) + ": ";
     };
     std::string error;
-    auto regions = readProfileRegions(*profileRef, error);
+    // A translated, uniformly scaled copy gives an exact correspondence
+    // for every ring, including curved holes. Sample the larger end once
+    // so the caps and walls share vertices at both ends.
+    std::optional<detail::ProfileTransform2D> taper;
+    if (solid.type == "IFCEXTRUDEDAREASOLIDTAPERED") {
+      const auto endRef = firstRef(solid, 4);
+      const auto *end = endRef ? entity(*endRef) : nullptr;
+      if (!end || end->type != "IFCDERIVEDPROFILEDEF" ||
+          enumValue(argAt(*end, 0)) != "AREA")
+        return fail("Taper requires a derived end area profile");
+      taper = detail::readIfcProfileTransform(entities_, *endRef, error);
+      if (!taper)
+        return fail(std::move(error));
+      if (taper->parent != *profileRef || taper->x.x <= 0 ||
+          taper->x.x != taper->y.y || taper->x.y != 0 || taper->y.x != 0)
+        return fail("Taper end must be a positive uniform scale and translation of the start profile");
+    }
+    auto regions = readProfileRegions(*profileRef, error, 0,
+                                      taper ? std::max(1., taper->maxScale) : 1.);
     if (regions.empty())
       return fail(std::move(error));
 
@@ -7580,6 +7758,11 @@ private:
     const auto placed = [&](glm::vec3 point) {
       return glm::vec3(placement * glm::vec4(point, 1));
     };
+    const auto atEnd = [&](glm::vec3 point) {
+      if (taper)
+        point = glm::vec3(taper->origin + taper->x.x * glm::dvec2(point), 0.);
+      return placed(point + extrusion);
+    };
     std::vector<TriangleVertices> triangles;
     uint32_t nextRegionVertexId = 1;
     for (size_t component = 0; component < regions.size(); ++component) {
@@ -7590,10 +7773,30 @@ private:
         std::array<glm::vec3, 3> base{}, end{};
         for (size_t i = 0; i < base.size(); ++i) {
           base[i] = placed(cap.positions[i]);
-          end[i] = placed(cap.positions[i] + extrusion);
+          end[i] = atEnd(cap.positions[i]);
         }
         appendCapTriangle(triangles, base, -capNormal);
         appendCapTriangle(triangles, end, capNormal);
+      }
+      if (!std::ranges::all_of(std::span(triangles).subspan(firstTriangle),
+                               validMeshTriangle)) {
+        // A rotation and translation can round three nearly collinear
+        // profile points onto one line. Recut each cap in the coordinates
+        // used by its walls, retaining the shared edge subdivisions.
+        triangles.resize(firstTriangle);
+        for (const bool top : {false, true}) {
+          auto loops = region.loops;
+          for (auto &loop : loops)
+            for (auto &p : loop)
+              p = top ? atEnd(p) : placed(p);
+          const auto cap = triangulatePlanarLoops(std::move(loops));
+          if (!cap)
+            return fail(profileDescription(*profileRef) +
+                        "extrusion cap collapsed after placement");
+          for (const auto &triangle : *cap)
+            appendCapTriangle(triangles, triangle.positions,
+                              top ? capNormal : -capNormal);
+        }
       }
 
       // Normalize the outer and hole side winding after all profile
@@ -7607,7 +7810,7 @@ private:
         for (size_t i = 0; i < loop.size(); ++i) {
           const size_t next = (i + 1) % loop.size();
           const auto a = placed(loop[i]), b = placed(loop[next]);
-          const auto c = placed(loop[next] + extrusion), d = placed(loop[i] + extrusion);
+          const auto c = atEnd(loop[next]), d = atEnd(loop[i]);
           triangles.push_back({{a, b, c}});
           triangles.push_back({{a, c, d}});
         }
@@ -7626,7 +7829,7 @@ private:
     auto group = appendTriangleMesh(triangles, color, std::nullopt, &sourceVertexMap);
     if (!group)
       return fail(profileDescription(*profileRef) + "extrusion produced nonfinite or collapsed triangles");
-    if (regions.size() == 1 && regions.front().loops.size() == 1) {
+    if (!taper && regions.size() == 1 && regions.front().loops.size() == 1) {
       const auto &loop = regions.front().loops.front();
       if (loop.size() == 4) {
         std::array<glm::vec3, 4> bottom{}, top{};
@@ -8990,6 +9193,8 @@ private:
         source->type == "IFCADVANCEDBREP" ||
         source->type == "IFCADVANCEDBREPWITHVOIDS" ||
         source->type == "IFCEXTRUDEDAREASOLID" ||
+        source->type == "IFCEXTRUDEDAREASOLIDTAPERED" ||
+        source->type == "IFCSECTIONEDSOLIDHORIZONTAL" ||
         source->type == "IFCSWEPTDISKSOLID" ||
         source->type == "IFCSWEPTDISKSOLIDPOLYGONAL") {
       if (groupsByItem_.contains(ref))
@@ -8998,7 +9203,8 @@ private:
         std::string reason = conversionErrors_.contains(ref)
                                  ? conversionErrors_.at(ref)
                                  : "Invalid or unsupported shape data";
-        if (source->type == "IFCEXTRUDEDAREASOLID") {
+        if (source->type == "IFCEXTRUDEDAREASOLID" ||
+            source->type == "IFCEXTRUDEDAREASOLIDTAPERED") {
           if (const auto profileRef = firstRef(*source, 0)) {
             const auto *profile = entity(*profileRef);
             reason +=

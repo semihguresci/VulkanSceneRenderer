@@ -1659,6 +1659,53 @@ TEST(IfcFaceBasedSurface, NonplanarFaceReportsItsSourceWithoutEmittingGeometry) 
   EXPECT_NE(diagnostic.reason.find("Face " + face), std::string::npos);
 }
 
+TEST(IfcFaceBasedSurface, DisplayPreservesWarpedRimsAndVisitsEachFaceOnce) {
+  using container::geometry::ifc::SurfaceRecovery;
+  const auto source = [](double lift) {
+    StepBuilder step;
+    const auto rim = surfaceFace(
+        step, {{0, 0, 0}, {.1, 0, 0}, {.1, .1, 0}, {0, .1, 0}}, false,
+        {{.02, .02, 0}, {.08, .02, 0}, {.08, .08, lift}, {.02, .08, 0}});
+    const auto touching = surfaceFace(
+        step, {{0, 0, 1}, {1, 0, 1}, {2, 0, 1}, {4, 0, 1}, {4, 2, 1}, {0, 2, 1}},
+        false, {{1, 0, 1}, {2, 0, 1}, {2, 1, 1}, {1, 1, 1}});
+    const auto set = step.add("IFCCONNECTEDFACESET((" + rim + "," + rim +
+                              "," + touching + "))");
+    const auto item = step.add("IFCFACEBASEDSURFACEMODEL((" + set + "))");
+    step.definitions +=
+        "#11=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#12,$);"
+        "#12=IFCAXIS2PLACEMENT3D(#13,$,$);#13=IFCCARTESIANPOINT((0.,0.,0.));";
+    return fixture(step.definitions, item, "'Body','SurfaceModel'", "#11");
+  };
+  const auto fitting = source(.000062);
+  EXPECT_TRUE(LoadFromStep(fitting).vertices.empty());
+  const auto model = LoadFromStep(fitting, 1.f, {}, SurfaceRecovery::Display);
+  complete(model);
+  double rimArea = 0., touchingArea = 0.;
+  bool raisedCorner = false;
+  for (size_t i = 0; i < model.indices.size(); i += 3) {
+    const glm::dvec3 a = model.vertices.at(model.indices.at(i)).position;
+    const glm::dvec3 b = model.vertices.at(model.indices.at(i + 1)).position;
+    const glm::dvec3 c = model.vertices.at(model.indices.at(i + 2)).position;
+    const double area = glm::cross(b - a, c - a).z * .5;
+    EXPECT_GT(area, 0.);
+    (a.z == 1. ? touchingArea : rimArea) += area;
+    for (const auto &p : {a, b, c})
+      raisedCorner |= p.z == .000062f && p.x == .08f && p.y == .08f;
+  }
+  EXPECT_TRUE(raisedCorner);
+  EXPECT_NEAR(rimArea, .0064, 1.e-8);
+  EXPECT_NEAR(touchingArea, 7., 1.e-6);
+  // A larger distortion must still report the lost face and keep its sibling.
+  const auto partial = LoadFromStep(source(.001), 1.f, {}, SurfaceRecovery::Display);
+  EXPECT_EQ(partial.importReport.completeness, ImportCompleteness::Partial);
+  ASSERT_EQ(partial.importReport.diagnostics.size(), 1u);
+  EXPECT_NE(partial.importReport.diagnostics.front().reason.find("Skipped 1"),
+            std::string::npos);
+  for (const auto &vertex : partial.vertices)
+    EXPECT_EQ(vertex.position.z, 1.f);
+}
+
 TEST(IfcFaceBasedSurface, NonplanarFaceRetainsValidFacesInBothSets) {
   StepBuilder step;
   const auto planar =
@@ -5303,6 +5350,79 @@ TEST(IfcBrep, MissingAssociatedGeometryRequiresAnExplicitMasterForDisplay) {
   }
 }
 
+TEST(IfcAreaProfile, RecutCapUsesThePlacedWallVertices) {
+  // The final point rounds onto the x=128 wall in the vertex buffer.
+  // It must still split both cap edges where the two wall panels meet.
+  const auto model = LoadFromStep(fixture(
+      "#2=IFCCARTESIANPOINT((0.,0.));"
+      "#3=IFCCARTESIANPOINT((2.,0.));"
+      "#4=IFCCARTESIANPOINT((2.,2.));"
+      "#5=IFCCARTESIANPOINT((0.,2.));"
+      "#6=IFCCARTESIANPOINT((-0.000001,1.));"
+      "#7=IFCPOLYLINE((#2,#3,#4,#5,#6,#2));"
+      "#8=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#7);"
+      "#9=IFCCARTESIANPOINT((128.,0.,0.));"
+      "#11=IFCAXIS2PLACEMENT3D(#9,$,$);"
+      "#10=IFCEXTRUDEDAREASOLID(#8,#11,$,3.);"));
+  complete(model);
+  watertight(model);
+  EXPECT_EQ(model.indices.size(), 48u);
+  EXPECT_NEAR(volume(model), 12., 1e-5);
+}
+
+TEST(IfcAreaProfile, TaperScalesAndOffsetsBothRingsOfAHollowProfile) {
+  const std::string shape =
+      "#2=IFCRECTANGLEHOLLOWPROFILEDEF(.AREA.,$,$,6.,4.,1.,$,$);"
+      "#3=IFCCARTESIANPOINT((1.,-2.));"
+      "#4=IFCCARTESIANTRANSFORMATIONOPERATOR2D($,$,#3,0.5);"
+      "#5=IFCDERIVEDPROFILEDEF(.AREA.,$,#2,#4,$);"
+      "#6=IFCDIRECTION((0.,0.,-1.));";
+  const auto model = LoadFromStep(fixture(
+      shape + "#10=IFCEXTRUDEDAREASOLIDTAPERED(#2,$,#6,3.,#5);"));
+  complete(model);
+  watertight(model);
+  // Start area 16, end area 4, frustum height 3.
+  EXPECT_NEAR(volume(model), 28., 1e-5);
+  expectProfileBounds(model, {-3, -3, -3}, {3, 2, 0});
+
+  const auto invalid = LoadFromStep(fixture(
+      shape + "#7=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,6.,4.);"
+              "#10=IFCEXTRUDEDAREASOLIDTAPERED(#7,$,#6,3.,#5);"));
+  EXPECT_EQ(invalid.importReport.completeness, ImportCompleteness::Failed);
+  EXPECT_TRUE(invalid.indices.empty());
+}
+
+TEST(IfcBrep, DisplayReorientsOnlyClosedInwardFacetedShells) {
+  using container::geometry::ifc::SurfaceRecovery;
+  StepBuilder step;
+  const auto shell = step.prism({square, hole}, {1, 2, 3}, 4, false, true);
+  const auto brep = step.add("IFCFACETEDBREP(" + shell + ")");
+  const auto source = fixture(step.definitions, brep);
+  EXPECT_EQ(LoadFromStep(source).importReport.completeness,
+            ImportCompleteness::Failed);
+  const auto model = LoadFromStep(source, 1.f, {}, SurfaceRecovery::Display);
+  complete(model);
+  EXPECT_NEAR(volume(model), 60., 1e-5);
+  watertight(model);
+  for (size_t i = 0; i < model.indices.size(); i += 3) {
+    const auto &a = model.vertices.at(model.indices.at(i));
+    const auto &b = model.vertices.at(model.indices.at(i + 1));
+    const auto &c = model.vertices.at(model.indices.at(i + 2));
+    EXPECT_GT(glm::dot(glm::cross(b.position - a.position,
+                                  c.position - a.position), a.normal), 0.f);
+  }
+
+  // Removing the base leaves an inward shell with a nonzero signed volume.
+  const std::string prefix = "=IFCCLOSEDSHELL((";
+  const auto first = step.definitions.find(prefix) + prefix.size();
+  step.definitions.erase(first, step.definitions.find(',', first) - first + 1);
+  const auto open = LoadFromStep(fixture(step.definitions, brep), 1.f, {},
+                                 SurfaceRecovery::Display);
+  EXPECT_EQ(open.importReport.completeness, ImportCompleteness::Partial);
+  EXPECT_FALSE(open.indices.empty());
+  EXPECT_LT(open.indices.size(), model.indices.size());
+}
+
 TEST(IfcBrep, PlanarFacesRetainHolesAndBrepFaceStyles) {
   for (bool advanced : {false, true}) {
     StepBuilder step;
@@ -5373,6 +5493,37 @@ TEST(IfcBrep, FacetedSeamsUseContextPrecisionAndPreserveSharedEdgeSamples) {
     EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Failed);
     EXPECT_TRUE(model.vertices.empty());
   }
+}
+
+TEST(IfcBrep, ValidatesTiltedPolyLoopsBeforeRoundingToRenderCoordinates) {
+  // Two independent 1.001 rises give a planar top pad. Rounding Z to
+  // float first produces a spurious 0.00098 deviation at this elevation,
+  // larger than the planarity tolerance at the scale of this pad.
+  const glm::dvec3 a(0., 0., 20000.0004), b(40., 0., 20001.0014),
+      c(40., 40., 20002.0024), d(0., 40., 20001.0014), h(0., 0., 4.);
+  StepBuilder step;
+  const auto top = surfaceFace(step, {a, b, c, d});
+  const auto set = step.add("IFCCONNECTEDFACESET((" + top + "))");
+  const auto surface = step.add("IFCFACEBASEDSURFACEMODEL((" + set + "))");
+  const auto sheet =
+      LoadFromStep(fixture(step.definitions, surface, "'Body','SurfaceModel'"));
+  complete(sheet);
+  EXPECT_EQ(sheet.indices.size(), 6u);
+
+  const auto bottom = surfaceFace(step, {d - h, c - h, b - h, a - h});
+  const auto south = surfaceFace(step, {a - h, b - h, b, a});
+  const auto east = surfaceFace(step, {b - h, c - h, c, b});
+  const auto north = surfaceFace(step, {c - h, d - h, d, c});
+  const auto west = surfaceFace(step, {d - h, a - h, a, d});
+  const auto shell = step.add("IFCCLOSEDSHELL((" + top + "," + bottom + "," +
+                              south + "," + east + "," + north + "," + west +
+                              "))");
+  const auto solid = step.add("IFCFACETEDBREP(" + shell + ")");
+  const auto model = LoadFromStep(fixture(step.definitions, solid));
+  complete(model);
+  EXPECT_EQ(model.indices.size(), 36u);
+  watertight(model);
+  EXPECT_NEAR(volume(model), 6400., .01);
 }
 
 TEST(IfcBrep, DisplayRecoveryPreservesValidFacesAndReportsEveryProduct) {

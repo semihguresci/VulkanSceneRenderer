@@ -590,6 +590,7 @@ public:
   ParametricCurve read(uint32_t id, double spiralLength = 0,
                        CurveWitness witness = {});
   std::vector<std::array<glm::dvec3, 3>> sectionedMesh(uint32_t id);
+  std::vector<IfcSolidSection> solidSections(uint32_t id);
   Surface surface(uint32_t id);
   std::vector<Surface> surfaceCharts(uint32_t id);
   ProfileTransform2D profileTransform(uint32_t id);
@@ -626,7 +627,8 @@ private:
     return normalized({v[0], v[1], v.size() == 3 ? v[2] : 0});
   }
   std::pair<double, glm::dvec3>
-  distanceExpression(const Entity &, const ParametricCurve &, uint32_t basisId);
+  distanceExpression(const Entity &, const ParametricCurve &, uint32_t basisId,
+                     const ParametricCurve *cachedPlan = nullptr);
   CurveFrame placement(uint32_t id, unsigned &dimension);
   CurveFrame legacyAlignment(const Entity &curve, const Entity &distance);
   ParametricCurve polyline(const Entity &,
@@ -638,7 +640,8 @@ private:
   const Entity &enterCurve(uint32_t id);
   void leaveCurve();
   ParametricCurve applyTrim(const Entity &, ParametricCurve basis);
-  ParametricCurve segment(const Entity &, bool polynomialProfile = false);
+  enum class SegmentUse { Ordinary, StationProfile, PlacedProfile };
+  ParametricCurve segment(const Entity &, SegmentUse = SegmentUse::Ordinary);
   ParametricCurve composite(const Entity &,
                             std::optional<uint32_t> uvBasis = {},
                             std::vector<IfcCenterLineSegment> *centerLine = nullptr);
@@ -1374,7 +1377,7 @@ ParametricCurve Reader::spiral(const Entity &e, double length) {
   return transformed(std::move(c), position);
 }
 
-ParametricCurve Reader::segment(const Entity &e, bool polynomialProfile) {
+ParametricCurve Reader::segment(const Entity &e, SegmentUse use) {
   const auto start = measure(arg(e, 2)), length = measure(arg(e, 3));
   unsigned dimension = 0;
   const auto position = placement(reference(arg(e, 1)), dimension);
@@ -1391,16 +1394,17 @@ ParametricCurve Reader::segment(const Entity &e, bool polynomialProfile) {
     return r;
   }
   auto parent = read(reference(arg(e, 4)), std::abs(length.value));
-  polynomialProfile =
-      polynomialProfile && referenced(e, 4).type == "IFCPOLYNOMIALCURVE";
+  const bool polynomialProfile = use != SegmentUse::Ordinary &&
+                                 referenced(e, 4).type == "IFCPOLYNOMIALCURVE";
+  const bool stationProfile = polynomialProfile && use == SegmentUse::StationProfile;
   if (parent.dimension > dimension)
     throw std::runtime_error("Curve segment/placement dimension mismatch");
   parent.dimension = dimension;
   const double origin =
       parent.domain && !parent.period ? parent.domain->first : 0;
   const double first =
-      polynomialProfile ? start.value : toParameter(parent, start, origin);
-  const double last = length.parameter || polynomialProfile
+      stationProfile ? start.value : toParameter(parent, start, origin);
+  const double last = length.parameter || stationProfile
                           ? first + length.value
                           : toParameter(parent, {length.value, false}, first);
   if (parent.domain && !parent.period &&
@@ -1408,7 +1412,7 @@ ParametricCurve Reader::segment(const Entity &e, bool polynomialProfile) {
        last < parent.domain->first || last > parent.domain->second))
     throw std::runtime_error("Segment parameters outside parent curve");
   auto frame = curveFrame(parent, first);
-  if (polynomialProfile) {
+  if (stationProfile) {
     // Vertical polynomial coefficients already include the grade relative to
     // the station axis. Their length select is the horizontal station extent;
     // normalizing by their initial tangent would remove that authored grade.
@@ -1428,6 +1432,8 @@ ParametricCurve Reader::segment(const Entity &e, bool polynomialProfile) {
   }
   const double extent = std::abs(length.value);
   ParametricCurve clipped;
+  // A gradient is evaluated by station (inverting X), so a placed polynomial
+  // needs arc-length inversion at the endpoints only.
   if (length.parameter || parent.constantSpeed || polynomialProfile)
     clipped = remap(parent, first, last, extent);
   else {
@@ -1673,7 +1679,7 @@ ParametricCurve Reader::composite(const Entity &e,
 
 std::pair<double, glm::dvec3>
 Reader::distanceExpression(const Entity &e, const ParametricCurve &basis,
-                           uint32_t basisId) {
+                           uint32_t basisId, const ParametricCurve *cachedPlan) {
   if (e.type != "IFCPOINTBYDISTANCEEXPRESSION" ||
       reference(arg(e, 4)) != basisId)
     throw std::runtime_error(
@@ -1686,7 +1692,10 @@ Reader::distanceExpression(const Entity &e, const ParametricCurve &basis,
                               ? basisId : horizontalBasis(basisId);
   double t;
   if (horizontal != basisId && basis.domain) {
-    const auto plan = read(horizontal);
+    ParametricCurve localPlan;
+    if (!cachedPlan)
+      localPlan = read(horizontal);
+    const auto &plan = cachedPlan ? *cachedPlan : localPlan;
     // Exporters round the end referent and vertical profile independently.
     // Compare the residual in length units, not in curve parameters.
     const auto extent = curveLength(plan, origin, basis.domain->second, tolerance_ * .01);
@@ -4484,6 +4493,124 @@ std::vector<std::array<glm::dvec3, 3>> Reader::sectionedMesh(uint32_t id) {
   return triangles;
 }
 
+// A sampling row very close to a tangent break can fall inside the adjacent
+// joint on the inner side of a wide profile. On a constant-profile straight
+// run, retain the two joint rows and omit redundant interpolation rows only
+// when the centreline and every rim stay within the transverse tolerance.
+bool straightSectionRun(std::span<const IfcSolidSection> rows, double error) {
+  const auto &first = rows.front().frame;
+  const auto chord = rows.back().frame.origin - first.origin;
+  const auto length = glm::length(chord);
+  if (!(length > 0.))
+    return false;
+  const auto axis = chord / length;
+  double last = 0.;
+  for (const auto &row : rows.subspan(1)) {
+    const auto &frame = row.frame;
+    const auto d = frame.origin - first.origin;
+    const double station = glm::dot(d, axis);
+    if (!(station > last) || glm::length(glm::cross(d, axis)) > error)
+      return false;
+    last = station;
+    for (const auto &p : row.ring) {
+      const auto offset = d + (frame.y - first.y) * p.x +
+                          (frame.z - first.z) * p.y;
+      if (glm::length(glm::cross(offset, axis)) > error)
+        return false;
+    }
+  }
+  return true;
+}
+
+std::vector<IfcSolidSection> Reader::solidSections(uint32_t id) {
+  const auto &solid = get(id);
+  if (solid.type != "IFCSECTIONEDSOLIDHORIZONTAL" || solid.args.list.size() != 3)
+    throw std::runtime_error("Expected IFC4.3 horizontal sectioned solid");
+  const auto &profiles = list(arg(solid, 1)), &positions = list(arg(solid, 2));
+  if (profiles.size() < 2 || profiles.size() != positions.size())
+    throw std::runtime_error("Sectioned solid profile/position counts differ");
+  const auto basisId = reference(arg(solid, 0));
+  const auto basis = read(basisId);
+  if (basis.dimension != 3 || !basis.domain)
+    throw std::runtime_error("Sectioned solid requires a bounded 3D directrix");
+  const auto planId = horizontalBasis(basisId);
+  const auto plan = planId == basisId ? basis : read(planId);
+  const std::set<double> breaks(basis.breaks.begin(), basis.breaks.end());
+  std::vector<IfcSolidSection> sections;
+  std::vector<glm::dvec2> previous;
+  double start = 0;
+  for (size_t i = 0; i < profiles.size(); ++i) {
+    container::util::checkModelImportCancellation(stop_);
+    const auto &position = get(reference(&positions[i]));
+    if (position.type != "IFCAXIS2PLACEMENTLINEAR" ||
+        !omitted(arg(position, 1)) || !omitted(arg(position, 2)))
+      throw std::runtime_error("Expected a default linear section placement");
+    const auto [end, offsets] =
+        distanceExpression(referenced(position, 0), basis, basisId, &plan);
+    if (offsets != glm::dvec3(0) || (i && end <= start))
+      throw std::runtime_error(
+          "Section stations must increase without placement offsets");
+    const auto &profile = get(reference(&profiles[i]));
+    if (profile.type != "IFCARBITRARYCLOSEDPROFILEDEF" ||
+        enumeration(arg(profile, 0)) != "AREA" ||
+        referenced(profile, 2).type != "IFCPOLYLINE")
+      throw std::runtime_error("Expected closed polyline area profiles");
+    const auto &points = list(arg(referenced(profile, 2), 0));
+    consumePoints(points.size());
+    std::vector<glm::dvec2> ring;
+    for (const auto &entry : points) {
+      const auto [p, dimension] = point(reference(&entry));
+      if (dimension != 2)
+        throw std::runtime_error("Expected planar section profile coordinates");
+      ring.emplace_back(p);
+    }
+    if (ring.size() < 4 || ring.front() != ring.back() ||
+        (i && ring.size() != previous.size() + 1))
+      throw std::runtime_error("Expected matching, closed profile rings");
+    ring.pop_back();
+    if (i) {
+      // Interpolate corresponding profile vertices by horizontal distance.
+      // Preserve every authored section and sample bends between stations.
+      const auto samples = sampleCurve(basis, start, end, chordError_);
+      const auto span = curveLength(plan, start, end, tolerance_ * .01);
+      if (samples.size() < 2 || !span || !(*span > tolerance_))
+        throw std::runtime_error("Invalid sectioned solid interval");
+      const bool constant = previous == ring;
+      size_t run = sections.empty() ? 0 : sections.size() - 1;
+      for (size_t j = sections.empty() ? 0 : 1; j < samples.size(); ++j) {
+        container::util::checkModelImportCancellation(stop_);
+        const bool last = j + 1 == samples.size();
+        const double t = last ? end : samples[j].parameter;
+        const auto station = curveLength(plan, start, t, tolerance_ * .01);
+        if (!station)
+          throw std::runtime_error("Undefined section station");
+        if (j && !last &&
+            (*station < tolerance_ || *span - *station < tolerance_))
+          continue;
+        const auto frame = curveFrame(basis, t);
+        if (!frame || sections.size() >= 500000 / ring.size())
+          throw std::runtime_error("Undefined or excessive section frames");
+        const auto f = last ? 1. : std::clamp(*station / *span, 0., 1.);
+        auto &section = sections.emplace_back();
+        section.frame = *frame;
+        for (size_t k = 0; k < ring.size(); ++k)
+          section.ring.push_back(previous[k] * (1 - f) + ring[k] * f);
+        if (constant && (last || breaks.contains(t))) {
+          if (sections.size() > run + 2 &&
+              straightSectionRun(std::span(sections).subspan(run), chordError_)) {
+            sections[run + 1] = std::move(sections.back());
+            sections.resize(run + 2);
+          }
+          run = sections.size() - 1;
+        }
+      }
+    }
+    previous = std::move(ring);
+    start = end;
+  }
+  return sections;
+}
+
 uint32_t Reader::horizontalBasis(uint32_t id) const {
   for (unsigned depth = 0; get(id).type == "IFCGRADIENTCURVE" ||
                            get(id).type == "IFCSEGMENTEDREFERENCECURVE"; ++depth) {
@@ -4556,7 +4683,26 @@ ParametricCurve Reader::alignment(const Entity &e) {
       continue;
     }
     if (gradient) {
-      auto curve = segment(s, true);
+      auto curve = segment(s, SegmentUse::StationProfile);
+      if (referenced(s, 4).type == "IFCPOLYNOMIALCURVE" &&
+          (i + 1 < segments.size() || explicitEnd)) {
+        // Some exporters encode the grade in station coordinates, others
+        // place the initial tangent and supply a physical arc length. Use the
+        // next authored anchor to distinguish them without relaxing the
+        // continuity checks or applying the initial grade twice.
+        const auto *next = i + 1 < segments.size()
+                               ? &get(reference(&segments[i + 1]))
+                               : nullptr;
+        const auto anchor = next ? placement(reference(arg(*next, 1)), dimension)
+                                 : *explicitEnd;
+        // Use the same threshold as the corresponding join or end check.
+        const double anchorTolerance = next && measure(arg(*next, 3)).value != 0
+                                           ? chordError_ * .1
+                                           : tolerance_;
+        const auto end = curve.point(curve.domain->second);
+        if (!end || glm::length(*end - anchor.origin) > anchorTolerance)
+          curve = segment(s, SegmentUse::PlacedProfile);
+      }
       const auto a = curve.point(curve.domain->first),
                  b = curve.point(curve.domain->second);
       if (!a || !b || b->x <= a->x)
@@ -5208,6 +5354,20 @@ readIfcSurface(const std::unordered_map<uint32_t, Entity> &entities,
     return std::nullopt;
   }
 }
+std::vector<IfcSolidSection>
+readIfcSolidSections(const std::unordered_map<uint32_t, Entity> &entities,
+                     uint32_t id, double units, std::optional<double> angle,
+                     std::string &error, std::stop_token stop) {
+  try {
+    if (!std::isfinite(units) || units <= 0)
+      throw std::runtime_error("Invalid sectioned solid length units");
+    return Reader(entities, units, angle, stop).solidSections(id);
+  } catch (const std::runtime_error &e) {
+    error = e.what();
+    return {};
+  }
+}
+
 std::vector<std::array<glm::dvec3, 3>> readIfcSectionedSurfaceMesh(
     const std::unordered_map<uint32_t, Entity> &entities, uint32_t id,
     double units, std::optional<double> angle, std::string &error,

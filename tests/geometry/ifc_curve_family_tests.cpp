@@ -654,6 +654,54 @@ TEST(IfcCurveFamilies, AlignmentProfilesAndEndMarkersStaySemantic) {
   EXPECT_FALSE(broken.importReport.diagnostics.empty());
 }
 
+TEST(IfcCurveFamilies, StationProfileKeepsAnInteriorJoinWithinChordTolerance) {
+  // The next segment starts 0.05 mm above the nominal grade. That is within
+  // the interior join tolerance, but exceeds the end marker tolerance.
+  const std::string definitions =
+      placement2D +
+      "#11=IFCCARTESIANPOINT((12.,0.)); #12=IFCPOLYLINE((#2,#11));"
+      "#20=IFCPOLYNOMIALCURVE(#3,(0.,1.),(0.,0.75),$);"
+      "#21=IFCCURVESEGMENT(.CONTINUOUS.,#3,IFCLENGTHMEASURE(0.),"
+      "IFCLENGTHMEASURE(10.),#20);"
+      "#22=IFCCARTESIANPOINT((10.,7.50005)); #23=IFCAXIS2PLACEMENT2D(#22,$);"
+      "#24=IFCCURVESEGMENT(.DISCONTINUOUS.,#23,IFCLENGTHMEASURE(0.),"
+      "IFCLENGTHMEASURE(2.),#20);"
+      "#10=IFCGRADIENTCURVE((#21,#24),.F.,#12,$);";
+  const auto gradient = container::geometry::ifc::LoadFromStep(fixture(definitions));
+  complete(gradient);
+  const auto points = vertices(gradient);
+  ASSERT_FALSE(points.empty());
+  EXPECT_NEAR(points.back().x, 12., 1e-5);
+  EXPECT_NEAR(points.back().z, 9.00005, 1e-5);
+}
+
+TEST(IfcCurveFamilies, PlacedPolynomialHonorsArcLengthAndInitialGradeOnce) {
+  const std::string definitions =
+      placement2D +
+      "#4=IFCDIRECTION((4.,3.)); #5=IFCAXIS2PLACEMENT2D(#2,#4);"
+      "#11=IFCCARTESIANPOINT((10.,0.)); #12=IFCPOLYLINE((#2,#11));"
+      "#20=IFCPOLYNOMIALCURVE(#3,(0.,1.),(0.,0.75),$);"
+      "#21=IFCCURVESEGMENT(.CONTINUOUS.,#5,IFCLENGTHMEASURE(0.),"
+      "IFCLENGTHMEASURE(12.5),#20);"
+      "#22=IFCCARTESIANPOINT((10.,7.5)); #23=IFCAXIS2PLACEMENT2D(#22,#4);"
+      "#24=IFCCURVESEGMENT(.DISCONTINUOUS.,#23,IFCLENGTHMEASURE(0.),"
+      "IFCLENGTHMEASURE(0.),#20);"
+      "#10=IFCGRADIENTCURVE((#21,#24),.F.,#12,$);";
+  const auto gradient = container::geometry::ifc::LoadFromStep(fixture(definitions));
+  complete(gradient);
+  const auto points = vertices(gradient);
+  ASSERT_FALSE(points.empty());
+  EXPECT_NEAR(points.back().x, 10., 1e-5);
+  for (const auto &p : points)
+    EXPECT_NEAR(p.z, .75 * p.x, 1e-5);
+
+  auto disconnected = definitions;
+  disconnected.replace(disconnected.find("10.,7.5"), 7, "10.,8.5");
+  const auto invalid = container::geometry::ifc::LoadFromStep(fixture(disconnected));
+  EXPECT_EQ(invalid.importReport.completeness, ImportCompleteness::Failed);
+  EXPECT_TRUE(invalid.indices.empty());
+}
+
 TEST(IfcCurveFamilies, GradientAndCantKeepBaseParameterAndAddElevation) {
   const auto gradient =
       container::geometry::ifc::LoadFromStep(fixture(gradientFixture, "#30"));
@@ -2592,6 +2640,82 @@ TEST(IfcCurveFamilies, RectangularSurfaceTrimsCarryDegreeUnitsAcrossASeam) {
     EXPECT_NEAR(v.y, 2 * std::sin(a), 1e-6);
   }
   EXPECT_NEAR(length(p), std::sqrt(1 + 4 * pi * pi / 81), .002);
+}
+
+TEST(IfcCurveFamilies, SectionedSolidUsesAuthoredStationsAndClosedTaperedSections) {
+  const std::string sections =
+      "#40=IFCCARTESIANPOINT((0.,0.)); #41=IFCCARTESIANPOINT((2.,0.));"
+      "#42=IFCCARTESIANPOINT((2.,1.)); #43=IFCCARTESIANPOINT((0.,1.));"
+      "#44=IFCCARTESIANPOINT((4.,0.)); #45=IFCCARTESIANPOINT((4.,1.));"
+      "#46=IFCPOLYLINE((#40,#41,#42,#43,#40));"
+      "#47=IFCPOLYLINE((#40,#44,#45,#43,#40));"
+      "#48=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#46);"
+      "#49=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#47);"
+      "#50=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(2.),$,$,$,#30);"
+      "#51=IFCPOINTBYDISTANCEEXPRESSION(IFCLENGTHMEASURE(8.),$,$,$,#30);"
+      "#52=IFCAXIS2PLACEMENTLINEAR(#50,$,$);"
+      "#53=IFCAXIS2PLACEMENTLINEAR(#51,$,$);"
+      "#10=IFCSECTIONEDSOLIDHORIZONTAL(#30,(#48,#49),(#52,#53));";
+  const std::string path =
+      "#2=IFCCARTESIANPOINT((0.,0.,0.)); #3=IFCCARTESIANPOINT((10.,0.,0.));"
+      "#30=IFCPOLYLINE((#2,#3));";
+  const auto load = [](const std::string &body) {
+    return container::geometry::ifc::LoadFromStep(
+        fixture(body, "#10", "'Body','SectionedSolidHorizontal'"));
+  };
+  const auto level = load(path + sections);
+  ASSERT_EQ(level.importReport.completeness, ImportCompleteness::Complete);
+  EXPECT_NEAR(volume(level), 18., 1e-5);
+  watertight(level);
+  for (const auto &v : level.vertices) {
+    EXPECT_GE(v.position.x, 2.);
+    EXPECT_LE(v.position.x, 8.);
+    if (v.position.y > 0)
+      EXPECT_NEAR(v.position.y, 2. + (v.position.x - 2.) / 3., 1e-5);
+  }
+  const auto grade = load(gradientFixture + sections);
+  ASSERT_EQ(grade.importReport.completeness, ImportCompleteness::Complete);
+  watertight(grade);
+  EXPECT_TRUE(std::ranges::any_of(grade.vertices, [](const auto &v) {
+    return glm::length(v.position - glm::vec3(8, 4, .64)) < 1e-5;
+  }));
+  // The bend is 20 cm before an authored station. At a 4 m lateral
+  // offset the first 25 mm interpolation step would cross the joint.
+  const std::string bend =
+      placement2D +
+      "#11=IFCCARTESIANPOINT((7.8,0.)); #13=IFCCARTESIANPOINT((10.,0.022));"
+      "#12=IFCPOLYLINE((#2,#11,#13));"
+      "#20=IFCPOLYNOMIALCURVE(#3,(0.,1.),(0.,0.),$);"
+      "#21=IFCCURVESEGMENT(.CONTINUOUS.,#3,IFCPARAMETERVALUE(0.),"
+      "IFCPARAMETERVALUE(10.),#20);"
+      "#22=IFCCARTESIANPOINT((10.,0.)); #23=IFCAXIS2PLACEMENT2D(#22,$);"
+      "#24=IFCCURVESEGMENT(.DISCONTINUOUS.,#23,IFCLENGTHMEASURE(0.),"
+      "IFCLENGTHMEASURE(0.),#20);"
+      "#30=IFCGRADIENTCURVE((#21,#24),.F.,#12,$);";
+  auto wide = sections;
+  wide.replace(wide.find("#48,#49"), 7, "#49,#49");
+  const auto joined = load(bend + wide);
+  ASSERT_EQ(joined.importReport.completeness, ImportCompleteness::Complete);
+  watertight(joined);
+  EXPECT_TRUE(std::ranges::any_of(joined.vertices, [](const auto &v) {
+    return glm::length(v.position - glm::vec3(7.8, 0, 0)) < 1e-5;
+  }));
+  // An authored station inside that joint must still fail validation.
+  wide.replace(wide.find("(8.),$,$,$,#30"), 4, "(7.81)");
+  EXPECT_EQ(load(bend + wide).importReport.completeness,
+            ImportCompleteness::Failed);
+  for (const auto &[from, to] : std::array{
+           std::pair{"#52,#53", "#53,#52"}, std::pair{"#48,#49", "#48"},
+           std::pair{"#45,#43,#40", "#45,#43"},
+           std::pair{"(8.),$,$,$,#30", "(8.),$,$,$,#2"}}) {
+    auto invalid = sections;
+    invalid.replace(invalid.find(from), std::string_view(from).size(), to);
+    const auto model = load(path + invalid);
+    EXPECT_EQ(model.importReport.completeness, ImportCompleteness::Failed);
+    EXPECT_TRUE(model.indices.empty());
+    ASSERT_EQ(model.importReport.diagnostics.size(), 1u);
+    EXPECT_EQ(model.importReport.diagnostics.front().entityId, 10u);
+  }
 }
 
 TEST(IfcCurveFamilies, PolygonalFilletsPreserveVolumeAndHollowTopology) {

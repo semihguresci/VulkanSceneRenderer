@@ -129,7 +129,7 @@ TEST(IfcTessellatedLoader, RameTowerDisplayHasOneOrMoreMeshesPerProductAndLevell
   EXPECT_EQ(report.importedProductCount, 1113u);
   EXPECT_EQ(report.skippedProductCount, 0u);
   EXPECT_EQ(report.completeness, ImportCompleteness::Partial);
-  EXPECT_LE(report.partialProductCount, 27u);
+  EXPECT_LE(report.partialProductCount, 26u);
   for (const auto &warning : report.diagnostics) {
     EXPECT_EQ(warning.representationType, "IFCFACETEDBREP") << warning.reason;
     EXPECT_NE(warning.reason.find("Retained display surfaces"), std::string::npos);

@@ -123,4 +123,14 @@ readIfcSectionedSurfaceMesh(
     std::string &error, std::span<const uint32_t> guides = {},
     std::stop_token stop = {},
     std::span<const uint32_t> differentFrameGuides = {});
+struct IfcSolidSection {
+  CurveFrame frame;
+  // Local profile X and Y map to the frame's lateral and up axes.
+  std::vector<glm::dvec2> ring;
+};
+[[nodiscard]] std::vector<IfcSolidSection>
+readIfcSolidSections(const std::unordered_map<uint32_t, Entity> &entities,
+                     uint32_t id, double metersPerUnit,
+                     std::optional<double> radiansPerAngleUnit,
+                     std::string &error, std::stop_token stop = {});
 } // namespace container::geometry::ifc::detail
